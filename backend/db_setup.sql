@@ -20,6 +20,9 @@ GRANT SELECT                 ON asterisk.vicidial_lists        TO 'panel'@'local
 -- vicidial_list: SELECT for counts/dup-check, INSERT only for the batch
 -- fallback (large files). No UPDATE/DELETE.
 GRANT SELECT, INSERT         ON asterisk.vicidial_list         TO 'panel'@'localhost';
+-- dial level changes (owner/client within limits) need UPDATE on this one column
+GRANT UPDATE (auto_dial_level) ON asterisk.vicidial_campaigns  TO 'panel'@'localhost';
+GRANT UPDATE (auto_dial_level) ON asterisk.vicidial_campaigns  TO 'panel'@'127.0.0.1';
 
 GRANT SELECT                 ON asterisk.vicidial_users        TO 'panel'@'127.0.0.1';
 GRANT SELECT                 ON asterisk.vicidial_hopper       TO 'panel'@'127.0.0.1';
@@ -51,6 +54,8 @@ GRANT SELECT, INSERT         ON client_panel.change_log          TO 'panel'@'loc
 GRANT SELECT, INSERT         ON client_panel.change_log          TO 'panel'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE ON client_panel.agent_limits        TO 'panel'@'localhost';
 GRANT SELECT, INSERT, UPDATE ON client_panel.agent_limits        TO 'panel'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON client_panel.campaign_settings   TO 'panel'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON client_panel.campaign_settings   TO 'panel'@'127.0.0.1';
 FLUSH PRIVILEGES;
 
 -- ---------------------------------------------------------------------------
@@ -89,6 +94,16 @@ CREATE TABLE IF NOT EXISTS client_panel.change_log (
 CREATE TABLE IF NOT EXISTS client_panel.agent_limits (
   user_group  VARCHAR(40) NOT NULL PRIMARY KEY,
   max_agents  INT         NOT NULL DEFAULT 0,
+  updated_at  DATETIME,
+  updated_by  VARCHAR(60)
+);
+
+-- owner-configured per-campaign controls: lock + allowed client dial range
+CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
+  campaign_id VARCHAR(20)  NOT NULL PRIMARY KEY,
+  locked      TINYINT      NOT NULL DEFAULT 0,
+  dial_min    DECIMAL(4,2) DEFAULT NULL,
+  dial_max    DECIMAL(4,2) DEFAULT NULL,
   updated_at  DATETIME,
   updated_by  VARCHAR(60)
 );

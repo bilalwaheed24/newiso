@@ -276,13 +276,35 @@ def me(ctx: dict = Depends(require_ctx)):
             "user_group": ctx["user_group"]}
 
 
+def all_campaign_settings():
+    """campaign_id -> {locked, dial_min, dial_max} from the panel DB."""
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT campaign_id, locked, dial_min, dial_max FROM campaign_settings")
+            return {r["campaign_id"]: {
+                "locked": bool(r["locked"]),
+                "dial_min": float(r["dial_min"]) if r["dial_min"] is not None else None,
+                "dial_max": float(r["dial_max"]) if r["dial_max"] is not None else None,
+            } for r in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def _to_float(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
 @app.get("/api/campaigns")
 def list_campaigns(ctx: dict = Depends(require_ctx)):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT campaign_id, campaign_name, active "
+                "SELECT campaign_id, campaign_name, active, auto_dial_level "
                 "FROM vicidial_campaigns ORDER BY campaign_id"
             )
             camps = cur.fetchall()
@@ -293,10 +315,16 @@ def list_campaigns(ctx: dict = Depends(require_ctx)):
             hopper = {r["campaign_id"]: r["cnt"] for r in cur.fetchall()}
     finally:
         conn.close()
+    settings = all_campaign_settings()
     # server-side role filter: clients only see their allowed campaigns
     camps = [c for c in camps if can_see_campaign(ctx, c["campaign_id"])]
     for c in camps:
+        s = settings.get(c["campaign_id"], {})
         c["hopper_count"] = int(hopper.get(c["campaign_id"], 0))
+        c["auto_dial_level"] = _to_float(c.get("auto_dial_level"))
+        c["locked"] = s.get("locked", False)
+        c["dial_min"] = s.get("dial_min")
+        c["dial_max"] = s.get("dial_max")
     return camps
 
 
@@ -309,6 +337,9 @@ def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
     new = body.active.upper()
     if new not in ("Y", "N"):
         raise HTTPException(status_code=400, detail="active must be 'Y' or 'N'")
+    # locked campaigns can only be toggled by the owner
+    if ctx["role"] != "owner" and all_campaign_settings().get(campaign_id, {}).get("locked"):
+        raise HTTPException(status_code=403, detail="This campaign is locked by the owner")
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -328,7 +359,7 @@ def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
     finally:
         conn.close()
 
-    # audit log in the panel's own DB/table
+    # legacy dedicated log
     try:
         logconn = get_conn(database=PANEL_DB)
         with logconn.cursor() as lc:
@@ -341,12 +372,53 @@ def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
                  old, new, request.client.host if request.client else None),
             )
         logconn.close()
-    except Exception as e:
-        # never fail the toggle because of logging; surface in response
-        return {"campaign_id": campaign_id, "active": new, "old": old,
-                "log_warning": str(e)}
-
+    except Exception:
+        pass
+    # unified change log
+    log_change(user, "campaigns", "toggle", campaign_id, old=old, new=new, request=request)
     return {"campaign_id": campaign_id, "active": new, "old": old}
+
+
+class DialLevelIn(BaseModel):
+    level: float
+
+
+@app.post("/api/campaigns/{campaign_id}/dial-level")
+def set_dial_level(campaign_id: str, body: DialLevelIn, request: Request,
+                   ctx: dict = Depends(require_ctx)):
+    if not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="Not allowed for your account")
+    level = round(float(body.level), 2)
+    s = all_campaign_settings().get(campaign_id, {})
+    if ctx["role"] == "owner":
+        if not (1.0 <= level <= 10.0):
+            raise HTTPException(status_code=400, detail="Dial level must be 1.0 - 10.0")
+    else:
+        if s.get("locked"):
+            raise HTTPException(status_code=403, detail="This campaign is locked by the owner")
+        dmin, dmax = s.get("dial_min"), s.get("dial_max")
+        if dmin is None or dmax is None:
+            raise HTTPException(status_code=403,
+                                detail="The owner has not enabled dial-level changes for this campaign")
+        if not (dmin <= level <= dmax):
+            raise HTTPException(status_code=400,
+                                detail=f"Dial level must be between {dmin} and {dmax}")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT auto_dial_level FROM vicidial_campaigns WHERE campaign_id=%s",
+                        (campaign_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Campaign not found")
+            old = row["auto_dial_level"]
+            cur.execute("UPDATE vicidial_campaigns SET auto_dial_level=%s WHERE campaign_id=%s",
+                        (str(level), campaign_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "campaigns", "dial_level", campaign_id,
+               old=old, new=level, request=request)
+    return {"campaign_id": campaign_id, "auto_dial_level": level}
 
 
 # ---------------------------------------------------------------------------
@@ -1045,6 +1117,91 @@ def set_agent_limit(body: LimitIn, request: Request, ctx: dict = Depends(require
     log_change(ctx["user"], "owner", "set_agent_limit", body.user_group,
                old=old, new=body.max_agents, request=request)
     return {"ok": True, "user_group": body.user_group, "max_agents": body.max_agents}
+
+
+class CampaignSettingIn(BaseModel):
+    campaign_id: str
+    locked: bool = False
+    dial_min: float | None = None
+    dial_max: float | None = None
+
+
+@app.get("/api/owner/campaign-settings")
+def get_campaign_settings(ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner only")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT campaign_id, campaign_name, auto_dial_level "
+                        "FROM vicidial_campaigns ORDER BY campaign_id")
+            camps = cur.fetchall()
+    finally:
+        conn.close()
+    s = all_campaign_settings()
+    return [{"campaign_id": c["campaign_id"], "campaign_name": c["campaign_name"],
+             "auto_dial_level": _to_float(c["auto_dial_level"]),
+             "locked": s.get(c["campaign_id"], {}).get("locked", False),
+             "dial_min": s.get(c["campaign_id"], {}).get("dial_min"),
+             "dial_max": s.get(c["campaign_id"], {}).get("dial_max")} for c in camps]
+
+
+@app.put("/api/owner/campaign-settings")
+def set_campaign_settings(body: CampaignSettingIn, request: Request,
+                          ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner only")
+    dmin, dmax = body.dial_min, body.dial_max
+    if (dmin is None) != (dmax is None):
+        raise HTTPException(status_code=400, detail="Set both min and max, or neither")
+    if dmin is not None:
+        if not (1.0 <= dmin <= 10.0 and 1.0 <= dmax <= 10.0) or dmin > dmax:
+            raise HTTPException(status_code=400, detail="Dial min/max must be 1.0-10.0 and min<=max")
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO campaign_settings (campaign_id, locked, dial_min, dial_max, updated_at, updated_by) "
+                "VALUES (%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE "
+                "locked=VALUES(locked), dial_min=VALUES(dial_min), dial_max=VALUES(dial_max), "
+                "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
+                (body.campaign_id, 1 if body.locked else 0, dmin, dmax,
+                 datetime.now(), ctx["user"]),
+            )
+    finally:
+        conn.close()
+    log_change(ctx["user"], "owner", "campaign_settings", body.campaign_id,
+               new=f"locked={body.locked},dial={dmin}-{dmax}", request=request)
+    return {"ok": True, "campaign_id": body.campaign_id}
+
+
+@app.get("/api/owner/change-log")
+def owner_change_log(ctx: dict = Depends(require_ctx), area: str = "",
+                     page: int = 1, page_size: int = 50):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner only")
+    page = max(1, int(page))
+    page_size = min(200, max(1, int(page_size)))
+    offset = (page - 1) * page_size
+    where, params = "", []
+    if area:
+        where = " WHERE area=%s"
+        params.append(area)
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS c FROM change_log" + where, params)
+            total = int(cur.fetchone()["c"])
+            cur.execute(
+                "SELECT changed_at, panel_user, area, action, target, old_value, "
+                "new_value, client_ip FROM change_log" + where +
+                " ORDER BY id DESC LIMIT %s OFFSET %s", params + [page_size, offset])
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    for r in rows:
+        r["changed_at"] = r["changed_at"].isoformat(sep=" ") if r["changed_at"] else None
+    return {"total": total, "page": page, "page_size": page_size, "rows": rows}
 
 
 # ---------------------------------------------------------------------------

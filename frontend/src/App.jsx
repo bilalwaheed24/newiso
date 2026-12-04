@@ -95,7 +95,8 @@ function Switch({ on, disabled, busy, onChange, label }) {
   );
 }
 
-function Campaigns({ onLogout }) {
+function Campaigns({ auth, onLogout }) {
+  const isOwner = auth.role === "owner";
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState("");
   const [savingId, setSavingId] = useState(null);
@@ -122,6 +123,18 @@ function Campaigns({ onLogout }) {
     if (next === "N") setConfirm(c); else applyToggle(c, "Y");
   };
 
+  const dialEditable = (c) => isOwner || (!c.locked && c.dial_min != null && c.dial_max != null);
+  const changeDial = (c) => {
+    const hint = isOwner ? "1.0 - 10.0" : `${c.dial_min} - ${c.dial_max}`;
+    const v = window.prompt(`Dial level for ${c.campaign_name} (${hint}):`, c.auto_dial_level);
+    if (v === null || v === "") return;
+    setSavingId(c.campaign_id); setErr("");
+    api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/dial-level`, { method: "POST", body: { level: Number(v) } })
+      .then((r) => setRows((rs) => rs.map((x) => x.campaign_id === c.campaign_id ? { ...x, auto_dial_level: r.auto_dial_level } : x)))
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setSavingId(null));
+  };
+
   return (
     <div>
       <h1 className="page-title">Campaigns</h1>
@@ -133,18 +146,25 @@ function Campaigns({ onLogout }) {
           <table>
             <thead><tr>
               <th>Campaign</th><th>ID</th><th>Status</th>
-              <th className="num">Hopper</th><th style={{ textAlign: "right" }}>On / Off</th>
+              <th className="num">Hopper</th><th className="num">Dial level</th>
+              <th style={{ textAlign: "right" }}>On / Off</th>
             </tr></thead>
             <tbody>
               {rows.map((c) => (
                 <tr key={c.campaign_id}>
-                  <td>{c.campaign_name}</td>
+                  <td>{c.campaign_name} {c.locked && <span title="Locked by owner">🔒</span>}</td>
                   <td className="muted">{c.campaign_id}</td>
                   <td><span className={`badge ${c.active === "Y" ? "on" : "off"}`}>
                     {c.active === "Y" ? "Active" : "Inactive"}</span></td>
                   <td className="num">{c.hopper_count}</td>
+                  <td className="num">
+                    {dialEditable(c)
+                      ? <button className="btn-ghost link" disabled={savingId === c.campaign_id} onClick={() => changeDial(c)}>{c.auto_dial_level} ✎</button>
+                      : <span>{c.auto_dial_level}</span>}
+                  </td>
                   <td style={{ textAlign: "right" }}>
                     <Switch on={c.active === "Y"} busy={savingId === c.campaign_id}
+                      disabled={c.locked && !isOwner}
                       onChange={() => onSwitch(c)}
                       label={`Turn campaign ${c.campaign_name} ${c.active === "Y" ? "off" : "on"}`} />
                   </td>
@@ -774,6 +794,112 @@ function Users({ auth, onLogout }) {
   );
 }
 
+function Owner({ onLogout }) {
+  const [camps, setCamps] = useState(null);
+  const [log, setLog] = useState(null);
+  const [logPage, setLogPage] = useState(1);
+  const [area, setArea] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const loadCamps = useCallback(async () => {
+    try { setCamps(await api("/api/owner/campaign-settings")); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  const loadLog = useCallback(async (pg, ar) => {
+    try {
+      const q = new URLSearchParams({ page: pg, page_size: 50, ...(ar ? { area: ar } : {}) });
+      setLog(await api(`/api/owner/change-log?${q.toString()}`)); setLogPage(pg);
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  useEffect(() => { loadCamps(); loadLog(1, ""); }, [loadCamps, loadLog]);
+
+  const save = (c, patch) => {
+    setBusy(true); setErr("");
+    api("/api/owner/campaign-settings", { method: "PUT", body: { campaign_id: c.campaign_id, locked: c.locked, dial_min: c.dial_min, dial_max: c.dial_max, ...patch } })
+      .then(loadCamps).catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setBusy(false));
+  };
+  const toggleLock = (c) => save(c, { locked: !c.locked });
+  const setLimits = (c) => {
+    const mn = window.prompt(`Min dial level for ${c.campaign_name} (blank = disable client changes):`, c.dial_min ?? "");
+    if (mn === null) return;
+    if (mn === "") return save(c, { dial_min: null, dial_max: null });
+    const mx = window.prompt(`Max dial level for ${c.campaign_name}:`, c.dial_max ?? "");
+    if (mx === null) return;
+    save(c, { dial_min: Number(mn), dial_max: Number(mx) });
+  };
+
+  const totalPages = log ? Math.max(1, Math.ceil(log.total / log.page_size)) : 1;
+
+  return (
+    <div>
+      <h1 className="page-title">Owner area</h1>
+      {err && <div className="error">{err}</div>}
+
+      <div className="card">
+        <h2 className="sub">Campaign controls</h2>
+        <div className="muted" style={{ marginBottom: 8 }}>Lock a campaign so clients can't toggle it, and set the dial-level range clients may use.</div>
+        <div className="table-scroll">
+          <table className="mini">
+            <thead><tr><th>Campaign</th><th>Dial lvl</th><th>Locked</th><th>Client dial range</th><th></th></tr></thead>
+            <tbody>
+              {camps && camps.map((c) => (
+                <tr key={c.campaign_id}>
+                  <td>{c.campaign_name} <span className="muted">({c.campaign_id})</span></td>
+                  <td className="num">{c.auto_dial_level}</td>
+                  <td>{c.locked ? "🔒 yes" : "no"}</td>
+                  <td>{c.dial_min != null ? `${c.dial_min} – ${c.dial_max}` : <span className="muted">disabled</span>}</td>
+                  <td className="actions">
+                    <button className="btn-ghost" disabled={busy} onClick={() => toggleLock(c)}>{c.locked ? "Unlock" : "Lock"}</button>
+                    <button className="btn-ghost" disabled={busy} onClick={() => setLimits(c)}>Dial range</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div className="row-between">
+          <h2 className="sub">Change log</h2>
+          <select value={area} onChange={(e) => { setArea(e.target.value); loadLog(1, e.target.value); }} style={{ width: 180 }}>
+            <option value="">All areas</option>
+            <option value="campaigns">Campaigns</option>
+            <option value="users">Users</option>
+            <option value="owner">Owner</option>
+            <option value="reports">Reports</option>
+          </select>
+        </div>
+        <div className="table-scroll">
+          <table className="mini">
+            <thead><tr><th>When</th><th>Who</th><th>Area</th><th>Action</th><th>Target</th><th>Old → New</th><th>IP</th></tr></thead>
+            <tbody>
+              {log && log.rows.map((r, i) => (
+                <tr key={i}>
+                  <td>{r.changed_at}</td><td>{r.panel_user}</td><td>{r.area}</td>
+                  <td>{r.action}</td><td>{r.target}</td>
+                  <td className="muted">{r.old_value != null ? r.old_value : "—"} → {r.new_value != null ? r.new_value : "—"}</td>
+                  <td className="muted">{r.client_ip}</td>
+                </tr>
+              ))}
+              {log && log.rows.length === 0 && <tr><td colSpan={7} className="muted">No changes logged.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        {log && log.total > 0 && (
+          <div className="pager">
+            <button className="btn-ghost" disabled={logPage <= 1} onClick={() => loadLog(logPage - 1, area)}>‹ Prev</button>
+            <span className="muted">Page {logPage} / {totalPages} · {log.total} entries</span>
+            <button className="btn-ghost" disabled={logPage >= totalPages} onClick={() => loadLog(logPage + 1, area)}>Next ›</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function Shell({ auth, onLogout }) {
   const [view, setView] = useState("campaigns");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -784,6 +910,7 @@ function Shell({ auth, onLogout }) {
     { key: "leads", label: "Leads" },
     { key: "reports", label: "Reports" },
     { key: "users", label: "Users" },
+    ...(auth.role === "owner" ? [{ key: "owner", label: "Owner" }] : []),
   ];
   const go = (k) => { setView(k); setMenuOpen(false); };
   return (
@@ -807,12 +934,13 @@ function Shell({ auth, onLogout }) {
       </aside>
       <main className="content">
         <button className="menu-toggle" onClick={() => setMenuOpen((o) => !o)} aria-label="Menu">☰</button>
-        {view === "campaigns" && <Campaigns onLogout={onLogout} />}
+        {view === "campaigns" && <Campaigns auth={auth} onLogout={onLogout} />}
         {view === "realtime" && <Realtime onLogout={onLogout} />}
         {view === "calls" && <Calls onLogout={onLogout} />}
         {view === "leads" && <Leads onLogout={onLogout} />}
         {view === "reports" && <Reports onLogout={onLogout} />}
         {view === "users" && <Users auth={auth} onLogout={onLogout} />}
+        {view === "owner" && auth.role === "owner" && <Owner onLogout={onLogout} />}
         <div className="muted foot">VICIdial Client Panel · v0.3</div>
       </main>
     </div>
