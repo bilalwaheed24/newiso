@@ -214,6 +214,25 @@ def can_see_campaign(ctx: dict, campaign_id: str) -> bool:
     return ctx["allowed"] is None or campaign_id in ctx["allowed"]
 
 
+def log_change(user, area, action, target=None, old=None, new=None, request=None):
+    """Write a row to the unified panel change log (never raises)."""
+    try:
+        ip = request.client.host if (request and request.client) else None
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO change_log (changed_at, panel_user, area, action, "
+                "target, old_value, new_value, client_ip) VALUES "
+                "(%s,%s,%s,%s,%s,%s,%s,%s)",
+                (datetime.now(), user, area, action, target,
+                 None if old is None else str(old)[:255],
+                 None if new is None else str(new)[:255], ip),
+            )
+        conn.close()
+    except Exception:
+        pass
+
+
 def campaign_sql(ctx: dict, col: str = "campaign_id"):
     """Return (sql_fragment, params) restricting a query to allowed campaigns."""
     allowed = ctx["allowed"]
@@ -253,7 +272,8 @@ def logout(response: Response):
 @app.get("/api/me")
 def me(ctx: dict = Depends(require_ctx)):
     return {"user": ctx["user"], "full_name": ctx["full_name"],
-            "user_level": ctx["user_level"], "role": ctx["role"]}
+            "user_level": ctx["user_level"], "role": ctx["role"],
+            "user_group": ctx["user_group"]}
 
 
 @app.get("/api/campaigns")
@@ -629,6 +649,286 @@ def recording_download(recording_id: int, ctx: dict = Depends(require_ctx)):
 
 
 # ---------------------------------------------------------------------------
+# Users: list / add / disable / reset password / assign   (writes via API)
+# Owner: per-group agent limits
+# ---------------------------------------------------------------------------
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_\-]{2,20}$")
+PASS_RE = re.compile(r"^[A-Za-z0-9_\-]{2,20}$")
+INTERNAL_USERS = {"panel_api"}
+
+
+class UserIn(BaseModel):
+    user: str
+    password: str
+    full_name: str
+    user_level: int = 1
+    user_group: str = ""
+
+
+class PassIn(BaseModel):
+    password: str
+
+
+class AssignIn(BaseModel):
+    user_group: str = ""
+    user_level: int = 0
+
+
+class LimitIn(BaseModel):
+    user_group: str
+    max_agents: int
+
+
+def get_group_limit(user_group):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT max_agents FROM agent_limits WHERE user_group=%s",
+                        (user_group,))
+            r = cur.fetchone()
+            return int(r["max_agents"]) if r else None
+    finally:
+        conn.close()
+
+
+def count_agents_in_group(user_group):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS c FROM vicidial_users "
+                "WHERE user_group=%s AND active='Y' AND user_level < %s",
+                (user_group, OWNER_LEVEL),
+            )
+            return int(cur.fetchone()["c"])
+    finally:
+        conn.close()
+
+
+def fetch_target_user(username):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT user, full_name, user_level, user_group, active "
+                "FROM vicidial_users WHERE user=%s", (username,),
+            )
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def can_manage(ctx, target):
+    """Can this panel user manage the target vicidial_users row?"""
+    if target["user"] in INTERNAL_USERS:
+        return False
+    if int(target["user_level"] or 0) >= OWNER_LEVEL and ctx["role"] != "owner":
+        return False
+    if ctx["role"] == "owner":
+        return True
+    # client: only own group, agents only
+    return target["user_group"] == ctx["user_group"]
+
+
+@app.get("/api/users")
+def list_users(ctx: dict = Depends(require_ctx)):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if ctx["role"] == "owner":
+                cur.execute(
+                    "SELECT user, full_name, user_level, user_group, active "
+                    "FROM vicidial_users ORDER BY user_group, user")
+            else:
+                cur.execute(
+                    "SELECT user, full_name, user_level, user_group, active "
+                    "FROM vicidial_users WHERE user_group=%s ORDER BY user",
+                    (ctx["user_group"],))
+            rows = [r for r in cur.fetchall() if r["user"] not in INTERNAL_USERS]
+    finally:
+        conn.close()
+    return rows
+
+
+@app.get("/api/user_groups")
+def user_groups(ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        return [{"user_group": ctx["user_group"]}]
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_group, group_name FROM vicidial_user_groups ORDER BY user_group")
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+@app.post("/api/users")
+def add_user(body: UserIn, request: Request, ctx: dict = Depends(require_ctx)):
+    uname = body.user.strip()
+    if not USERNAME_RE.match(uname):
+        raise HTTPException(status_code=400, detail="Username: 2-20 letters/digits/_/-")
+    if not PASS_RE.match(body.password):
+        raise HTTPException(status_code=400, detail="Password: 2-20 letters/digits/_/-")
+    if not body.full_name.strip():
+        raise HTTPException(status_code=400, detail="Full name is required")
+
+    if ctx["role"] == "owner":
+        group = body.user_group.strip() or ctx["user_group"]
+        level = int(body.user_level or 1)
+        if level < 1 or level > 8:
+            raise HTTPException(status_code=400, detail="User level must be 1-8")
+    else:
+        group = ctx["user_group"]      # clients add only into their own group
+        level = 1                       # and only agents
+
+    # group must exist
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS c FROM vicidial_user_groups WHERE user_group=%s", (group,))
+            if cur.fetchone()["c"] == 0:
+                raise HTTPException(status_code=400, detail="User group does not exist")
+    finally:
+        conn.close()
+
+    # enforce per-group agent limit
+    limit = get_group_limit(group)
+    if limit is not None and count_agents_in_group(group) >= limit:
+        raise HTTPException(status_code=409,
+                            detail=f"Agent limit reached for group {group} (max {limit})")
+
+    out = vici_api("add_user", {
+        "agent_user": uname, "agent_pass": body.password,
+        "agent_user_level": str(level), "agent_full_name": body.full_name.strip(),
+        "agent_user_group": group,
+    })
+    if not out.startswith("SUCCESS"):
+        raise HTTPException(status_code=400, detail=out.split(":", 1)[-1].strip()[:160])
+    log_change(ctx["user"], "users", "add", uname,
+               new=f"level={level},group={group}", request=request)
+    return {"ok": True, "user": uname, "user_group": group, "user_level": level}
+
+
+def _update_user_guarded(ctx, username, request, action, extra, old=None, new=None):
+    target = fetch_target_user(username)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not can_manage(ctx, target):
+        raise HTTPException(status_code=403, detail="Not allowed for your account")
+    out = vici_api("update_user", {"agent_user": username, **extra})
+    if not out.startswith("SUCCESS"):
+        raise HTTPException(status_code=400, detail=out.split(":", 1)[-1].strip()[:160])
+    log_change(ctx["user"], "users", action, username, old=old, new=new, request=request)
+    return out
+
+
+@app.post("/api/users/{username}/disable")
+def disable_user(username: str, request: Request, ctx: dict = Depends(require_ctx)):
+    if username == ctx["user"]:
+        raise HTTPException(status_code=400, detail="You cannot disable yourself")
+    _update_user_guarded(ctx, username, request, "disable", {"active": "N"},
+                         old="Y", new="N")
+    return {"ok": True, "user": username, "active": "N"}
+
+
+@app.post("/api/users/{username}/enable")
+def enable_user(username: str, request: Request, ctx: dict = Depends(require_ctx)):
+    _update_user_guarded(ctx, username, request, "enable", {"active": "Y"},
+                         old="N", new="Y")
+    return {"ok": True, "user": username, "active": "Y"}
+
+
+@app.post("/api/users/{username}/reset-password")
+def reset_password(username: str, body: PassIn, request: Request,
+                   ctx: dict = Depends(require_ctx)):
+    if not PASS_RE.match(body.password):
+        raise HTTPException(status_code=400, detail="Password: 2-20 letters/digits/_/-")
+    _update_user_guarded(ctx, username, request, "reset_password",
+                         {"agent_pass": body.password}, new="(changed)")
+    return {"ok": True, "user": username}
+
+
+@app.post("/api/users/{username}/assign")
+def assign_user(username: str, body: AssignIn, request: Request,
+                ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can reassign users")
+    extra, new = {}, []
+    if body.user_group.strip():
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS c FROM vicidial_user_groups WHERE user_group=%s",
+                            (body.user_group.strip(),))
+                if cur.fetchone()["c"] == 0:
+                    raise HTTPException(status_code=400, detail="User group does not exist")
+        finally:
+            conn.close()
+        extra["agent_user_group"] = body.user_group.strip()
+        new.append(f"group={body.user_group.strip()}")
+    if body.user_level and 1 <= int(body.user_level) <= 8:
+        extra["agent_user_level"] = str(int(body.user_level))
+        new.append(f"level={int(body.user_level)}")
+    if not extra:
+        raise HTTPException(status_code=400, detail="Nothing to change")
+    _update_user_guarded(ctx, username, request, "assign", extra, new=",".join(new))
+    return {"ok": True, "user": username}
+
+
+@app.get("/api/owner/agent-limits")
+def get_agent_limits(ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner only")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_group, group_name FROM vicidial_user_groups ORDER BY user_group")
+            groups = cur.fetchall()
+            cur.execute(
+                "SELECT user_group, COUNT(*) AS c FROM vicidial_users "
+                "WHERE active='Y' AND user_level < %s GROUP BY user_group",
+                (OWNER_LEVEL,))
+            counts = {r["user_group"]: int(r["c"]) for r in cur.fetchall()}
+    finally:
+        conn.close()
+    lconn = get_conn(database=PANEL_DB)
+    try:
+        with lconn.cursor() as cur:
+            cur.execute("SELECT user_group, max_agents FROM agent_limits")
+            limits = {r["user_group"]: int(r["max_agents"]) for r in cur.fetchall()}
+    finally:
+        lconn.close()
+    return [{"user_group": g["user_group"], "group_name": g["group_name"],
+             "current_agents": counts.get(g["user_group"], 0),
+             "max_agents": limits.get(g["user_group"])} for g in groups]
+
+
+@app.put("/api/owner/agent-limits")
+def set_agent_limit(body: LimitIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner only")
+    if body.max_agents < 0:
+        raise HTTPException(status_code=400, detail="max_agents must be >= 0")
+    old = get_group_limit(body.user_group)
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO agent_limits (user_group, max_agents, updated_at, updated_by) "
+                "VALUES (%s,%s,%s,%s) ON DUPLICATE KEY UPDATE "
+                "max_agents=VALUES(max_agents), updated_at=VALUES(updated_at), "
+                "updated_by=VALUES(updated_by)",
+                (body.user_group, body.max_agents, datetime.now(), ctx["user"]),
+            )
+    finally:
+        conn.close()
+    log_change(ctx["user"], "owner", "set_agent_limit", body.user_group,
+               old=old, new=body.max_agents, request=request)
+    return {"ok": True, "user_group": body.user_group, "max_agents": body.max_agents}
+
+
+# ---------------------------------------------------------------------------
 # Leads: lists overview, CSV preview, import (add_lead API / batch fallback)
 # ---------------------------------------------------------------------------
 
@@ -755,17 +1055,21 @@ async def leads_preview(file: UploadFile = File(...),
     }
 
 
-def vici_add_lead(list_id, fields, duplicate_check):
-    data = {
-        "source": "panel", "user": PANEL_API_USER, "pass": PANEL_API_PASS,
-        "function": "add_lead", "list_id": list_id,
-        "duplicate_check": duplicate_check,
-    }
-    data.update({k: v for k, v in fields.items() if v})
+def vici_api(function, extra):
+    """Call the VICIdial Non-Agent API as the api-only panel_api user."""
+    data = {"source": "panel", "user": PANEL_API_USER, "pass": PANEL_API_PASS,
+            "function": function}
+    data.update({k: v for k, v in extra.items() if v not in (None, "")})
     enc = urllib.parse.urlencode(data).encode()
     req = urllib.request.Request(VICI_API_URL, data=enc)
     with urllib.request.urlopen(req, timeout=20) as r:  # noqa: S310 (fixed localhost URL)
         return r.read().decode(errors="replace").strip()
+
+
+def vici_add_lead(list_id, fields, duplicate_check):
+    extra = {"list_id": list_id, "duplicate_check": duplicate_check}
+    extra.update(fields)
+    return vici_api("add_lead", extra)
 
 
 def batch_insert(list_id, mapped_rows):

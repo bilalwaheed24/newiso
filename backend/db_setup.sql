@@ -28,9 +28,29 @@ GRANT SELECT                 ON asterisk.vicidial_user_groups  TO 'panel'@'127.0
 GRANT SELECT                 ON asterisk.vicidial_lists        TO 'panel'@'127.0.0.1';
 GRANT SELECT, INSERT         ON asterisk.vicidial_list         TO 'panel'@'127.0.0.1';
 
+-- realtime + calls/recordings (read-only)
+GRANT SELECT ON asterisk.vicidial_live_agents TO 'panel'@'localhost';
+GRANT SELECT ON asterisk.vicidial_auto_calls  TO 'panel'@'localhost';
+GRANT SELECT ON asterisk.vicidial_log         TO 'panel'@'localhost';
+GRANT SELECT ON asterisk.vicidial_closer_log  TO 'panel'@'localhost';
+GRANT SELECT ON asterisk.recording_log        TO 'panel'@'localhost';
+GRANT SELECT ON asterisk.vicidial_statuses    TO 'panel'@'localhost';
+GRANT SELECT ON asterisk.vicidial_live_agents TO 'panel'@'127.0.0.1';
+GRANT SELECT ON asterisk.vicidial_auto_calls  TO 'panel'@'127.0.0.1';
+GRANT SELECT ON asterisk.vicidial_log         TO 'panel'@'127.0.0.1';
+GRANT SELECT ON asterisk.vicidial_closer_log  TO 'panel'@'127.0.0.1';
+GRANT SELECT ON asterisk.recording_log        TO 'panel'@'127.0.0.1';
+GRANT SELECT ON asterisk.vicidial_statuses    TO 'panel'@'127.0.0.1';
+-- NOTE: user writes (add/disable/reset/assign) go through the Non-Agent API as
+-- the panel_api user — the panel MySQL user has NO write access to vicidial_users.
+
 -- panel's own DB
-GRANT SELECT, INSERT ON client_panel.campaign_toggle_log TO 'panel'@'localhost';
-GRANT SELECT, INSERT ON client_panel.campaign_toggle_log TO 'panel'@'127.0.0.1';
+GRANT SELECT, INSERT         ON client_panel.campaign_toggle_log TO 'panel'@'localhost';
+GRANT SELECT, INSERT         ON client_panel.campaign_toggle_log TO 'panel'@'127.0.0.1';
+GRANT SELECT, INSERT         ON client_panel.change_log          TO 'panel'@'localhost';
+GRANT SELECT, INSERT         ON client_panel.change_log          TO 'panel'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON client_panel.agent_limits        TO 'panel'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON client_panel.agent_limits        TO 'panel'@'127.0.0.1';
 FLUSH PRIVILEGES;
 
 -- ---------------------------------------------------------------------------
@@ -51,14 +71,40 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_toggle_log (
   KEY k_changed (changed_at)
 );
 
+-- unified change log (every change from any screen)
+CREATE TABLE IF NOT EXISTS client_panel.change_log (
+  id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  changed_at  DATETIME     NOT NULL,
+  panel_user  VARCHAR(60)  NOT NULL,
+  area        VARCHAR(30)  NOT NULL,
+  action      VARCHAR(40)  NOT NULL,
+  target      VARCHAR(100),
+  old_value   VARCHAR(255),
+  new_value   VARCHAR(255),
+  client_ip   VARCHAR(45),
+  KEY k_when (changed_at), KEY k_area (area)
+);
+
+-- owner-configured max agents per user group (client)
+CREATE TABLE IF NOT EXISTS client_panel.agent_limits (
+  user_group  VARCHAR(40) NOT NULL PRIMARY KEY,
+  max_agents  INT         NOT NULL DEFAULT 0,
+  updated_at  DATETIME,
+  updated_by  VARCHAR(60)
+);
+
 -- ---------------------------------------------------------------------------
 -- 3) VICIdial API user for lead import (Non-Agent API, add_lead only).
 --    Password is random and stored only in .env (PANEL_API_PASS). This user
 --    is API-only (cannot log into admin/agent) and limited to add_lead.
 -- ---------------------------------------------------------------------------
+-- Functions enabled: add_lead (leads), add_user + update_user (user mgmt).
+-- modify_users=1 lets it add/modify users BELOW its own level (8); it can never
+-- touch owners (level 9). No delete_users (panel disables via active='N', never
+-- hard-deletes).
 -- INSERT INTO asterisk.vicidial_users
---   (user, pass, full_name, user_level, active, user_group,
---    vdc_agent_api_access, modify_leads, api_allowed_functions, api_only_user)
+--   (user, pass, full_name, user_level, active, user_group, vdc_agent_api_access,
+--    modify_leads, modify_users, api_allowed_functions, api_only_user)
 -- VALUES
---   ('panel_api', '<PANEL_API_PASS>', 'Panel API (add_lead)', 8, 'Y', 'ADMIN',
---    '1', '1', ' add_lead ', '1');
+--   ('panel_api', '<PANEL_API_PASS>', 'Panel API', 8, 'Y', 'ADMIN', '1',
+--    '1', '1', ' add_lead add_user update_user ', '1');

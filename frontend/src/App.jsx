@@ -550,6 +550,130 @@ function Calls({ onLogout }) {
   );
 }
 
+function Users({ auth, onLogout }) {
+  const isOwner = auth.role === "owner";
+  const [users, setUsers] = useState(null);
+  const [groups, setGroups] = useState([]);
+  const [limits, setLimits] = useState(null);
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [form, setForm] = useState({ user: "", password: "", full_name: "", user_level: 1, user_group: "" });
+
+  const load = useCallback(async () => {
+    setErr("");
+    try {
+      setUsers(await api("/api/users"));
+      setGroups(await api("/api/user_groups"));
+      if (isOwner) setLimits(await api("/api/owner/agent-limits"));
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout, isOwner]);
+  useEffect(() => { load(); }, [load]);
+
+  const act = async (fn) => {
+    setBusy(true); setErr(""); setMsg("");
+    try { await fn(); await load(); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+
+  const addAgent = () => act(async () => {
+    await api("/api/users", { method: "POST", body: { ...form, user_level: Number(form.user_level) } });
+    setMsg(`Agent ${form.user} added.`);
+    setForm({ user: "", password: "", full_name: "", user_level: 1, user_group: "" });
+  });
+  const toggleActive = (u) => act(async () => {
+    await api(`/api/users/${encodeURIComponent(u.user)}/${u.active === "Y" ? "disable" : "enable"}`, { method: "POST" });
+  });
+  const resetPw = (u) => {
+    const p = window.prompt(`New password for ${u.user} (2-20 chars):`);
+    if (!p) return;
+    act(async () => { await api(`/api/users/${encodeURIComponent(u.user)}/reset-password`, { method: "POST", body: { password: p } }); setMsg(`Password reset for ${u.user}.`); });
+  };
+  const assign = (u) => {
+    const g = window.prompt(`Move ${u.user} to user group (blank = keep ${u.user_group}):`, u.user_group);
+    if (g === null) return;
+    act(async () => { await api(`/api/users/${encodeURIComponent(u.user)}/assign`, { method: "POST", body: { user_group: g } }); setMsg(`${u.user} reassigned.`); });
+  };
+  const setLimit = (g) => {
+    const v = window.prompt(`Max agents for group ${g.user_group} (currently ${g.max_agents ?? "unlimited"}):`, g.max_agents ?? "");
+    if (v === null || v === "") return;
+    act(async () => { await api("/api/owner/agent-limits", { method: "PUT", body: { user_group: g.user_group, max_agents: Number(v) } }); setMsg(`Limit set for ${g.user_group}.`); });
+  };
+
+  return (
+    <div>
+      <h1 className="page-title">Users</h1>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+
+      <div className="card">
+        <h2 className="sub">Add agent</h2>
+        <div className="filters">
+          <div><label>Username</label><input value={form.user} onChange={(e) => setForm({ ...form, user: e.target.value })} /></div>
+          <div><label>Password</label><input value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} /></div>
+          <div><label>Full name</label><input value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} /></div>
+          {isOwner && <div><label>Level (1-8)</label><input type="number" min="1" max="8" value={form.user_level} onChange={(e) => setForm({ ...form, user_level: e.target.value })} /></div>}
+          {isOwner && <div><label>User group</label>
+            <select value={form.user_group} onChange={(e) => setForm({ ...form, user_group: e.target.value })}>
+              <option value="">— choose —</option>
+              {groups.map((g) => <option key={g.user_group} value={g.user_group}>{g.user_group}{g.group_name ? ` (${g.group_name})` : ""}</option>)}
+            </select></div>}
+        </div>
+        <button className="btn-primary inline" disabled={busy || !form.user || !form.password || !form.full_name || (isOwner && !form.user_group)} onClick={addAgent}>
+          {busy ? "Saving…" : "Add agent"}
+        </button>
+        {!isOwner && <div className="muted" style={{ marginTop: 8 }}>New agents join your group ({auth.user_group || "—"}) as level 1.</div>}
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <h2 className="sub">Agents</h2>
+        <div className="table-scroll">
+          <table className="mini">
+            <thead><tr><th>User</th><th>Name</th><th>Level</th><th>Group</th><th>Active</th><th>Actions</th></tr></thead>
+            <tbody>
+              {users && users.map((u) => (
+                <tr key={u.user}>
+                  <td>{u.user}</td><td>{u.full_name}</td><td className="num">{u.user_level}</td>
+                  <td className="muted">{u.user_group}</td>
+                  <td><span className={`badge ${u.active === "Y" ? "on" : "off"}`}>{u.active === "Y" ? "active" : "disabled"}</span></td>
+                  <td className="actions">
+                    <button className="btn-ghost" disabled={busy} onClick={() => toggleActive(u)}>{u.active === "Y" ? "Disable" : "Enable"}</button>
+                    <button className="btn-ghost" disabled={busy} onClick={() => resetPw(u)}>Reset pw</button>
+                    {isOwner && <button className="btn-ghost" disabled={busy} onClick={() => assign(u)}>Assign</button>}
+                  </td>
+                </tr>
+              ))}
+              {users && users.length === 0 && <tr><td colSpan={6} className="muted">No users.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {isOwner && limits && (
+        <div className="card" style={{ marginTop: 14 }}>
+          <h2 className="sub">Agent limits per group</h2>
+          <div className="table-scroll">
+            <table className="mini">
+              <thead><tr><th>Group</th><th className="num">Current</th><th className="num">Max</th><th></th></tr></thead>
+              <tbody>
+                {limits.map((g) => (
+                  <tr key={g.user_group}>
+                    <td>{g.user_group} <span className="muted">{g.group_name}</span></td>
+                    <td className="num">{g.current_agents}</td>
+                    <td className="num">{g.max_agents ?? "∞"}</td>
+                    <td><button className="btn-ghost" disabled={busy} onClick={() => setLimit(g)}>Set limit</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Shell({ auth, onLogout }) {
   const [view, setView] = useState("campaigns");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -558,6 +682,7 @@ function Shell({ auth, onLogout }) {
     { key: "realtime", label: "Real-time" },
     { key: "calls", label: "Calls" },
     { key: "leads", label: "Leads" },
+    { key: "users", label: "Users" },
   ];
   const go = (k) => { setView(k); setMenuOpen(false); };
   return (
@@ -585,6 +710,7 @@ function Shell({ auth, onLogout }) {
         {view === "realtime" && <Realtime onLogout={onLogout} />}
         {view === "calls" && <Calls onLogout={onLogout} />}
         {view === "leads" && <Leads onLogout={onLogout} />}
+        {view === "users" && <Users auth={auth} onLogout={onLogout} />}
         <div className="muted foot">VICIdial Client Panel · v0.3</div>
       </main>
     </div>

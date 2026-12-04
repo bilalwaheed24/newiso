@@ -133,6 +133,9 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 .rec { border-left: 2px solid var(--line); padding-left: 10px; }
 .rec-play { display: flex; align-items: center; gap: 12px; margin-top: 4px; flex-wrap: wrap; }
 .rec-play audio { height: 34px; }
+.actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.actions .btn-ghost { border: 1px solid var(--line); padding: 4px 8px; font-size: 12px; }
+.ok-msg { color: var(--on); font-size: 13px; margin-bottom: 12px; }
 @media (max-width: 680px) {
   .sidebar {
     position: fixed; inset: 0 auto 0 0; z-index: 40; transform: translateX(-100%);
