@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS campaign_settings (
   campaign_id VARCHAR(20) NOT NULL PRIMARY KEY, locked TINYINT NOT NULL DEFAULT 0,
   dial_min DECIMAL(4,2) DEFAULT NULL, dial_max DECIMAL(4,2) DEFAULT NULL,
   updated_at DATETIME, updated_by VARCHAR(60));
+CREATE TABLE IF NOT EXISTS panel_settings (
+  skey VARCHAR(40) NOT NULL PRIMARY KEY, svalue VARCHAR(100),
+  updated_at DATETIME, updated_by VARCHAR(60));
+INSERT IGNORE INTO panel_settings (skey,svalue,updated_at) VALUES ('stuck_minutes','10',NOW());
 SQL
 
 # --- 4) Panel MySQL user (least privilege) ---
@@ -100,10 +104,12 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT ON $DB_NAME.vicidial_closer_log TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.recording_log TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_statuses TO 'panel'@'$H';
+    GRANT SELECT ON $DB_NAME.vicidial_pause_codes TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $PANEL_DB.campaign_toggle_log TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $PANEL_DB.change_log TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.agent_limits TO 'panel'@'$H';
-    GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.campaign_settings TO 'panel'@'$H';"
+    GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.campaign_settings TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.panel_settings TO 'panel'@'$H';"
 done
 mysql -e "FLUSH PRIVILEGES;"
 

@@ -38,6 +38,8 @@ GRANT SELECT ON asterisk.vicidial_log         TO 'panel'@'localhost';
 GRANT SELECT ON asterisk.vicidial_closer_log  TO 'panel'@'localhost';
 GRANT SELECT ON asterisk.recording_log        TO 'panel'@'localhost';
 GRANT SELECT ON asterisk.vicidial_statuses    TO 'panel'@'localhost';
+GRANT SELECT ON asterisk.vicidial_pause_codes TO 'panel'@'localhost';
+GRANT SELECT ON asterisk.vicidial_pause_codes TO 'panel'@'127.0.0.1';
 GRANT SELECT ON asterisk.vicidial_live_agents TO 'panel'@'127.0.0.1';
 GRANT SELECT ON asterisk.vicidial_auto_calls  TO 'panel'@'127.0.0.1';
 GRANT SELECT ON asterisk.vicidial_log         TO 'panel'@'127.0.0.1';
@@ -56,6 +58,8 @@ GRANT SELECT, INSERT, UPDATE ON client_panel.agent_limits        TO 'panel'@'loc
 GRANT SELECT, INSERT, UPDATE ON client_panel.agent_limits        TO 'panel'@'127.0.0.1';
 GRANT SELECT, INSERT, UPDATE ON client_panel.campaign_settings   TO 'panel'@'localhost';
 GRANT SELECT, INSERT, UPDATE ON client_panel.campaign_settings   TO 'panel'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE ON client_panel.panel_settings      TO 'panel'@'localhost';
+GRANT SELECT, INSERT, UPDATE ON client_panel.panel_settings      TO 'panel'@'127.0.0.1';
 FLUSH PRIVILEGES;
 
 -- ---------------------------------------------------------------------------
@@ -96,6 +100,14 @@ CREATE TABLE IF NOT EXISTS client_panel.agent_limits (
   max_agents  INT         NOT NULL DEFAULT 0,
   updated_at  DATETIME,
   updated_by  VARCHAR(60)
+);
+
+-- misc panel settings (e.g. realtime stuck_minutes)
+CREATE TABLE IF NOT EXISTS client_panel.panel_settings (
+  skey       VARCHAR(40) NOT NULL PRIMARY KEY,
+  svalue     VARCHAR(100),
+  updated_at DATETIME,
+  updated_by VARCHAR(60)
 );
 
 -- owner-configured per-campaign controls: lock + allowed client dial range

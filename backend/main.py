@@ -233,6 +233,31 @@ def log_change(user, area, action, target=None, old=None, new=None, request=None
         pass
 
 
+def get_setting(key, default=None):
+    try:
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            cur.execute("SELECT svalue FROM panel_settings WHERE skey=%s", (key,))
+            r = cur.fetchone()
+        conn.close()
+        return r["svalue"] if r else default
+    except Exception:
+        return default
+
+
+def set_setting(key, value, user):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO panel_settings (skey, svalue, updated_at, updated_by) "
+                "VALUES (%s,%s,%s,%s) ON DUPLICATE KEY UPDATE "
+                "svalue=VALUES(svalue), updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
+                (key, str(value), datetime.now(), user))
+    finally:
+        conn.close()
+
+
 def campaign_sql(ctx: dict, col: str = "campaign_id"):
     """Return (sql_fragment, params) restricting a query to allowed campaigns."""
     allowed = ctx["allowed"]
@@ -422,104 +447,183 @@ def set_dial_level(campaign_id: str, body: DialLevelIn, request: Request,
 
 
 # ---------------------------------------------------------------------------
-# Real-time dashboard (read-only, polled by the client every 5s)
+# Real-time dashboard (read-only, polled every 5s)
+# Agent buckets: READY->ready; PAUSED->paused; INCALL/QUEUE/CLOSER/MQUEUE
+# refined via the agent's auto_call: LIVE->on call, DISCONNECT/BUSY->dead call,
+# none->wrap-up (dispositioning).
 # ---------------------------------------------------------------------------
+STATUS_WORD = {"ready": "Ready", "on_call": "On call", "paused": "Paused",
+               "wrapup": "Wrap-up", "dead_call": "Dead call"}
+
 
 @app.get("/api/realtime")
-def realtime(ctx: dict = Depends(require_ctx)):
-    cf, cp = campaign_sql(ctx)
+def realtime(ctx: dict = Depends(require_ctx), campaign: str = "", user_group: str = ""):
+    # optional narrowing filters (still inside the user's allowed scope)
+    base_cf, base_cp = campaign_sql(ctx)
+    extra_cf, extra_cp = "", []
+    if campaign and can_see_campaign(ctx, campaign):
+        extra_cf, extra_cp = " AND campaign_id = %s", [campaign]
+    cf = base_cf + extra_cf
+    cp = base_cp + extra_cp
+
+    stuck_min = _to_float(get_setting("stuck_minutes", "10"), 10.0)
+    stuck_secs = stuck_min * 60
+
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # --- agents ---
+            # agents (+ full name, + their current auto_call status)
             cur.execute(
-                "SELECT user, campaign_id, status, calls_today, "
-                "GREATEST(0, UNIX_TIMESTAMP() - UNIX_TIMESTAMP(last_state_change)) AS secs "
-                "FROM vicidial_live_agents WHERE 1=1" + cf +
-                " ORDER BY status, user", cp,
+                "SELECT la.user, la.campaign_id, la.status, la.calls_today, la.pause_code, "
+                "GREATEST(0, UNIX_TIMESTAMP()-UNIX_TIMESTAMP(la.last_state_change)) AS secs, "
+                "vu.full_name, vu.user_group, ac.status AS call_status "
+                "FROM vicidial_live_agents la "
+                "LEFT JOIN vicidial_users vu ON vu.user = la.user "
+                "LEFT JOIN vicidial_auto_calls ac ON ac.uniqueid = la.uniqueid "
+                "WHERE 1=1" + cf.replace("campaign_id", "la.campaign_id"), cp,
             )
             agents = cur.fetchall()
-            # --- live calls ---
+            # inbound handled today per agent (closer log)
             cur.execute(
-                "SELECT call_type, status, COUNT(*) AS c "
-                "FROM vicidial_auto_calls WHERE 1=1" + cf +
-                " GROUP BY call_type, status", cp,
-            )
-            calls_raw = cur.fetchall()
-            # --- today, per campaign (outbound log) ---
+                "SELECT user, COUNT(*) AS c FROM vicidial_closer_log "
+                "WHERE call_date >= CURDATE()" + cf + " GROUP BY user", cp)
+            inbound_today = {r["user"]: int(r["c"]) for r in cur.fetchall()}
+            # calls waiting (inbound, not yet connected)
             cur.execute(
-                "SELECT campaign_id, COUNT(*) AS calls, "
-                "SUM(length_in_sec>0) AS answered, "
-                "SUM(status='SALE') AS sales "
-                "FROM vicidial_log WHERE call_date >= CURDATE()" + cf +
-                " GROUP BY campaign_id", cp,
-            )
+                "SELECT campaign_id, phone_number, callerid, "
+                "GREATEST(0, UNIX_TIMESTAMP()-UNIX_TIMESTAMP(call_time)) AS wait "
+                "FROM vicidial_auto_calls WHERE call_type='IN' "
+                "AND status IN ('LIVE','RINGING')" + cf + " ORDER BY wait DESC", cp)
+            waiting_rows = cur.fetchall()
+            # pause code names
+            cur.execute("SELECT pause_code, pause_code_name FROM vicidial_pause_codes")
+            pause_names = {r["pause_code"]: r["pause_code_name"] for r in cur.fetchall()}
+            # campaigns (visible)
+            cur.execute("SELECT campaign_id, campaign_name, active, auto_dial_level FROM vicidial_campaigns")
+            camps = [c for c in cur.fetchall()
+                     if can_see_campaign(ctx, c["campaign_id"])
+                     and (not campaign or c["campaign_id"] == campaign)]
+            # hopper per campaign
+            cur.execute("SELECT campaign_id, COUNT(*) AS cnt FROM vicidial_hopper"
+                        " WHERE 1=1" + cf + " GROUP BY campaign_id", cp)
+            hopper = {r["campaign_id"]: int(r["cnt"]) for r in cur.fetchall()}
+            # dialable (NEW leads in each campaign's active lists)
+            cur.execute(
+                "SELECT vl2.campaign_id AS campaign_id, COUNT(*) AS cnt "
+                "FROM vicidial_list v JOIN vicidial_lists vl2 ON v.list_id=vl2.list_id "
+                "WHERE v.status='NEW' AND vl2.active='Y'" +
+                cf.replace("campaign_id", "vl2.campaign_id") + " GROUP BY vl2.campaign_id", cp)
+            dialable = {r["campaign_id"]: int(r["cnt"]) for r in cur.fetchall()}
+            # active lists per campaign (to tell "list inactive" vs "no new leads")
+            cur.execute("SELECT campaign_id, SUM(active='Y') AS active_lists FROM vicidial_lists"
+                        " WHERE 1=1" + cf + " GROUP BY campaign_id", cp)
+            active_lists = {r["campaign_id"]: int(r["active_lists"] or 0) for r in cur.fetchall()}
+            # today per campaign (calls / answered / dropped)
+            cur.execute(
+                "SELECT campaign_id, COUNT(*) AS calls, SUM(length_in_sec>0) AS answered, "
+                "SUM(status='DROP') AS dropped FROM vicidial_log "
+                "WHERE call_date >= CURDATE()" + cf + " GROUP BY campaign_id", cp)
             log_today = {r["campaign_id"]: r for r in cur.fetchall()}
-            # --- today, per campaign (inbound/transfers via closer log) ---
-            cur.execute(
-                "SELECT campaign_id, COUNT(*) AS transfers, "
-                "SUM(status='SALE') AS sales "
-                "FROM vicidial_closer_log WHERE call_date >= CURDATE()" + cf +
-                " GROUP BY campaign_id", cp,
-            )
-            closer_today = {r["campaign_id"]: r for r in cur.fetchall()}
-            # campaign names (visible set)
-            cur.execute("SELECT campaign_id, campaign_name FROM vicidial_campaigns")
-            names = {r["campaign_id"]: r["campaign_name"]
-                     for r in cur.fetchall() if can_see_campaign(ctx, r["campaign_id"])}
     finally:
         conn.close()
 
-    def bucket(status):
-        s = (status or "").upper()
+    # --- agent buckets ---
+    def bucketize(a):
+        s = (a["status"] or "").upper()
         if s == "READY":
             return "ready"
-        if s in ("INCALL", "QUEUE"):
-            return "in_call"
-        if s in ("PAUSED", "PAUSE"):
+        if s == "PAUSED":
             return "paused"
-        return "other"
+        cs = (a["call_status"] or "")
+        if cs == "LIVE":
+            return "on_call"
+        if cs in ("DISCONNECT", "BUSY"):
+            return "dead_call"
+        if cs == "":
+            return "wrapup"
+        return "on_call"
 
-    agent_counts = {"ready": 0, "in_call": 0, "paused": 0, "other": 0}
+    counters = {"logged_in": 0, "ready": 0, "on_call": 0, "paused": 0,
+                "wrapup": 0, "dead_call": 0, "calls_waiting": len(waiting_rows)}
     agent_list = []
     for a in agents:
-        b = bucket(a["status"])
-        agent_counts[b] += 1
+        if user_group and a["user_group"] != user_group:
+            continue
+        b = bucketize(a)
+        secs = int(a["secs"] or 0)
+        stuck = b in ("paused", "dead_call") and secs > stuck_secs
+        color = {"ready": "green", "on_call": "blue", "paused": "yellow",
+                 "wrapup": "blue", "dead_call": "red"}[b]
+        if stuck:
+            color = "red"
+        counters["logged_in"] += 1
+        counters[b] += 1
         agent_list.append({
-            "user": a["user"], "campaign_id": a["campaign_id"],
-            "status": a["status"], "bucket": b,
-            "secs_in_status": int(a["secs"] or 0),
+            "user": a["user"], "full_name": a["full_name"] or a["user"],
+            "status_word": STATUS_WORD[b], "bucket": b, "color": color,
+            "secs_in_status": secs, "stuck": stuck,
+            "campaign_id": a["campaign_id"],
             "calls_today": int(a["calls_today"] or 0),
+            "inbound_today": inbound_today.get(a["user"], 0),
+            "pause_code": a["pause_code"] if b == "paused" else None,
+            "pause_name": pause_names.get(a["pause_code"]) if b == "paused" else None,
         })
 
-    outbound = inbound = waiting = 0
-    for r in calls_raw:
-        c = int(r["c"])
-        if (r["call_type"] or "") == "IN":
-            inbound += c
-        else:
-            outbound += c
-        if (r["status"] or "") == "LIVE":
-            waiting += c
+    # agents logged in per campaign
+    agents_per_camp = {}
+    for a in agent_list:
+        agents_per_camp[a["campaign_id"]] = agents_per_camp.get(a["campaign_id"], 0) + 1
 
-    today = []
-    for cid, cname in sorted(names.items()):
+    # --- campaign health strip ---
+    strip = []
+    for c in sorted(camps, key=lambda x: x["campaign_id"]):
+        cid = c["campaign_id"]
         lg = log_today.get(cid, {})
-        cl = closer_today.get(cid, {})
-        today.append({
-            "campaign_id": cid, "campaign_name": cname,
-            "calls": int(lg.get("calls") or 0),
-            "answered": int(lg.get("answered") or 0),
-            "transfers": int(cl.get("transfers") or 0),
-            "sales": int(lg.get("sales") or 0) + int(cl.get("sales") or 0),
+        calls = int(lg.get("calls") or 0)
+        answered = int(lg.get("answered") or 0)
+        dropped = int(lg.get("dropped") or 0)
+        dropped_pct = round((dropped / calls * 100), 1) if calls else 0.0
+        hop = hopper.get(cid, 0)
+        dial = dialable.get(cid, 0)
+        alists = active_lists.get(cid, 0)
+        logged = agents_per_camp.get(cid, 0)
+        warnings = []
+        if hop == 0:
+            if c["active"] != "Y":
+                reason = "campaign off"
+            elif alists == 0:
+                reason = "list inactive"
+            elif dial == 0:
+                reason = "no new leads"
+            else:
+                reason = "hopper not loaded yet"
+            warnings.append(f"Hopper empty ({reason})")
+        if dropped_pct > 3:
+            warnings.append(f"Dropped calls {dropped_pct}%, above the 3% limit")
+        if c["active"] == "Y" and logged == 0:
+            warnings.append("No agents logged in")
+        strip.append({
+            "campaign_id": cid, "campaign_name": c["campaign_name"],
+            "active": c["active"], "dial_level": _to_float(c["auto_dial_level"]),
+            "hopper": hop, "dialable": dial, "calls": calls, "answered": answered,
+            "dropped_pct": dropped_pct, "agents_logged_in": logged,
+            "warnings": warnings,
         })
 
+    waiting = [{"queue": w["campaign_id"],
+                "wait_secs": int(w["wait"] or 0),
+                "caller": w["phone_number"] or w["callerid"] or "unknown"}
+               for w in waiting_rows]
+
+    now = datetime.now().astimezone()
     return {
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
-        "agents": {"counts": agent_counts, "total": len(agent_list), "list": agent_list},
-        "calls": {"outbound": outbound, "inbound": inbound,
-                  "waiting": waiting, "total": outbound + inbound},
-        "today": today,
+        "generated_at": now.isoformat(timespec="seconds"),
+        "tz": now.tzname() or time.strftime("%Z"),
+        "stuck_minutes": stuck_min,
+        "counters": counters,
+        "campaigns": strip,
+        "agents": agent_list,
+        "waiting": waiting,
     }
 
 
@@ -1189,6 +1293,30 @@ def set_campaign_settings(body: CampaignSettingIn, request: Request,
     log_change(ctx["user"], "owner", "campaign_settings", body.campaign_id,
                new=f"locked={body.locked},dial={dmin}-{dmax}", request=request)
     return {"ok": True, "campaign_id": body.campaign_id}
+
+
+class SettingIn(BaseModel):
+    stuck_minutes: float
+
+
+@app.get("/api/owner/settings")
+def get_owner_settings(ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner only")
+    return {"stuck_minutes": _to_float(get_setting("stuck_minutes", "10"), 10.0)}
+
+
+@app.put("/api/owner/settings")
+def put_owner_settings(body: SettingIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner only")
+    if not (1 <= body.stuck_minutes <= 120):
+        raise HTTPException(status_code=400, detail="stuck_minutes must be 1-120")
+    old = get_setting("stuck_minutes", "10")
+    set_setting("stuck_minutes", body.stuck_minutes, ctx["user"])
+    log_change(ctx["user"], "owner", "set_stuck_minutes", "realtime",
+               old=old, new=body.stuck_minutes, request=request)
+    return {"ok": True, "stuck_minutes": body.stuck_minutes}
 
 
 @app.get("/api/owner/change-log")

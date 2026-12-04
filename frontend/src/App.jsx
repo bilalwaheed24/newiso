@@ -350,15 +350,51 @@ function fmtDuration(s) {
   return m > 0 ? `${m}m ${sec}s` : `${sec}s`;
 }
 
-function Realtime({ onLogout }) {
+function fmtMMSS(s) {
+  s = Math.max(0, Math.floor(s));
+  const m = Math.floor(s / 60), sec = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+const RT_COUNTERS = [
+  ["logged_in", "logged in"], ["ready", "ready"], ["on_call", "on call"],
+  ["paused", "paused"], ["wrapup", "wrap-up"], ["dead_call", "dead call"],
+  ["calls_waiting", "calls waiting"],
+];
+
+function Realtime({ auth, onLogout }) {
+  const LS_KEY = `rt_filters_${auth.user}`;
+  const isOwner = auth.role === "owner";
   const [data, setData] = useState(null);
   const [err, setErr] = useState("");
   const [paused, setPaused] = useState(false);
+  const [campaigns, setCampaigns] = useState([]);
+  const [groups, setGroups] = useState([]);
+  const [filters, setFilters] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(LS_KEY)) || {}; } catch { return {}; }
+  });
+  const [sort, setSort] = useState({ key: "full_name", dir: 1 });
+  const [ago, setAgo] = useState(0);
+  const lastRef = React.useRef(Date.now());
+
+  useEffect(() => {
+    api("/api/campaigns").then(setCampaigns).catch(() => {});
+    if (isOwner) api("/api/user_groups").then(setGroups).catch(() => {});
+  }, [isOwner]);
+
+  useEffect(() => {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(filters)); } catch { /* ignore */ }
+  }, [LS_KEY, filters]);
 
   const load = useCallback(async () => {
-    try { setData(await api("/api/realtime")); setErr(""); }
-    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
-  }, [onLogout]);
+    try {
+      const q = new URLSearchParams();
+      if (filters.campaign) q.set("campaign", filters.campaign);
+      if (filters.user_group) q.set("user_group", filters.user_group);
+      setData(await api(`/api/realtime?${q.toString()}`));
+      lastRef.current = Date.now(); setErr("");
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [filters, onLogout]);
 
   useEffect(() => {
     load();
@@ -367,75 +403,154 @@ function Realtime({ onLogout }) {
     return () => clearInterval(t);
   }, [load, paused]);
 
-  const a = data?.agents, c = data?.calls;
+  useEffect(() => {
+    const t = setInterval(() => setAgo(Math.round((Date.now() - lastRef.current) / 1000)), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  const setF = (k, v) => setFilters((o) => ({ ...o, [k]: v }));
+  const onSort = (key) => setSort((s) => ({ key, dir: s.key === key ? -s.dir : 1 }));
+
+  const agents = React.useMemo(() => {
+    let list = data?.agents || [];
+    if (filters.queue) list = list; // queue filter applies to waiting list only
+    const { key, dir } = sort;
+    return [...list].sort((a, b) => {
+      const av = a[key], bv = b[key];
+      if (typeof av === "number") return (av - bv) * dir;
+      return String(av).localeCompare(String(bv)) * dir;
+    });
+  }, [data, sort, filters.queue]);
+
+  const waiting = (data?.waiting || []).filter((w) => !filters.queue || w.queue === filters.queue);
+  const queues = [...new Set((data?.waiting || []).map((w) => w.queue))];
+  const sortArrow = (k) => sort.key === k ? (sort.dir > 0 ? " ▲" : " ▼") : "";
+
   return (
     <div>
       <div className="row-between">
         <h1 className="page-title">Real-time</h1>
-        <div className="muted">
-          {data && `updated ${data.generated_at.slice(11)}`} · auto 5s
-          <button className="btn-ghost" onClick={() => setPaused((p) => !p)}>
-            {paused ? "Resume" : "Pause"}
-          </button>
+        <div className="muted rt-head">
+          {data && <>updated {ago}s ago · {data.tz}</>}
+          <button className="btn-ghost" onClick={load}>Refresh now</button>
+          <button className="btn-ghost" onClick={() => setPaused((p) => !p)}>{paused ? "Resume" : "Pause"}</button>
         </div>
       </div>
       {err && <div className="error">{err}</div>}
 
-      <div className="card">
-        <h2 className="sub">Agents</h2>
-        <div className="result-grid">
-          <div><div className="big on">{a?.counts.ready ?? "—"}</div><div className="muted">ready</div></div>
-          <div><div className="big">{a?.counts.in_call ?? "—"}</div><div className="muted">in call</div></div>
-          <div><div className="big">{a?.counts.paused ?? "—"}</div><div className="muted">paused</div></div>
-          <div><div className="big">{a?.total ?? "—"}</div><div className="muted">logged in</div></div>
+      {/* filters */}
+      <div className="card rt-filters">
+        <div>
+          <label>Campaign</label>
+          <select value={filters.campaign || ""} onChange={(e) => setF("campaign", e.target.value)}>
+            <option value="">All</option>
+            {campaigns.map((c) => <option key={c.campaign_id} value={c.campaign_id}>{c.campaign_name} ({c.campaign_id})</option>)}
+          </select>
         </div>
-        {a && a.list.length > 0 && (
-          <div className="table-scroll" style={{ marginTop: 12 }}>
-            <table className="mini">
-              <thead><tr><th>Agent</th><th>Campaign</th><th>Status</th><th className="num">In status</th><th className="num">Calls today</th></tr></thead>
-              <tbody>
-                {a.list.map((ag) => (
-                  <tr key={ag.user}>
-                    <td>{ag.user}</td><td className="muted">{ag.campaign_id}</td>
-                    <td><span className={`badge ${ag.bucket === "ready" ? "on" : "off"}`}>{ag.status}</span></td>
-                    <td className="num">{fmtDuration(ag.secs_in_status)}</td>
-                    <td className="num">{ag.calls_today}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        {isOwner && (
+          <div>
+            <label>User group</label>
+            <select value={filters.user_group || ""} onChange={(e) => setF("user_group", e.target.value)}>
+              <option value="">All</option>
+              {groups.map((g) => <option key={g.user_group} value={g.user_group}>{g.user_group}</option>)}
+            </select>
           </div>
         )}
-        {a && a.list.length === 0 && <div className="muted" style={{ marginTop: 8 }}>No agents logged in.</div>}
-      </div>
-
-      <div className="card" style={{ marginTop: 14 }}>
-        <h2 className="sub">Live calls</h2>
-        <div className="result-grid">
-          <div><div className="big">{c?.outbound ?? "—"}</div><div className="muted">outbound</div></div>
-          <div><div className="big">{c?.inbound ?? "—"}</div><div className="muted">inbound</div></div>
-          <div><div className="big off">{c?.waiting ?? "—"}</div><div className="muted">waiting</div></div>
-          <div><div className="big">{c?.total ?? "—"}</div><div className="muted">total live</div></div>
+        <div>
+          <label>Queue</label>
+          <select value={filters.queue || ""} onChange={(e) => setF("queue", e.target.value)}>
+            <option value="">All</option>
+            {queues.map((q) => <option key={q} value={q}>{q}</option>)}
+          </select>
         </div>
       </div>
 
+      {/* big counters */}
+      <div className="rt-counters">
+        {RT_COUNTERS.map(([k, label]) => (
+          <div className="rt-counter card" key={k}>
+            <div className={`rt-big ${k === "dead_call" || k === "calls_waiting" ? "warn" : ""}`}>
+              {data ? data.counters[k] : "—"}
+            </div>
+            <div className="muted">{label}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* campaign health strip */}
       <div className="card" style={{ marginTop: 14 }}>
-        <h2 className="sub">Today, per campaign</h2>
-        {data && data.today.length === 0 && <div className="muted">No campaigns.</div>}
-        {data && data.today.length > 0 && (
-          <table>
-            <thead><tr><th>Campaign</th><th className="num">Calls</th><th className="num">Answered</th><th className="num">Transfers</th><th className="num">Sales</th></tr></thead>
+        <h2 className="sub">Campaign health</h2>
+        {data && data.campaigns.length === 0 && <div className="muted">No campaigns.</div>}
+        {data && data.campaigns.map((c) => (
+          <div className="strip-row" key={c.campaign_id}>
+            <div className="strip-main">
+              <span className={`badge ${c.active === "Y" ? "on" : "off"}`}>{c.active === "Y" ? "ON" : "OFF"}</span>
+              <b>{c.campaign_name}</b> <span className="muted">({c.campaign_id})</span>
+            </div>
+            <div className="strip-stats muted">
+              <span>dial <b>{c.dial_level}</b></span>
+              <span>hopper <b>{c.hopper}</b></span>
+              <span>dialable <b>{c.dialable}</b></span>
+              <span>calls <b>{c.calls}</b></span>
+              <span>answered <b>{c.answered}</b></span>
+              <span>dropped <b className={c.dropped_pct > 3 ? "txt-red" : ""}>{c.dropped_pct}%</b></span>
+              <span>agents <b>{c.agents_logged_in}</b></span>
+            </div>
+            {c.warnings.length > 0 && (
+              <div className="strip-warn">{c.warnings.map((w, i) => <span key={i}>⚠ {w}</span>)}</div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {/* calls waiting (hidden when empty) */}
+      {waiting.length > 0 && (
+        <div className="card" style={{ marginTop: 14 }}>
+          <h2 className="sub">Calls waiting ({waiting.length})</h2>
+          <table className="mini">
+            <thead><tr><th>Queue</th><th className="num">Waiting</th><th>Caller</th></tr></thead>
             <tbody>
-              {data.today.map((t) => (
-                <tr key={t.campaign_id}>
-                  <td>{t.campaign_name} <span className="muted">({t.campaign_id})</span></td>
-                  <td className="num">{t.calls}</td><td className="num">{t.answered}</td>
-                  <td className="num">{t.transfers}</td><td className="num">{t.sales}</td>
-                </tr>
+              {waiting.map((w, i) => (
+                <tr key={i}><td>{w.queue}</td><td className="num">{fmtMMSS(w.wait_secs)}</td><td>{w.caller}</td></tr>
               ))}
             </tbody>
           </table>
-        )}
+        </div>
+      )}
+
+      {/* agent table */}
+      <div className="card" style={{ marginTop: 14 }}>
+        <h2 className="sub">Agents ({agents.length})</h2>
+        <div className="table-scroll">
+          <table className="mini">
+            <thead><tr>
+              <th className="srt" onClick={() => onSort("full_name")}>Agent{sortArrow("full_name")}</th>
+              <th className="srt" onClick={() => onSort("status_word")}>Status{sortArrow("status_word")}</th>
+              <th className="srt num" onClick={() => onSort("secs_in_status")}>In status{sortArrow("secs_in_status")}</th>
+              <th className="srt" onClick={() => onSort("campaign_id")}>Campaign{sortArrow("campaign_id")}</th>
+              <th className="srt num" onClick={() => onSort("calls_today")}>Calls today{sortArrow("calls_today")}</th>
+              <th className="srt num" onClick={() => onSort("inbound_today")}>Inbound today{sortArrow("inbound_today")}</th>
+            </tr></thead>
+            <tbody>
+              {agents.map((ag) => (
+                <tr key={ag.user}>
+                  <td>{ag.full_name}</td>
+                  <td>
+                    <span className={`rt-dot ${ag.color}`} /> {ag.status_word}
+                    {ag.stuck && <span className="txt-red"> (stuck)</span>}
+                    {ag.pause_code && <span className="muted"> · {ag.pause_name || ag.pause_code}</span>}
+                  </td>
+                  <td className="num">{fmtMMSS(ag.secs_in_status)}</td>
+                  <td className="muted">{ag.campaign_id}</td>
+                  <td className="num">{ag.calls_today}</td>
+                  <td className="num">{ag.inbound_today}</td>
+                </tr>
+              ))}
+              {agents.length === 0 && <tr><td colSpan={6} className="muted">No agents logged in.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        {data && <div className="muted" style={{ marginTop: 8 }}>Red = stuck longer than {data.stuck_minutes} min (paused or dead call).</div>}
       </div>
     </div>
   );
@@ -935,7 +1050,7 @@ function Shell({ auth, onLogout }) {
       <main className="content">
         <button className="menu-toggle" onClick={() => setMenuOpen((o) => !o)} aria-label="Menu">☰</button>
         {view === "campaigns" && <Campaigns auth={auth} onLogout={onLogout} />}
-        {view === "realtime" && <Realtime onLogout={onLogout} />}
+        {view === "realtime" && <Realtime auth={auth} onLogout={onLogout} />}
         {view === "calls" && <Calls onLogout={onLogout} />}
         {view === "leads" && <Leads onLogout={onLogout} />}
         {view === "reports" && <Reports onLogout={onLogout} />}
