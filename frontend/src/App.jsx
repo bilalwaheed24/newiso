@@ -175,8 +175,8 @@ function Campaigns({ auth, onLogout }) {
         )}
       </div>
       {confirm && (
-        <ConfirmModal title="Turn campaign off?"
-          message={`"${confirm.campaign_name}" (${confirm.campaign_id}) will stop dialing until you turn it back on.`}
+        <ConfirmModal title="Are you sure?"
+          message={`This stops dialing for ${confirm.campaign_name} (${confirm.campaign_id}). You can turn it back on anytime.`}
           confirmLabel="Turn off" onCancel={() => setConfirm(null)}
           onConfirm={() => { const c = confirm; setConfirm(null); applyToggle(c, "N"); }} />
       )}

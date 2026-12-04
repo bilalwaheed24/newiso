@@ -642,11 +642,19 @@ def lead_campaign(lead_id):
         conn.close()
 
 
+def authorize_lead(ctx, lead_id):
+    """Clients may only touch leads in a campaign they can see. If the lead's
+    campaign can't be determined, clients are denied; owners are allowed."""
+    camp = lead_campaign(lead_id)
+    if ctx["allowed"] is None:        # owner
+        return
+    if camp is None or not can_see_campaign(ctx, camp):
+        raise HTTPException(status_code=403, detail="Not allowed for your account")
+
+
 @app.get("/api/recordings")
 def api_recordings(lead_id: int, ctx: dict = Depends(require_ctx)):
-    camp = lead_campaign(lead_id)
-    if camp is not None and not can_see_campaign(ctx, camp):
-        raise HTTPException(status_code=403, detail="Not allowed for your account")
+    authorize_lead(ctx, lead_id)
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -697,9 +705,7 @@ def _serve_recording(recording_id, ctx, download):
         conn.close()
     if not rec:
         raise HTTPException(status_code=404, detail="Recording not found")
-    camp = lead_campaign(rec["lead_id"])
-    if camp is not None and not can_see_campaign(ctx, camp):
-        raise HTTPException(status_code=403, detail="Not allowed for your account")
+    authorize_lead(ctx, rec["lead_id"])
     path = recording_path(rec["location"], rec["filename"])
     if not path:
         raise HTTPException(status_code=404,
@@ -845,7 +851,15 @@ def report_export(ctx: dict = Depends(require_ctx), campaign: str = "",
 # ---------------------------------------------------------------------------
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\-]{2,20}$")
 PASS_RE = re.compile(r"^[A-Za-z0-9_\-]{2,20}$")
-INTERNAL_USERS = {"panel_api"}
+# System / privileged accounts the panel must never list or modify:
+# the api user, VICIdial's internal dialer users, and anyone level >= 8.
+INTERNAL_USERS = {"panel_api", "VDAD", "VDCL"}
+MANAGE_MAX_LEVEL = 7  # panel can only ever touch agents up to this level
+
+
+def is_protected_user(row):
+    return (row["user"] in INTERNAL_USERS
+            or int(row.get("user_level") or 0) > MANAGE_MAX_LEVEL)
 
 
 class UserIn(BaseModel):
@@ -911,9 +925,8 @@ def fetch_target_user(username):
 
 def can_manage(ctx, target):
     """Can this panel user manage the target vicidial_users row?"""
-    if target["user"] in INTERNAL_USERS:
-        return False
-    if int(target["user_level"] or 0) >= OWNER_LEVEL and ctx["role"] != "owner":
+    # never manage system users or anyone level >= 8 (applies to owner too)
+    if is_protected_user(target):
         return False
     if ctx["role"] == "owner":
         return True
@@ -935,7 +948,8 @@ def list_users(ctx: dict = Depends(require_ctx)):
                     "SELECT user, full_name, user_level, user_group, active "
                     "FROM vicidial_users WHERE user_group=%s ORDER BY user",
                     (ctx["user_group"],))
-            rows = [r for r in cur.fetchall() if r["user"] not in INTERNAL_USERS]
+            # never expose system users or level >= 8 accounts
+            rows = [r for r in cur.fetchall() if not is_protected_user(r)]
     finally:
         conn.close()
     return rows
@@ -967,8 +981,8 @@ def add_user(body: UserIn, request: Request, ctx: dict = Depends(require_ctx)):
     if ctx["role"] == "owner":
         group = body.user_group.strip() or ctx["user_group"]
         level = int(body.user_level or 1)
-        if level < 1 or level > 8:
-            raise HTTPException(status_code=400, detail="User level must be 1-8")
+        if level < 1 or level > MANAGE_MAX_LEVEL:
+            raise HTTPException(status_code=400, detail=f"User level must be 1-{MANAGE_MAX_LEVEL}")
     else:
         group = ctx["user_group"]      # clients add only into their own group
         level = 1                       # and only agents
@@ -1033,6 +1047,8 @@ def enable_user(username: str, request: Request, ctx: dict = Depends(require_ctx
 @app.post("/api/users/{username}/reset-password")
 def reset_password(username: str, body: PassIn, request: Request,
                    ctx: dict = Depends(require_ctx)):
+    if username == ctx["user"]:
+        raise HTTPException(status_code=400, detail="You cannot reset your own password here")
     if not PASS_RE.match(body.password):
         raise HTTPException(status_code=400, detail="Password: 2-20 letters/digits/_/-")
     _update_user_guarded(ctx, username, request, "reset_password",
@@ -1058,7 +1074,7 @@ def assign_user(username: str, body: AssignIn, request: Request,
             conn.close()
         extra["agent_user_group"] = body.user_group.strip()
         new.append(f"group={body.user_group.strip()}")
-    if body.user_level and 1 <= int(body.user_level) <= 8:
+    if body.user_level and 1 <= int(body.user_level) <= MANAGE_MAX_LEVEL:
         extra["agent_user_level"] = str(int(body.user_level))
         new.append(f"level={int(body.user_level)}")
     if not extra:
