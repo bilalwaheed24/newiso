@@ -1,0 +1,5 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pymysql>=1.1
+python-dotenv>=1.0
+pydantic>=2
