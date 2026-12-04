@@ -151,7 +151,14 @@ function Campaigns({ auth, onLogout }) {
       <div className="topbar">
         <div>
           <h1>Campaigns</h1>
-          <div className="muted">Signed in as {auth.full_name || auth.user}</div>
+          <div className="muted">
+            Signed in as {auth.full_name || auth.user}
+            {auth.role && (
+              <span className={`role-tag ${auth.role}`}>
+                {auth.role === "owner" ? "Owner" : "Client"}
+              </span>
+            )}
+          </div>
         </div>
         <button className="btn-ghost" onClick={onLogout}>Sign out</button>
       </div>

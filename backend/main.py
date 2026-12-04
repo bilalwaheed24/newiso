@@ -102,6 +102,10 @@ class ToggleIn(BaseModel):
     active: str  # "Y" or "N"
 
 
+OWNER_LEVEL = 9
+ALL_CAMPAIGNS_TOKEN = "-ALL-CAMPAIGNS-"
+
+
 def fetch_user(username: str):
     """Return the vicidial_users row for an active user, or None."""
     conn = get_conn()
@@ -115,6 +119,61 @@ def fetch_user(username: str):
             return cur.fetchone()
     finally:
         conn.close()
+
+
+def get_user_ctx(username: str):
+    """Build the auth context: role + which campaigns this user may see.
+
+    Owner = user_level >= 9 (sees everything). Everyone else is a client and
+    sees only the campaigns allowed in their user group
+    (vicidial_user_groups.allowed_campaigns). allowed=None means "all".
+    """
+    row = fetch_user(username)
+    if not row:
+        return None
+    lvl = int(row.get("user_level") or 0)
+    role = "owner" if lvl >= OWNER_LEVEL else "client"
+    allowed = None  # None == all campaigns
+    if role != "owner":
+        allowed = set()  # default deny
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT allowed_campaigns FROM vicidial_user_groups "
+                    "WHERE user_group=%s",
+                    (row.get("user_group"),),
+                )
+                g = cur.fetchone()
+        finally:
+            conn.close()
+        if g and g.get("allowed_campaigns"):
+            tokens = g["allowed_campaigns"].split()
+            if ALL_CAMPAIGNS_TOKEN in tokens:
+                allowed = None
+            else:
+                allowed = {t for t in tokens if t and t != "-"}
+    return {
+        "user": row["user"],
+        "full_name": row.get("full_name") or row["user"],
+        "user_level": lvl,
+        "user_group": row.get("user_group"),
+        "role": role,
+        "allowed": allowed,
+    }
+
+
+def require_ctx(request: Request) -> dict:
+    """Dependency: validate the session cookie and load the user context."""
+    user = current_user(request)
+    ctx = get_user_ctx(user)
+    if not ctx:
+        raise HTTPException(status_code=401, detail="User no longer active")
+    return ctx
+
+
+def can_see_campaign(ctx: dict, campaign_id: str) -> bool:
+    return ctx["allowed"] is None or campaign_id in ctx["allowed"]
 
 
 @app.post("/api/login")
@@ -143,15 +202,13 @@ def logout(response: Response):
 
 
 @app.get("/api/me")
-def me(user: str = Depends(current_user)):
-    row = fetch_user(user)
-    if not row:
-        raise HTTPException(status_code=401, detail="User no longer active")
-    return {"user": row["user"], "full_name": row.get("full_name") or row["user"]}
+def me(ctx: dict = Depends(require_ctx)):
+    return {"user": ctx["user"], "full_name": ctx["full_name"],
+            "user_level": ctx["user_level"], "role": ctx["role"]}
 
 
 @app.get("/api/campaigns")
-def list_campaigns(user: str = Depends(current_user)):
+def list_campaigns(ctx: dict = Depends(require_ctx)):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -167,6 +224,8 @@ def list_campaigns(user: str = Depends(current_user)):
             hopper = {r["campaign_id"]: r["cnt"] for r in cur.fetchall()}
     finally:
         conn.close()
+    # server-side role filter: clients only see their allowed campaigns
+    camps = [c for c in camps if can_see_campaign(ctx, c["campaign_id"])]
     for c in camps:
         c["hopper_count"] = int(hopper.get(c["campaign_id"], 0))
     return camps
@@ -174,7 +233,10 @@ def list_campaigns(user: str = Depends(current_user)):
 
 @app.post("/api/campaigns/{campaign_id}/toggle")
 def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
-                    user: str = Depends(current_user)):
+                    ctx: dict = Depends(require_ctx)):
+    user = ctx["user"]
+    if not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="Not allowed for your account")
     new = body.active.upper()
     if new not in ("Y", "N"):
         raise HTTPException(status_code=400, detail="active must be 'Y' or 'N'")
