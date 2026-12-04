@@ -7,17 +7,26 @@ Auth: login checks vicidial_users (active only). A signed HMAC token is
 stored in an httpOnly, SameSite=Strict cookie (not localStorage).
 """
 import os
+import io
+import csv
+import re
 import time
 import json
+import uuid
 import hmac
 import base64
 import hashlib
+import tempfile
+import urllib.parse
+import urllib.request
 from datetime import datetime
 
 import pymysql
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Depends, Request, Response
+from fastapi import (FastAPI, HTTPException, Depends, Request, Response,
+                     UploadFile, File, Form)
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -33,7 +42,35 @@ JWT_SECRET = os.environ["JWT_SECRET"].encode()
 TOKEN_TTL = 8 * 3600  # 8 hours
 COOKIE_NAME = "panel_token"
 
+# Lead import (Non-Agent API) config
+VICI_API_URL = os.environ.get("VICI_API_URL", "http://127.0.0.1/vicidial/non_agent_api.php")
+PANEL_API_USER = os.environ.get("PANEL_API_USER", "")
+PANEL_API_PASS = os.environ.get("PANEL_API_PASS", "")
+BATCH_THRESHOLD = int(os.environ.get("BATCH_THRESHOLD", "5000"))
+
 FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
+BADROWS_DIR = os.path.join(tempfile.gettempdir(), "panel_badrows")
+os.makedirs(BADROWS_DIR, exist_ok=True)
+
+# lead fields the panel can map from a CSV (phone_number is required)
+LEAD_FIELDS = [
+    "phone_number", "first_name", "last_name", "title", "address1",
+    "address2", "city", "state", "postal_code", "email", "alt_phone",
+    "vendor_lead_code", "comments",
+]
+# header aliases for auto-mapping (normalized header -> lead field)
+HEADER_ALIASES = {
+    "phone": "phone_number", "phonenumber": "phone_number", "phone_number": "phone_number",
+    "mobile": "phone_number", "cell": "phone_number", "number": "phone_number",
+    "firstname": "first_name", "first_name": "first_name", "fname": "first_name", "first": "first_name",
+    "lastname": "last_name", "last_name": "last_name", "lname": "last_name", "last": "last_name",
+    "title": "title", "address": "address1", "address1": "address1", "address2": "address2",
+    "city": "city", "state": "state", "province": "state",
+    "zip": "postal_code", "zipcode": "postal_code", "postal": "postal_code", "postal_code": "postal_code", "postcode": "postal_code",
+    "email": "email", "altphone": "alt_phone", "alt_phone": "alt_phone",
+    "vendorleadcode": "vendor_lead_code", "vendor_lead_code": "vendor_lead_code",
+    "comments": "comments", "notes": "comments",
+}
 
 
 def get_conn(database=DB_NAME):
@@ -278,6 +315,295 @@ def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
                 "log_warning": str(e)}
 
     return {"campaign_id": campaign_id, "active": new, "old": old}
+
+
+# ---------------------------------------------------------------------------
+# Leads: lists overview, CSV preview, import (add_lead API / batch fallback)
+# ---------------------------------------------------------------------------
+
+def norm_header(h: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (h or "").strip().lower())
+
+
+def clean_phone(raw: str) -> str:
+    """Return digits-only phone, or '' if it fails basic validation (7-15)."""
+    digits = re.sub(r"\D", "", raw or "")
+    if 7 <= len(digits) <= 15:
+        return digits
+    return ""
+
+
+def visible_lists(ctx: dict):
+    """Lists whose campaign the user may see, with counts and hopper warning."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT list_id, list_name, campaign_id, active "
+                "FROM vicidial_lists ORDER BY list_id"
+            )
+            lists = [l for l in cur.fetchall()
+                     if can_see_campaign(ctx, l["campaign_id"])]
+            ids = [l["list_id"] for l in lists]
+            counts = {}
+            if ids:
+                placeholders = ",".join(["%s"] * len(ids))
+                cur.execute(
+                    "SELECT list_id, COUNT(*) AS total, "
+                    "SUM(status='NEW') AS new_cnt "
+                    "FROM vicidial_list WHERE list_id IN (" + placeholders + ") "
+                    "GROUP BY list_id", ids,
+                )
+                counts = {r["list_id"]: r for r in cur.fetchall()}
+            cur.execute(
+                "SELECT campaign_id, COUNT(*) AS cnt FROM vicidial_hopper "
+                "GROUP BY campaign_id"
+            )
+            hopper = {r["campaign_id"]: int(r["cnt"]) for r in cur.fetchall()}
+            cur.execute("SELECT campaign_id, active FROM vicidial_campaigns")
+            camp_active = {r["campaign_id"]: r["active"] for r in cur.fetchall()}
+    finally:
+        conn.close()
+
+    out = []
+    for l in lists:
+        cnt = counts.get(l["list_id"], {})
+        total = int(cnt.get("total") or 0)
+        new_cnt = int(cnt.get("new_cnt") or 0)
+        hop = hopper.get(l["campaign_id"], 0)
+        warn = None
+        if hop == 0:
+            reasons = []
+            if camp_active.get(l["campaign_id"]) != "Y":
+                reasons.append("campaign is off")
+            if l["active"] != "Y":
+                reasons.append("list is inactive")
+            if new_cnt == 0:
+                reasons.append("no new leads")
+            warn = "Hopper is empty" + (": " + ", ".join(reasons) if reasons else "")
+        out.append({
+            "list_id": l["list_id"], "list_name": l["list_name"],
+            "campaign_id": l["campaign_id"], "active": l["active"],
+            "total_leads": total, "new_leads": new_cnt,
+            "hopper_count": hop, "warning": warn,
+        })
+    return out
+
+
+def get_list(list_id: str):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT list_id, list_name, campaign_id, active "
+                "FROM vicidial_lists WHERE list_id=%s", (list_id,),
+            )
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+@app.get("/api/lists")
+def api_lists(ctx: dict = Depends(require_ctx)):
+    return visible_lists(ctx)
+
+
+def parse_csv(raw: bytes):
+    text = raw.decode("utf-8-sig", errors="replace")
+    reader = csv.DictReader(io.StringIO(text))
+    headers = reader.fieldnames or []
+    rows = list(reader)
+    return headers, rows
+
+
+def suggest_mapping(headers):
+    mapping = {}
+    for h in headers:
+        tgt = HEADER_ALIASES.get(norm_header(h))
+        if tgt and tgt not in mapping.values():
+            mapping[h] = tgt
+    return mapping
+
+
+@app.post("/api/leads/preview")
+async def leads_preview(file: UploadFile = File(...),
+                        ctx: dict = Depends(require_ctx)):
+    raw = await file.read()
+    if len(raw) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File too large (max 50 MB)")
+    headers, rows = parse_csv(raw)
+    if not headers:
+        raise HTTPException(status_code=400, detail="Could not read CSV headers")
+    return {
+        "headers": headers,
+        "total_rows": len(rows),
+        "sample": rows[:10],
+        "suggested_mapping": suggest_mapping(headers),
+        "lead_fields": LEAD_FIELDS,
+        "batch_threshold": BATCH_THRESHOLD,
+    }
+
+
+def vici_add_lead(list_id, fields, duplicate_check):
+    data = {
+        "source": "panel", "user": PANEL_API_USER, "pass": PANEL_API_PASS,
+        "function": "add_lead", "list_id": list_id,
+        "duplicate_check": duplicate_check,
+    }
+    data.update({k: v for k, v in fields.items() if v})
+    enc = urllib.parse.urlencode(data).encode()
+    req = urllib.request.Request(VICI_API_URL, data=enc)
+    with urllib.request.urlopen(req, timeout=20) as r:  # noqa: S310 (fixed localhost URL)
+        return r.read().decode(errors="replace").strip()
+
+
+def batch_insert(list_id, mapped_rows):
+    """Direct INSERT into vicidial_list (used only above BATCH_THRESHOLD).
+
+    Runs the same checks as the API path: phone format (done by caller),
+    duplicates in file (done by caller) and duplicates already in the list.
+    """
+    conn = get_conn()
+    existing = set()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT phone_number FROM vicidial_list WHERE list_id=%s",
+                (list_id,),
+            )
+            existing = {r["phone_number"] for r in cur.fetchall()}
+    finally:
+        conn.close()
+
+    to_insert, dups = [], 0
+    cols = ["list_id", "phone_number", "first_name", "last_name", "title",
+            "address1", "address2", "city", "state", "postal_code", "email",
+            "alt_phone", "vendor_lead_code", "comments"]
+    for m in mapped_rows:
+        if m["phone_number"] in existing:
+            dups += 1
+            continue
+        existing.add(m["phone_number"])
+        to_insert.append(tuple(m.get(c, "") if c != "list_id" else list_id
+                               for c in cols))
+    added = 0
+    if to_insert:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                sql = ("INSERT INTO vicidial_list (" + ",".join(cols) + ", "
+                       "status, source_id, entry_date, gmt_offset_now, called_count) "
+                       "VALUES (" + ",".join(["%s"] * len(cols)) +
+                       ", 'NEW', 'panel-batch', NOW(), 0, 0)")
+                for i in range(0, len(to_insert), 1000):
+                    chunk = to_insert[i:i + 1000]
+                    cur.executemany(sql, chunk)
+                    added += len(chunk)
+        finally:
+            conn.close()
+    return added, dups
+
+
+@app.post("/api/leads/import")
+async def leads_import(file: UploadFile = File(...),
+                       list_id: str = Form(...),
+                       mapping: str = Form(...),
+                       duplicate_check: str = Form("DUPLIST"),
+                       ctx: dict = Depends(require_ctx)):
+    list_id = re.sub(r"\D", "", list_id)
+    lst = get_list(list_id)
+    if not lst:
+        raise HTTPException(status_code=404, detail="List not found")
+    if not can_see_campaign(ctx, lst["campaign_id"]):
+        raise HTTPException(status_code=403, detail="List not allowed for your account")
+    try:
+        colmap = json.loads(mapping)  # {csv_header: lead_field}
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid mapping")
+    phone_src = [h for h, f in colmap.items() if f == "phone_number"]
+    if not phone_src:
+        raise HTTPException(status_code=400, detail="You must map a phone number column")
+    phone_src = phone_src[0]
+
+    raw = await file.read()
+    headers, rows = parse_csv(raw)
+    total = len(rows)
+
+    mapped_valid, bad_rows = [], []
+    seen = set()
+    for idx, row in enumerate(rows, start=2):  # row 1 is the header
+        phone = clean_phone(row.get(phone_src, ""))
+        if not phone:
+            bad_rows.append((idx, row, "invalid phone number"))
+            continue
+        if phone in seen:
+            bad_rows.append((idx, row, "duplicate phone in file"))
+            continue
+        seen.add(phone)
+        m = {"phone_number": phone}
+        for h, f in colmap.items():
+            if f != "phone_number" and f in LEAD_FIELDS:
+                m[f] = (row.get(h) or "").strip()
+        m["_src_idx"] = idx
+        m["_row"] = row
+        mapped_valid.append(m)
+
+    added = duplicates = errored = 0
+    use_batch = total > BATCH_THRESHOLD
+    if use_batch:
+        added, duplicates = batch_insert(list_id, mapped_valid)
+    else:
+        for m in mapped_valid:
+            fields = {k: v for k, v in m.items() if k in LEAD_FIELDS}
+            try:
+                out = vici_add_lead(list_id, fields, duplicate_check)
+            except Exception as e:
+                errored += 1
+                bad_rows.append((m["_src_idx"], m["_row"], f"API error: {e}"))
+                continue
+            if out.startswith("SUCCESS"):
+                added += 1
+            elif "DUPLICATE" in out:
+                duplicates += 1
+            else:
+                errored += 1
+                reason = out.split(":", 1)[-1].strip()[:120] or "rejected"
+                bad_rows.append((m["_src_idx"], m["_row"], reason))
+
+    # within-file duplicates already counted in bad_rows; fold into the count
+    file_dups = sum(1 for b in bad_rows if b[2] == "duplicate phone in file")
+    duplicates += file_dups
+    bad_rows = [b for b in bad_rows if b[2] != "duplicate phone in file"]
+
+    token = None
+    if bad_rows:
+        token = uuid.uuid4().hex
+        path = os.path.join(BADROWS_DIR, token + ".csv")
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["_row_number", "_reason"] + (headers or []))
+            for (idx, row, reason) in bad_rows:
+                w.writerow([idx, reason] + [row.get(h, "") for h in (headers or [])])
+
+    return {
+        "list_id": list_id, "total_rows": total,
+        "added": added, "duplicates": duplicates,
+        "bad_rows": len(bad_rows),
+        "method": "batch" if use_batch else "api",
+        "batch_used": use_batch,
+        "batch_threshold": BATCH_THRESHOLD,
+        "bad_rows_token": token,
+    }
+
+
+@app.get("/api/leads/badrows/{token}")
+def leads_badrows(token: str, ctx: dict = Depends(require_ctx)):
+    token = re.sub(r"[^0-9a-f]", "", token)
+    path = os.path.join(BADROWS_DIR, token + ".csv")
+    if not token or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(path, media_type="text/csv",
+                        filename="bad_rows.csv")
 
 
 # serve the built React frontend (mounted last so /api/* wins)
