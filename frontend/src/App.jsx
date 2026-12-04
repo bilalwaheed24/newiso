@@ -323,11 +323,110 @@ function Leads({ onLogout }) {
   );
 }
 
+function fmtDuration(s) {
+  s = Math.max(0, Math.floor(s));
+  const m = Math.floor(s / 60), sec = s % 60;
+  if (m >= 60) { const h = Math.floor(m / 60); return `${h}h ${m % 60}m`; }
+  return m > 0 ? `${m}m ${sec}s` : `${sec}s`;
+}
+
+function Realtime({ onLogout }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState("");
+  const [paused, setPaused] = useState(false);
+
+  const load = useCallback(async () => {
+    try { setData(await api("/api/realtime")); setErr(""); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+
+  useEffect(() => {
+    load();
+    if (paused) return;
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, [load, paused]);
+
+  const a = data?.agents, c = data?.calls;
+  return (
+    <div>
+      <div className="row-between">
+        <h1 className="page-title">Real-time</h1>
+        <div className="muted">
+          {data && `updated ${data.generated_at.slice(11)}`} · auto 5s
+          <button className="btn-ghost" onClick={() => setPaused((p) => !p)}>
+            {paused ? "Resume" : "Pause"}
+          </button>
+        </div>
+      </div>
+      {err && <div className="error">{err}</div>}
+
+      <div className="card">
+        <h2 className="sub">Agents</h2>
+        <div className="result-grid">
+          <div><div className="big on">{a?.counts.ready ?? "—"}</div><div className="muted">ready</div></div>
+          <div><div className="big">{a?.counts.in_call ?? "—"}</div><div className="muted">in call</div></div>
+          <div><div className="big">{a?.counts.paused ?? "—"}</div><div className="muted">paused</div></div>
+          <div><div className="big">{a?.total ?? "—"}</div><div className="muted">logged in</div></div>
+        </div>
+        {a && a.list.length > 0 && (
+          <div className="table-scroll" style={{ marginTop: 12 }}>
+            <table className="mini">
+              <thead><tr><th>Agent</th><th>Campaign</th><th>Status</th><th className="num">In status</th><th className="num">Calls today</th></tr></thead>
+              <tbody>
+                {a.list.map((ag) => (
+                  <tr key={ag.user}>
+                    <td>{ag.user}</td><td className="muted">{ag.campaign_id}</td>
+                    <td><span className={`badge ${ag.bucket === "ready" ? "on" : "off"}`}>{ag.status}</span></td>
+                    <td className="num">{fmtDuration(ag.secs_in_status)}</td>
+                    <td className="num">{ag.calls_today}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {a && a.list.length === 0 && <div className="muted" style={{ marginTop: 8 }}>No agents logged in.</div>}
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <h2 className="sub">Live calls</h2>
+        <div className="result-grid">
+          <div><div className="big">{c?.outbound ?? "—"}</div><div className="muted">outbound</div></div>
+          <div><div className="big">{c?.inbound ?? "—"}</div><div className="muted">inbound</div></div>
+          <div><div className="big off">{c?.waiting ?? "—"}</div><div className="muted">waiting</div></div>
+          <div><div className="big">{c?.total ?? "—"}</div><div className="muted">total live</div></div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <h2 className="sub">Today, per campaign</h2>
+        {data && data.today.length === 0 && <div className="muted">No campaigns.</div>}
+        {data && data.today.length > 0 && (
+          <table>
+            <thead><tr><th>Campaign</th><th className="num">Calls</th><th className="num">Answered</th><th className="num">Transfers</th><th className="num">Sales</th></tr></thead>
+            <tbody>
+              {data.today.map((t) => (
+                <tr key={t.campaign_id}>
+                  <td>{t.campaign_name} <span className="muted">({t.campaign_id})</span></td>
+                  <td className="num">{t.calls}</td><td className="num">{t.answered}</td>
+                  <td className="num">{t.transfers}</td><td className="num">{t.sales}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function Shell({ auth, onLogout }) {
   const [view, setView] = useState("campaigns");
   const [menuOpen, setMenuOpen] = useState(false);
   const nav = [
     { key: "campaigns", label: "Campaigns" },
+    { key: "realtime", label: "Real-time" },
     { key: "leads", label: "Leads" },
   ];
   const go = (k) => { setView(k); setMenuOpen(false); };
@@ -353,6 +452,7 @@ function Shell({ auth, onLogout }) {
       <main className="content">
         <button className="menu-toggle" onClick={() => setMenuOpen((o) => !o)} aria-label="Menu">☰</button>
         {view === "campaigns" && <Campaigns onLogout={onLogout} />}
+        {view === "realtime" && <Realtime onLogout={onLogout} />}
         {view === "leads" && <Leads onLogout={onLogout} />}
         <div className="muted foot">VICIdial Client Panel · v0.3</div>
       </main>

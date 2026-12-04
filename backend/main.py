@@ -213,6 +213,17 @@ def can_see_campaign(ctx: dict, campaign_id: str) -> bool:
     return ctx["allowed"] is None or campaign_id in ctx["allowed"]
 
 
+def campaign_sql(ctx: dict, col: str = "campaign_id"):
+    """Return (sql_fragment, params) restricting a query to allowed campaigns."""
+    allowed = ctx["allowed"]
+    if allowed is None:
+        return "", []
+    if not allowed:
+        return " AND 1=0", []
+    ph = ",".join(["%s"] * len(allowed))
+    return f" AND {col} IN ({ph})", list(allowed)
+
+
 @app.post("/api/login")
 def login(body: LoginIn, response: Response):
     conn = get_conn()
@@ -315,6 +326,108 @@ def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
                 "log_warning": str(e)}
 
     return {"campaign_id": campaign_id, "active": new, "old": old}
+
+
+# ---------------------------------------------------------------------------
+# Real-time dashboard (read-only, polled by the client every 5s)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/realtime")
+def realtime(ctx: dict = Depends(require_ctx)):
+    cf, cp = campaign_sql(ctx)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            # --- agents ---
+            cur.execute(
+                "SELECT user, campaign_id, status, calls_today, "
+                "GREATEST(0, UNIX_TIMESTAMP() - UNIX_TIMESTAMP(last_state_change)) AS secs "
+                "FROM vicidial_live_agents WHERE 1=1" + cf +
+                " ORDER BY status, user", cp,
+            )
+            agents = cur.fetchall()
+            # --- live calls ---
+            cur.execute(
+                "SELECT call_type, status, COUNT(*) AS c "
+                "FROM vicidial_auto_calls WHERE 1=1" + cf +
+                " GROUP BY call_type, status", cp,
+            )
+            calls_raw = cur.fetchall()
+            # --- today, per campaign (outbound log) ---
+            cur.execute(
+                "SELECT campaign_id, COUNT(*) AS calls, "
+                "SUM(length_in_sec>0) AS answered, "
+                "SUM(status='SALE') AS sales "
+                "FROM vicidial_log WHERE call_date >= CURDATE()" + cf +
+                " GROUP BY campaign_id", cp,
+            )
+            log_today = {r["campaign_id"]: r for r in cur.fetchall()}
+            # --- today, per campaign (inbound/transfers via closer log) ---
+            cur.execute(
+                "SELECT campaign_id, COUNT(*) AS transfers, "
+                "SUM(status='SALE') AS sales "
+                "FROM vicidial_closer_log WHERE call_date >= CURDATE()" + cf +
+                " GROUP BY campaign_id", cp,
+            )
+            closer_today = {r["campaign_id"]: r for r in cur.fetchall()}
+            # campaign names (visible set)
+            cur.execute("SELECT campaign_id, campaign_name FROM vicidial_campaigns")
+            names = {r["campaign_id"]: r["campaign_name"]
+                     for r in cur.fetchall() if can_see_campaign(ctx, r["campaign_id"])}
+    finally:
+        conn.close()
+
+    def bucket(status):
+        s = (status or "").upper()
+        if s == "READY":
+            return "ready"
+        if s in ("INCALL", "QUEUE"):
+            return "in_call"
+        if s in ("PAUSED", "PAUSE"):
+            return "paused"
+        return "other"
+
+    agent_counts = {"ready": 0, "in_call": 0, "paused": 0, "other": 0}
+    agent_list = []
+    for a in agents:
+        b = bucket(a["status"])
+        agent_counts[b] += 1
+        agent_list.append({
+            "user": a["user"], "campaign_id": a["campaign_id"],
+            "status": a["status"], "bucket": b,
+            "secs_in_status": int(a["secs"] or 0),
+            "calls_today": int(a["calls_today"] or 0),
+        })
+
+    outbound = inbound = waiting = 0
+    for r in calls_raw:
+        c = int(r["c"])
+        if (r["call_type"] or "") == "IN":
+            inbound += c
+        else:
+            outbound += c
+        if (r["status"] or "") == "LIVE":
+            waiting += c
+
+    today = []
+    for cid, cname in sorted(names.items()):
+        lg = log_today.get(cid, {})
+        cl = closer_today.get(cid, {})
+        today.append({
+            "campaign_id": cid, "campaign_name": cname,
+            "calls": int(lg.get("calls") or 0),
+            "answered": int(lg.get("answered") or 0),
+            "transfers": int(cl.get("transfers") or 0),
+            "sales": int(lg.get("sales") or 0) + int(cl.get("sales") or 0),
+        })
+
+    return {
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "agents": {"counts": agent_counts, "total": len(agent_list), "list": agent_list},
+        "calls": {"outbound": outbound, "inbound": inbound,
+                  "waiting": waiting, "total": outbound + inbound},
+        "today": today,
+    }
 
 
 # ---------------------------------------------------------------------------
