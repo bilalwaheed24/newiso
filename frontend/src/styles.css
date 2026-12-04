@@ -125,6 +125,14 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 .result-grid .big { font-size: 26px; font-weight: 700; }
 .big.on { color: var(--on); } .big.off { color: var(--danger); }
 .dl { display: inline-block; margin-top: 12px; border: 1px solid var(--line); }
+/* calls */
+.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.filters label { margin: 0 0 4px; }
+.pager { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 12px; }
+.recs { display: flex; flex-direction: column; gap: 10px; padding: 6px 0; }
+.rec { border-left: 2px solid var(--line); padding-left: 10px; }
+.rec-play { display: flex; align-items: center; gap: 12px; margin-top: 4px; flex-wrap: wrap; }
+.rec-play audio { height: 34px; }
 @media (max-width: 680px) {
   .sidebar {
     position: fixed; inset: 0 auto 0 0; z-index: 40; transform: translateX(-100%);

@@ -47,6 +47,7 @@ VICI_API_URL = os.environ.get("VICI_API_URL", "http://127.0.0.1/vicidial/non_age
 PANEL_API_USER = os.environ.get("PANEL_API_USER", "")
 PANEL_API_PASS = os.environ.get("PANEL_API_PASS", "")
 BATCH_THRESHOLD = int(os.environ.get("BATCH_THRESHOLD", "5000"))
+RECORDINGS_DIR = os.environ.get("RECORDINGS_DIR", "/var/spool/asterisk/monitorDONE")
 
 FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
 BADROWS_DIR = os.path.join(tempfile.gettempdir(), "panel_badrows")
@@ -428,6 +429,203 @@ def realtime(ctx: dict = Depends(require_ctx)):
                   "waiting": waiting, "total": outbound + inbound},
         "today": today,
     }
+
+
+# ---------------------------------------------------------------------------
+# Calls & recordings (read-only history; recordings streamed via the backend)
+# ---------------------------------------------------------------------------
+
+def _san_date(s, default):
+    if not s:
+        return default
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        return s
+    return default
+
+
+def _call_filters(ctx, phone, agent, status, dfrom, dto):
+    where = ["call_date >= %s", "call_date < %s + INTERVAL 1 DAY"]
+    params = [dfrom, dto]
+    if phone:
+        where.append("phone_number LIKE %s")
+        params.append(re.sub(r"\D", "", phone) + "%")
+    if agent:
+        where.append("user = %s")
+        params.append(agent)
+    if status:
+        where.append("status = %s")
+        params.append(status)
+    cf, cp = campaign_sql(ctx)
+    sql = " AND ".join(where) + cf
+    return sql, params + cp
+
+
+@app.get("/api/call_statuses")
+def call_statuses(ctx: dict = Depends(require_ctx)):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status, status_name FROM vicidial_statuses ORDER BY status")
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+@app.get("/api/calls")
+def api_calls(ctx: dict = Depends(require_ctx), phone: str = "", agent: str = "",
+              status: str = "", date_from: str = "", date_to: str = "",
+              src: str = "ALL", page: int = 1, page_size: int = 50):
+    from datetime import date, timedelta
+    dto = _san_date(date_to, date.today().isoformat())
+    dfrom = _san_date(date_from, (date.today() - timedelta(days=7)).isoformat())
+    page = max(1, int(page))
+    page_size = min(200, max(1, int(page_size)))
+    offset = (page - 1) * page_size
+    src = src if src in ("ALL", "OUT", "IN") else "ALL"
+
+    wsql, params = _call_filters(ctx, phone, agent, status, dfrom, dto)
+    out_sel = ("SELECT 'OUT' AS src, uniqueid, lead_id, campaign_id, call_date, "
+               "length_in_sec, status, phone_number, user FROM vicidial_log WHERE " + wsql)
+    in_sel = ("SELECT 'IN' AS src, uniqueid, lead_id, campaign_id, call_date, "
+              "length_in_sec, status, phone_number, user FROM vicidial_closer_log WHERE " + wsql)
+
+    parts, qparams, cparams = [], [], []
+    if src in ("ALL", "OUT"):
+        parts.append(out_sel); qparams += params; cparams += params
+    if src in ("ALL", "IN"):
+        parts.append(in_sel); qparams += params; cparams += params
+    union = " UNION ALL ".join(parts)
+
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM (" + union + ") t ORDER BY call_date DESC "
+                "LIMIT %s OFFSET %s", qparams + [page_size, offset],
+            )
+            rows = cur.fetchall()
+            # total
+            count_parts = []
+            if src in ("ALL", "OUT"):
+                count_parts.append("(SELECT COUNT(*) FROM vicidial_log WHERE " + wsql + ")")
+            if src in ("ALL", "IN"):
+                count_parts.append("(SELECT COUNT(*) FROM vicidial_closer_log WHERE " + wsql + ")")
+            cur.execute("SELECT " + " + ".join(count_parts) + " AS total", cparams)
+            total = int(cur.fetchone()["total"])
+            # recording counts for this page's leads
+            rec_count = {}
+            lead_ids = list({r["lead_id"] for r in rows if r["lead_id"]})
+            if lead_ids:
+                ph = ",".join(["%s"] * len(lead_ids))
+                cur.execute(
+                    "SELECT lead_id, COUNT(*) AS c FROM recording_log "
+                    "WHERE lead_id IN (" + ph + ") GROUP BY lead_id", lead_ids,
+                )
+                rec_count = {r["lead_id"]: int(r["c"]) for r in cur.fetchall()}
+            cur.execute("SELECT campaign_id, campaign_name FROM vicidial_campaigns")
+            names = {r["campaign_id"]: r["campaign_name"] for r in cur.fetchall()}
+    finally:
+        conn.close()
+
+    for r in rows:
+        r["campaign_name"] = names.get(r["campaign_id"], r["campaign_id"])
+        r["call_date"] = r["call_date"].isoformat(sep=" ") if r["call_date"] else None
+        r["recordings"] = rec_count.get(r["lead_id"], 0)
+    return {"total": total, "page": page, "page_size": page_size,
+            "date_from": dfrom, "date_to": dto, "rows": rows}
+
+
+def lead_campaign(lead_id):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT vl2.campaign_id AS campaign_id FROM vicidial_list vl "
+                "JOIN vicidial_lists vl2 ON vl.list_id = vl2.list_id "
+                "WHERE vl.lead_id = %s", (lead_id,),
+            )
+            row = cur.fetchone()
+            return row["campaign_id"] if row else None
+    finally:
+        conn.close()
+
+
+@app.get("/api/recordings")
+def api_recordings(lead_id: int, ctx: dict = Depends(require_ctx)):
+    camp = lead_campaign(lead_id)
+    if camp is not None and not can_see_campaign(ctx, camp):
+        raise HTTPException(status_code=403, detail="Not allowed for your account")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT recording_id, filename, location, length_in_sec, "
+                "start_time, user FROM recording_log WHERE lead_id=%s "
+                "ORDER BY start_time", (lead_id,),
+            )
+            recs = cur.fetchall()
+    finally:
+        conn.close()
+    for r in recs:
+        r["start_time"] = r["start_time"].isoformat(sep=" ") if r["start_time"] else None
+        r["available"] = recording_path(r["location"], r["filename"]) is not None
+    return recs
+
+
+def recording_path(location, filename):
+    """Resolve the on-disk recording path, safely, or None if missing."""
+    rel = ""
+    marker = "/RECORDINGS/"
+    try:
+        p = urllib.parse.urlparse(location or "").path
+    except Exception:
+        p = ""
+    if marker in p:
+        rel = p.split(marker, 1)[1]
+    if not rel and filename:
+        rel = "MP3/" + filename + "-all.mp3"
+    rel = rel.lstrip("/")
+    base = os.path.realpath(RECORDINGS_DIR)
+    full = os.path.realpath(os.path.join(base, rel))
+    if full != base and not full.startswith(base + os.sep):
+        return None  # path traversal guard
+    return full if os.path.isfile(full) else None
+
+
+def _serve_recording(recording_id, ctx, download):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT lead_id, filename, location FROM recording_log "
+                "WHERE recording_id=%s", (recording_id,),
+            )
+            rec = cur.fetchone()
+    finally:
+        conn.close()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Recording not found")
+    camp = lead_campaign(rec["lead_id"])
+    if camp is not None and not can_see_campaign(ctx, camp):
+        raise HTTPException(status_code=403, detail="Not allowed for your account")
+    path = recording_path(rec["location"], rec["filename"])
+    if not path:
+        raise HTTPException(status_code=404,
+                            detail="Recording file is not stored on this VM (metadata only)")
+    name = os.path.basename(path)
+    headers = {"Content-Disposition":
+               f'{"attachment" if download else "inline"}; filename="{name}"'}
+    return FileResponse(path, media_type="audio/mpeg", headers=headers)
+
+
+@app.get("/api/recording/{recording_id}")
+def recording_play(recording_id: int, ctx: dict = Depends(require_ctx)):
+    return _serve_recording(recording_id, ctx, download=False)
+
+
+@app.get("/api/recording/{recording_id}/download")
+def recording_download(recording_id: int, ctx: dict = Depends(require_ctx)):
+    return _serve_recording(recording_id, ctx, download=True)
 
 
 # ---------------------------------------------------------------------------
