@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 from fastapi import (FastAPI, HTTPException, Depends, Request, Response,
                      UploadFile, File, Form)
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -646,6 +646,125 @@ def recording_play(recording_id: int, ctx: dict = Depends(require_ctx)):
 @app.get("/api/recording/{recording_id}/download")
 def recording_download(recording_id: int, ctx: dict = Depends(require_ctx)):
     return _serve_recording(recording_id, ctx, download=True)
+
+
+# ---------------------------------------------------------------------------
+# Reports & export (read-only aggregation + CSV download)
+# ---------------------------------------------------------------------------
+
+def _report_filter(ctx, campaign, dfrom, dto):
+    where = ["call_date >= %s", "call_date < %s + INTERVAL 1 DAY"]
+    params = [dfrom, dto]
+    if campaign and can_see_campaign(ctx, campaign):
+        where.append("campaign_id = %s")
+        params.append(campaign)
+        return " AND ".join(where), params
+    # no specific campaign -> restrict to all campaigns the user may see
+    cf, cp = campaign_sql(ctx)
+    return " AND ".join(where) + cf, params + cp
+
+
+@app.get("/api/reports/agents")
+def report_agents(ctx: dict = Depends(require_ctx), campaign: str = "",
+                  date_from: str = "", date_to: str = ""):
+    from datetime import date, timedelta
+    dto = _san_date(date_to, date.today().isoformat())
+    dfrom = _san_date(date_from, (date.today() - timedelta(days=7)).isoformat())
+    wsql, params = _report_filter(ctx, campaign, dfrom, dto)
+
+    agents = {}       # user -> {calls, talk_sec, sales}
+    outcomes = {}     # status -> count
+
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            for t in ("vicidial_log", "vicidial_closer_log"):
+                cur.execute(
+                    f"SELECT user, COUNT(*) AS calls, COALESCE(SUM(length_in_sec),0) AS talk, "
+                    f"SUM(status='SALE') AS sales FROM {t} WHERE " + wsql + " GROUP BY user",
+                    params)
+                for r in cur.fetchall():
+                    a = agents.setdefault(r["user"], {"calls": 0, "talk_sec": 0, "sales": 0})
+                    a["calls"] += int(r["calls"])
+                    a["talk_sec"] += int(r["talk"] or 0)
+                    a["sales"] += int(r["sales"] or 0)
+                cur.execute(
+                    f"SELECT status, COUNT(*) AS c FROM {t} WHERE " + wsql + " GROUP BY status",
+                    params)
+                for r in cur.fetchall():
+                    outcomes[r["status"]] = outcomes.get(r["status"], 0) + int(r["c"])
+            cur.execute("SELECT status, status_name FROM vicidial_statuses")
+            names = {r["status"]: r["status_name"] for r in cur.fetchall()}
+    finally:
+        conn.close()
+
+    agent_list = sorted(
+        ([{"user": u, **v} for u, v in agents.items()]),
+        key=lambda x: x["calls"], reverse=True)
+    outcome_list = sorted(
+        [{"status": s, "status_name": names.get(s, s), "count": c}
+         for s, c in outcomes.items()],
+        key=lambda x: x["count"], reverse=True)
+    totals = {
+        "calls": sum(a["calls"] for a in agent_list),
+        "talk_sec": sum(a["talk_sec"] for a in agent_list),
+        "sales": sum(a["sales"] for a in agent_list),
+        "agents": len(agent_list),
+    }
+    return {"date_from": dfrom, "date_to": dto, "totals": totals,
+            "agents": agent_list, "outcomes": outcome_list}
+
+
+@app.get("/api/reports/export")
+def report_export(ctx: dict = Depends(require_ctx), campaign: str = "",
+                  statuses: str = "", date_from: str = "", date_to: str = "",
+                  src: str = "ALL"):
+    from datetime import date, timedelta
+    dto = _san_date(date_to, date.today().isoformat())
+    dfrom = _san_date(date_from, (date.today() - timedelta(days=7)).isoformat())
+    wsql, params = _report_filter(ctx, campaign, dfrom, dto)
+    status_list = [s.strip() for s in statuses.split(",") if s.strip()]
+    if status_list:
+        ph = ",".join(["%s"] * len(status_list))
+        wsql += f" AND status IN ({ph})"
+        params = params + status_list
+    src = src if src in ("ALL", "OUT", "IN") else "ALL"
+
+    selects = []
+    if src in ("ALL", "OUT"):
+        selects.append(("OUT", "vicidial_log"))
+    if src in ("ALL", "IN"):
+        selects.append(("IN", "vicidial_closer_log"))
+
+    def rows():
+        header = ["call_date", "type", "campaign_id", "phone_number",
+                  "agent", "status", "length_in_sec"]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(header)
+        yield buf.getvalue(); buf.seek(0); buf.truncate(0)
+        for src_tag, table in selects:
+            c = pymysql.connect(
+                host=DB_HOST, port=DB_PORT, user=DB_USER, password=DB_PASS,
+                database=DB_NAME, cursorclass=pymysql.cursors.SSCursor,
+                connect_timeout=5)
+            try:
+                cur = c.cursor()
+                cur.execute(
+                    f"SELECT call_date, campaign_id, phone_number, user, status, "
+                    f"length_in_sec FROM {table} WHERE " + wsql +
+                    " ORDER BY call_date", params)
+                for row in cur:
+                    w.writerow([row[0], src_tag, row[1], row[2], row[3], row[4], row[5]])
+                    yield buf.getvalue(); buf.seek(0); buf.truncate(0)
+            finally:
+                c.close()
+
+    fname = f"calls_{dfrom}_{dto}.csv"
+    log_change(ctx["user"], "reports", "export",
+               f"{campaign or 'all'} {dfrom}..{dto}", new=statuses or "all-statuses")
+    return StreamingResponse(rows(), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
 # ---------------------------------------------------------------------------

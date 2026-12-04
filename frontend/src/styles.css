@@ -136,6 +136,13 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .actions .btn-ghost { border: 1px solid var(--line); padding: 4px 8px; font-size: 12px; }
 .ok-msg { color: var(--on); font-size: 13px; margin-bottom: 12px; }
+/* simple bar chart */
+.bar-row { display: grid; grid-template-columns: 180px 1fr 54px; align-items: center; gap: 10px; margin: 6px 0; }
+.bar-label { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-track { background: rgba(148,163,184,.15); border-radius: 6px; height: 16px; overflow: hidden; }
+.bar-fill { background: var(--accent); height: 100%; border-radius: 6px; }
+.bar-val { text-align: right; font-variant-numeric: tabular-nums; font-size: 13px; }
+@media (max-width: 680px) { .bar-row { grid-template-columns: 110px 1fr 44px; } }
 @media (max-width: 680px) {
   .sidebar {
     position: fixed; inset: 0 auto 0 0; z-index: 40; transform: translateX(-100%);
