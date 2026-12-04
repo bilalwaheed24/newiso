@@ -1,8 +1,10 @@
-"""VICIdial Client Panel - FastAPI backend (v0.1).
+"""VICIdial Client Panel - FastAPI backend.
 
-A minimal panel so non-technical clients can run their dialer.
-This version: login + campaigns list + on/off switch + audit log.
-Runs next to VICIdial; never modifies any VICIdial files.
+A panel so non-technical clients can run their dialer.
+Runs next to VICIdial; never modifies any VICIdial config files.
+
+Auth: login checks vicidial_users (active only). A signed HMAC token is
+stored in an httpOnly, SameSite=Strict cookie (not localStorage).
 """
 import os
 import time
@@ -14,9 +16,8 @@ from datetime import datetime
 
 import pymysql
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Depends, Request
+from fastapi import FastAPI, HTTPException, Depends, Request, Response
 from fastapi.staticfiles import StaticFiles
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +31,7 @@ DB_PASS = os.environ["DB_PASS"]
 PANEL_DB = os.environ["PANEL_DB"]
 JWT_SECRET = os.environ["JWT_SECRET"].encode()
 TOKEN_TTL = 8 * 3600  # 8 hours
+COOKIE_NAME = "panel_token"
 
 FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
 
@@ -69,16 +71,25 @@ def verify_token(token: str):
         return None
 
 
-app = FastAPI(title="VICIdial Client Panel", version="0.1.0")
-security = HTTPBearer(auto_error=False)
+def set_auth_cookie(response: Response, token: str):
+    # Served over http on the LAN/tunnel, so Secure is off; SameSite=Strict
+    # blocks cross-site use of the cookie (basic CSRF mitigation).
+    response.set_cookie(
+        COOKIE_NAME, token, max_age=TOKEN_TTL, httponly=True,
+        samesite="strict", path="/",
+    )
 
 
-def current_user(cred: HTTPAuthorizationCredentials = Depends(security)) -> str:
-    if cred is None:
+app = FastAPI(title="VICIdial Client Panel", version="0.2.0")
+
+
+def current_user(request: Request) -> str:
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    user = verify_token(cred.credentials)
+    user = verify_token(token)
     if not user:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
     return user
 
 
@@ -91,8 +102,23 @@ class ToggleIn(BaseModel):
     active: str  # "Y" or "N"
 
 
+def fetch_user(username: str):
+    """Return the vicidial_users row for an active user, or None."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT user, full_name, user_level, user_group "
+                "FROM vicidial_users WHERE user=%s AND active='Y'",
+                (username,),
+            )
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
 @app.post("/api/login")
-def login(body: LoginIn):
+def login(body: LoginIn, response: Response):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -106,13 +132,22 @@ def login(body: LoginIn):
         conn.close()
     if not row:
         raise HTTPException(status_code=401, detail="Invalid credentials or inactive user")
-    return {"token": make_token(row["user"]), "user": row["user"],
-            "full_name": row.get("full_name") or row["user"]}
+    set_auth_cookie(response, make_token(row["user"]))
+    return {"user": row["user"], "full_name": row.get("full_name") or row["user"]}
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie(COOKIE_NAME, path="/")
+    return {"ok": True}
 
 
 @app.get("/api/me")
 def me(user: str = Depends(current_user)):
-    return {"user": user}
+    row = fetch_user(user)
+    if not row:
+        raise HTTPException(status_code=401, detail="User no longer active")
+    return {"user": row["user"], "full_name": row.get("full_name") or row["user"]}
 
 
 @app.get("/api/campaigns")

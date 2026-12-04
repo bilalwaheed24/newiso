@@ -1,21 +1,45 @@
 import React, { useState, useEffect, useCallback } from "react";
 
-const TOKEN_KEY = "panel_token";
-const USER_KEY = "panel_user";
-
-function api(path, { method = "GET", token, body } = {}) {
+// Auth lives in an httpOnly cookie set by the server; the browser sends it
+// automatically (same origin). We never read the token in JS.
+function api(path, { method = "GET", body } = {}) {
   return fetch(path, {
     method,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
   }).then(async (r) => {
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.detail || `Error ${r.status}`);
+    if (!r.ok) {
+      const err = new Error(data.detail || `Error ${r.status}`);
+      err.status = r.status;
+      throw err;
+    }
     return data;
   });
+}
+
+function ConfirmModal({ title, message, confirmLabel, onConfirm, onCancel }) {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") onCancel(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+  return (
+    <div className="modal-backdrop" onClick={onCancel}>
+      <div className="modal card" role="dialog" aria-modal="true"
+           aria-label={title} onClick={(e) => e.stopPropagation()}>
+        <h2>{title}</h2>
+        <p className="muted">{message}</p>
+        <div className="modal-actions">
+          <button className="btn-ghost" onClick={onCancel}>Cancel</button>
+          <button className="btn-danger" onClick={onConfirm} autoFocus>
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function Login({ onLogin }) {
@@ -61,38 +85,64 @@ function Login({ onLogin }) {
   );
 }
 
+function Switch({ on, disabled, busy, onChange, label }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      aria-label={label}
+      disabled={disabled || busy}
+      className={`switch-btn ${on ? "on" : "off"}`}
+      onClick={onChange}
+    >
+      <span className="switch-track"><span className="switch-thumb" /></span>
+    </button>
+  );
+}
+
 function Campaigns({ auth, onLogout }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState("");
   const [savingId, setSavingId] = useState(null);
+  const [confirm, setConfirm] = useState(null); // campaign pending OFF
 
   const load = useCallback(async () => {
     setErr("");
     try {
-      const data = await api("/api/campaigns", { token: auth.token });
+      const data = await api("/api/campaigns");
       setRows(data);
     } catch (e) {
-      if (String(e.message).includes("401")) return onLogout();
+      if (e.status === 401) return onLogout();
       setErr(e.message);
     }
-  }, [auth.token, onLogout]);
+  }, [onLogout]);
 
   useEffect(() => { load(); }, [load]);
 
-  const toggle = async (c) => {
-    const next = c.active === "Y" ? "N" : "Y";
+  const applyToggle = async (c, next) => {
     setSavingId(c.campaign_id);
     setErr("");
     try {
       await api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/toggle`, {
-        method: "POST", token: auth.token, body: { active: next },
+        method: "POST", body: { active: next },
       });
       setRows((rs) => rs.map((r) =>
         r.campaign_id === c.campaign_id ? { ...r, active: next } : r));
     } catch (e) {
+      if (e.status === 401) return onLogout();
       setErr(e.message);
     } finally {
       setSavingId(null);
+    }
+  };
+
+  const onSwitch = (c) => {
+    const next = c.active === "Y" ? "N" : "Y";
+    if (next === "N") {
+      setConfirm(c);          // ask before turning OFF
+    } else {
+      applyToggle(c, "Y");
     }
   };
 
@@ -132,12 +182,12 @@ function Campaigns({ auth, onLogout }) {
                   </td>
                   <td className="num">{c.hopper_count}</td>
                   <td style={{ textAlign: "right" }}>
-                    <label className="switch">
-                      <input type="checkbox" checked={c.active === "Y"}
-                             disabled={savingId === c.campaign_id}
-                             onChange={() => toggle(c)} />
-                      <span className="slider" />
-                    </label>
+                    <Switch
+                      on={c.active === "Y"}
+                      busy={savingId === c.campaign_id}
+                      onChange={() => onSwitch(c)}
+                      label={`Turn campaign ${c.campaign_name} ${c.active === "Y" ? "off" : "on"}`}
+                    />
                   </td>
                 </tr>
               ))}
@@ -146,38 +196,42 @@ function Campaigns({ auth, onLogout }) {
         )}
       </div>
       <div className="muted" style={{ marginTop: 14, textAlign: "center" }}>
-        VICIdial Client Panel · v0.1
+        VICIdial Client Panel · v0.2
       </div>
+
+      {confirm && (
+        <ConfirmModal
+          title="Turn campaign off?"
+          message={`"${confirm.campaign_name}" (${confirm.campaign_id}) will stop dialing until you turn it back on.`}
+          confirmLabel="Turn off"
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => { const c = confirm; setConfirm(null); applyToggle(c, "N"); }}
+        />
+      )}
     </div>
   );
 }
 
 export default function App() {
-  const [auth, setAuth] = useState(() => {
-    try {
-      const token = localStorage.getItem(TOKEN_KEY);
-      const raw = localStorage.getItem(USER_KEY);
-      return token && raw ? { token, ...JSON.parse(raw) } : null;
-    } catch { return null; }
-  });
+  const [auth, setAuth] = useState(undefined); // undefined = checking
+  const [checking, setChecking] = useState(true);
 
-  const onLogin = (res) => {
-    try {
-      localStorage.setItem(TOKEN_KEY, res.token);
-      localStorage.setItem(USER_KEY, JSON.stringify({ user: res.user, full_name: res.full_name }));
-    } catch { /* ignore */ }
-    setAuth(res);
-  };
+  useEffect(() => {
+    api("/api/me")
+      .then((me) => setAuth(me))
+      .catch(() => setAuth(null))
+      .finally(() => setChecking(false));
+  }, []);
 
-  const onLogout = useCallback(() => {
-    try {
-      localStorage.removeItem(TOKEN_KEY);
-      localStorage.removeItem(USER_KEY);
-    } catch { /* ignore */ }
+  const onLogout = useCallback(async () => {
+    try { await api("/api/logout", { method: "POST" }); } catch { /* ignore */ }
     setAuth(null);
   }, []);
 
+  if (checking) {
+    return <div className="login-wrap"><div className="muted">Loading…</div></div>;
+  }
   return auth
     ? <Campaigns auth={auth} onLogout={onLogout} />
-    : <Login onLogin={onLogin} />;
+    : <Login onLogin={setAuth} />;
 }
