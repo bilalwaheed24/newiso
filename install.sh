@@ -55,6 +55,12 @@ PANEL_API_USER=panel_api
 PANEL_API_PASS=$API_PASS
 VICI_API_URL=http://127.0.0.1/vicidial/non_agent_api.php
 BATCH_THRESHOLD=5000
+# large (>BATCH_THRESHOLD) imports stay off until the batch DNC pre-filter is verified
+BATCH_IMPORTS_ENABLED=0
+# security: set COOKIE_SECURE=1 in production (HTTPS via Apache proxy)
+COOKIE_SECURE=0
+LOGIN_MAX_FAILS=5
+LOGIN_LOCK_SECS=900
 RECORDINGS_DIR=/var/spool/asterisk/monitorDONE
 ENV
 fi
@@ -84,6 +90,11 @@ CREATE TABLE IF NOT EXISTS panel_settings (
   skey VARCHAR(40) NOT NULL PRIMARY KEY, svalue VARCHAR(100),
   updated_at DATETIME, updated_by VARCHAR(60));
 INSERT IGNORE INTO panel_settings (skey,svalue,updated_at) VALUES ('stuck_minutes','10',NOW());
+INSERT IGNORE INTO panel_settings (skey,svalue,updated_at) VALUES ('service_level_seconds','20',NOW());
+CREATE TABLE IF NOT EXISTS force_pw_change (
+  panel_user VARCHAR(20) NOT NULL PRIMARY KEY, created_at DATETIME);
+CREATE TABLE IF NOT EXISTS user_login (
+  panel_user VARCHAR(20) NOT NULL PRIMARY KEY, last_login DATETIME, last_ip VARCHAR(45));
 SQL
 
 # --- 4) Panel MySQL user (least privilege) ---
@@ -105,11 +116,20 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT ON $DB_NAME.recording_log TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_statuses TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_pause_codes TO 'panel'@'$H';
+    GRANT SELECT ON $DB_NAME.vicidial_remote_agents TO 'panel'@'$H';
+    GRANT SELECT ON $DB_NAME.vicidial_agent_log TO 'panel'@'$H';
+    GRANT SELECT ON $DB_NAME.vicidial_user_log TO 'panel'@'$H';
+    GRANT UPDATE (mobile_number) ON $DB_NAME.vicidial_users TO 'panel'@'$H';
+    GRANT SELECT, INSERT, DELETE ON $DB_NAME.vicidial_dnc TO 'panel'@'$H';
+    GRANT SELECT, INSERT, DELETE ON $DB_NAME.vicidial_campaign_dnc TO 'panel'@'$H';
+    GRANT INSERT ON $DB_NAME.vicidial_dnc_log TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $PANEL_DB.campaign_toggle_log TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $PANEL_DB.change_log TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.agent_limits TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.campaign_settings TO 'panel'@'$H';
-    GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.panel_settings TO 'panel'@'$H';"
+    GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.panel_settings TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.force_pw_change TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.user_login TO 'panel'@'$H';"
 done
 mysql -e "FLUSH PRIVILEGES;"
 
