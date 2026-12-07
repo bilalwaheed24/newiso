@@ -180,6 +180,7 @@ function Campaigns({ auth, onLogout }) {
   return (
     <div>
       <h1 className="page-title">Campaigns</h1>
+      <ChangeNote />
       <div className="card">
         {rows === null && <div className="muted">Loading…</div>}
         {err && <div className="error">{err}</div>}
@@ -426,9 +427,17 @@ function Leads({ onLogout }) {
   return (
     <div>
       <h1 className="page-title">Leads</h1>
+      <ChangeNote />
 
       <div className="card">
-        <h2 className="sub">Your lists</h2>
+        <div className="row-between">
+          <h2 className="sub">Your lists</h2>
+          <DownloadBtn filename="lists.csv" rows={lists || []}
+            columns={[{ key: "list_id", label: "List ID" }, { key: "list_name", label: "List name" },
+              { key: "campaign_id", label: "Campaign" }, { key: "active", label: "Active" },
+              { key: "total_leads", label: "Total" }, { key: "new_leads", label: "New" },
+              { key: "last_call_date", label: "Last call" }]} />
+        </div>
         {lists === null ? <div className="muted">Loading lists…</div> : (
           <div className="table-scroll">
             <table className="mini">
@@ -577,6 +586,32 @@ function fmtMMSS(s) {
   s = Math.max(0, Math.floor(s));
   const m = Math.floor(s / 60), sec = s % 60;
   return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+// Build a CSV from column defs [{key,label}] and rows, and download it.
+function downloadCsv(filename, columns, rows) {
+  const esc = (v) => {
+    const s = v == null ? "" : String(v);
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const head = columns.map((c) => esc(c.label)).join(",");
+  const body = (rows || []).map((r) => columns.map((c) => esc(r[c.key])).join(",")).join("\n");
+  const blob = new Blob([head + "\n" + body], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+}
+
+// Small reusable "Download CSV" button for a table.
+function DownloadBtn({ filename, columns, rows, disabled }) {
+  return (
+    <button className="btn-ghost inline" disabled={disabled || !rows || rows.length === 0}
+      onClick={() => downloadCsv(filename, columns, rows)} title="Download this table as CSV">
+      ⬇ CSV
+    </button>
+  );
 }
 
 const RT_COUNTERS = [
@@ -866,8 +901,13 @@ function Calls({ onLogout }) {
 
       <div className="card" style={{ marginTop: 14 }}>
         {data && (
-          <div className="muted" style={{ marginBottom: 8 }}>
-            {data.total} calls · {data.date_from} → {data.date_to}
+          <div className="row-between" style={{ marginBottom: 8 }}>
+            <div className="muted">{data.total} calls · {data.date_from} → {data.date_to}</div>
+            <DownloadBtn filename="calls.csv" rows={data.rows}
+              columns={[{ key: "call_date", label: "When" }, { key: "src", label: "Type" },
+                { key: "phone_number", label: "Phone" }, { key: "user", label: "Agent" },
+                { key: "campaign_id", label: "Campaign" }, { key: "status", label: "Code" },
+                { key: "status_name", label: "Outcome" }, { key: "length_in_sec", label: "Sec" }]} />
           </div>
         )}
         <div className="table-scroll">
@@ -982,7 +1022,12 @@ function Reports({ onLogout }) {
           </div>
 
           <div className="card" style={{ marginTop: 14 }}>
-            <h2 className="sub">Per agent</h2>
+            <div className="row-between">
+              <h2 className="sub">Per agent</h2>
+              <DownloadBtn filename="report_agents.csv" rows={data.agents}
+                columns={[{ key: "label", label: "Agent" }, { key: "calls", label: "Calls" },
+                  { key: "talk_sec", label: "Talk seconds" }, { key: "sales", label: "Sales" }]} />
+            </div>
             <div className="table-scroll">
               <table className="mini">
                 <thead><tr><th>Agent</th><th className="num">Calls</th><th className="num">Talk time</th><th className="num">Sales</th></tr></thead>
@@ -1072,6 +1117,7 @@ function Users({ auth, onLogout }) {
   return (
     <div>
       <h1 className="page-title">Users</h1>
+      <ChangeNote />
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
 
@@ -1097,7 +1143,15 @@ function Users({ auth, onLogout }) {
       </div>
 
       <div className="card" style={{ marginTop: 14 }}>
-        <h2 className="sub">Agents</h2>
+        <div className="row-between">
+          <h2 className="sub">Agents</h2>
+          <DownloadBtn filename="users.csv" rows={users || []}
+            columns={[{ key: "user", label: "User" }, { key: "full_name", label: "Name" },
+              { key: "email", label: "Email" }, { key: "mobile_number", label: "Mobile" },
+              { key: "user_level", label: "Level" }, { key: "user_group", label: "Group" },
+              { key: "last_login", label: "Last login" }, { key: "last_ip", label: "Last IP" },
+              { key: "active", label: "Active" }]} />
+        </div>
         <div className="table-scroll">
           <table className="mini">
             <thead><tr><th>User</th><th>Name</th><th>Email</th><th>Mobile</th><th>Level</th><th>Group</th><th>Last login</th><th>Active</th><th>Actions</th></tr></thead>
@@ -1295,7 +1349,14 @@ function Owner({ onLogout }) {
             <option value="users">Users</option>
             <option value="owner">Owner</option>
             <option value="reports">Reports</option>
+            <option value="leads">Leads</option>
+            <option value="dnc">DNC</option>
           </select>
+          <DownloadBtn filename="change_log.csv" rows={(log && log.rows) || []}
+            columns={[{ key: "changed_at", label: "When" }, { key: "panel_user", label: "Who" },
+              { key: "area", label: "Area" }, { key: "action", label: "Action" },
+              { key: "target", label: "Target" }, { key: "old_value", label: "Old" },
+              { key: "new_value", label: "New" }, { key: "client_ip", label: "IP" }]} />
         </div>
         <div className="table-scroll">
           <table className="mini">
@@ -1427,7 +1488,11 @@ function Dnc({ auth, onLogout }) {
       </div>
 
       <div className="card" style={{ marginTop: 14 }}>
-        <h2 className="sub">On the DNC list {data ? `(${data.count})` : ""}</h2>
+        <div className="row-between">
+          <h2 className="sub">On the DNC list {data ? `(${data.count})` : ""}</h2>
+          <DownloadBtn filename="dnc.csv" rows={(data && data.rows) || []}
+            columns={[{ key: "phone_number", label: "Phone" }, { key: "campaign_id", label: "Campaign" }]} />
+        </div>
         <div className="table-scroll">
           <table className="mini">
             <thead><tr><th>Phone</th>{scope === "campaign" && <th>Campaign</th>}<th></th></tr></thead>
@@ -1466,6 +1531,17 @@ function RemoteAgents({ onLogout }) {
       <div className="muted" style={{ marginBottom: 10 }}>Read-only. Bots that dial automatically. The 7-day chart shows calls on each bot's campaign.</div>
       {err && <div className="error">{err}</div>}
       <div className="card">
+        <div className="row-between">
+          <h2 className="sub">Agents</h2>
+          <DownloadBtn filename="remote_agents.csv"
+            rows={(data ? data.agents : []).map((a) => ({
+              user: a.user, lines: a.lines, status: a.status,
+              campaign_id: a.campaign_id, in_groups: a.in_groups,
+              calls_7d: a.chart.reduce((s, d) => s + d.calls, 0) }))}
+            columns={[{ key: "user", label: "Agent" }, { key: "lines", label: "Lines" },
+              { key: "status", label: "Status" }, { key: "campaign_id", label: "Campaign" },
+              { key: "in_groups", label: "In-groups" }, { key: "calls_7d", label: "Calls (7d)" }]} />
+        </div>
         <div className="table-scroll">
           <table className="mini">
             <thead><tr>
@@ -1544,7 +1620,7 @@ function Shell({ auth, onLogout }) {
         {view === "reports" && <Reports onLogout={onLogout} />}
         {view === "users" && <Users auth={auth} onLogout={onLogout} />}
         {view === "owner" && auth.role === "owner" && <Owner onLogout={onLogout} />}
-        <div className="muted foot">VICIdial Client Panel · v0.4</div>
+        <div className="muted foot">VICIdial Client Panel · v0.5</div>
       </main>
     </div>
   );
