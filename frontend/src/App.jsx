@@ -759,7 +759,11 @@ function Reports({ onLogout }) {
                 <thead><tr><th>Agent</th><th className="num">Calls</th><th className="num">Talk time</th><th className="num">Sales</th></tr></thead>
                 <tbody>
                   {data.agents.map((a) => (
-                    <tr key={a.user}><td>{a.user}</td><td className="num">{a.calls}</td>
+                    <tr key={a.user}>
+                      <td>{a.auto_dialer
+                        ? <span>{a.label} <span className="muted">({a.user})</span></span>
+                        : a.label}</td>
+                      <td className="num">{a.calls}</td>
                       <td className="num">{fmtDuration(a.talk_sec)}</td><td className="num">{a.sales}</td></tr>
                   ))}
                   {data.agents.length === 0 && <tr><td colSpan={4} className="muted">No agent activity.</td></tr>}

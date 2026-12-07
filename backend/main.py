@@ -880,8 +880,12 @@ def report_agents(ctx: dict = Depends(require_ctx), campaign: str = "",
     finally:
         conn.close()
 
+    # VDAD/VDCL are VICIdial's internal auto-dialer accounts, not real agents.
+    AUTO_DIALER = {"VDAD", "VDCL"}
     agent_list = sorted(
-        ([{"user": u, **v} for u, v in agents.items()]),
+        ([{"user": u, "auto_dialer": u in AUTO_DIALER,
+           "label": ("Auto-dialer" if u in AUTO_DIALER else u), **v}
+          for u, v in agents.items()]),
         key=lambda x: x["calls"], reverse=True)
     outcome_list = sorted(
         [{"status": s, "status_name": names.get(s, s), "count": c}
@@ -891,7 +895,7 @@ def report_agents(ctx: dict = Depends(require_ctx), campaign: str = "",
         "calls": sum(a["calls"] for a in agent_list),
         "talk_sec": sum(a["talk_sec"] for a in agent_list),
         "sales": sum(a["sales"] for a in agent_list),
-        "agents": len(agent_list),
+        "agents": sum(1 for a in agent_list if not a["auto_dialer"]),
     }
     return {"date_from": dfrom, "date_to": dto, "totals": totals,
             "agents": agent_list, "outcomes": outcome_list}
