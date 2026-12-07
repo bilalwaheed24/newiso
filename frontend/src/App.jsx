@@ -284,6 +284,57 @@ function LeadSearch({ onLogout }) {
   );
 }
 
+function AddLead({ lists, onLogout, onAdded }) {
+  const [listId, setListId] = useState("");
+  const [f, setF] = useState({ phone_number: "", first_name: "", last_name: "", email: "" });
+  const [dup, setDup] = useState("DUPLIST");
+  const [msg, setMsg] = useState(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const set = (k) => (e) => setF((o) => ({ ...o, [k]: e.target.value }));
+
+  const submit = async () => {
+    if (!listId) { setErr("Pick a list first."); return; }
+    if (!f.phone_number.trim()) { setErr("Phone number is required."); return; }
+    setBusy(true); setErr(""); setMsg(null);
+    try {
+      const r = await api("/api/leads/add", { method: "POST",
+        body: { list_id: listId, duplicate_check: dup, fields: f } });
+      setMsg(r);
+      if (r.ok) { setF({ phone_number: "", first_name: "", last_name: "", email: "" }); onAdded && onAdded(); }
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">Add a lead by hand</h2>
+      <div className="filters">
+        <div><label>List</label>
+          <select value={listId} onChange={(e) => setListId(e.target.value)}>
+            <option value="">— select —</option>
+            {(lists || []).map((l) => <option key={l.list_id} value={l.list_id}>{l.list_id} · {l.list_name}</option>)}
+          </select></div>
+        <div><label>Phone number *</label><input value={f.phone_number} onChange={set("phone_number")} placeholder="7-15 digits" /></div>
+        <div><label>First name</label><input value={f.first_name} onChange={set("first_name")} /></div>
+        <div><label>Last name</label><input value={f.last_name} onChange={set("last_name")} /></div>
+        <div><label>Email</label><input value={f.email} onChange={set("email")} /></div>
+        <div><label>Duplicate check</label>
+          <select value={dup} onChange={(e) => setDup(e.target.value)}>
+            <option value="DUPLIST">Within this list</option>
+            <option value="DUPCAMP">Within campaign</option>
+            <option value="DUPLALL">Whole system</option>
+          </select></div>
+      </div>
+      <button className="btn-primary inline" disabled={busy} onClick={submit}>{busy ? "Adding…" : "Add lead"}</button>
+      {err && <div className="error">{err}</div>}
+      {msg && (msg.ok
+        ? <div className="ok-msg">Lead added.</div>
+        : <div className="warn">Not added: {msg.result === "duplicate" ? "duplicate number" : msg.detail}</div>)}
+    </div>
+  );
+}
+
 function Leads({ onLogout }) {
   const [lists, setLists] = useState(null);
   const [listId, setListId] = useState("");
@@ -373,6 +424,8 @@ function Leads({ onLogout }) {
       </div>
 
       <LeadSearch onLogout={onLogout} />
+
+      <AddLead lists={lists} onLogout={onLogout} onAdded={loadLists} />
 
       <div className="card" style={{ marginTop: 14 }}>
         <label htmlFor="lst">Choose a list</label>

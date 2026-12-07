@@ -1744,6 +1744,44 @@ async def leads_import(file: UploadFile = File(...),
     }
 
 
+class SingleLeadIn(BaseModel):
+    list_id: str
+    duplicate_check: str = "DUPLIST"
+    fields: dict = {}
+
+
+@app.post("/api/leads/add")
+def leads_add_one(body: SingleLeadIn, request: Request, ctx: dict = Depends(require_ctx)):
+    """Add one lead by hand, with the same checks as a CSV import row."""
+    list_id = re.sub(r"\D", "", body.list_id)
+    lst = get_list(list_id)
+    if not lst:
+        raise HTTPException(status_code=404, detail="List not found")
+    if not can_see_campaign(ctx, lst["campaign_id"]):
+        raise HTTPException(status_code=403, detail="List not allowed for your account")
+    phone = clean_phone(str(body.fields.get("phone_number", "")))
+    if not phone:
+        raise HTTPException(status_code=400, detail="Enter a valid phone number (7-15 digits)")
+    fields = {"phone_number": phone}
+    for k, v in body.fields.items():
+        if k != "phone_number" and k in LEAD_FIELDS:
+            fields[k] = str(v or "").strip()
+    dup = body.duplicate_check if body.duplicate_check in ("DUPLIST", "DUPCAMP", "DUPLALL") else "DUPLIST"
+    try:
+        out = vici_add_lead(list_id, fields, dup)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Dialer API error: {e}")
+    if out.startswith("SUCCESS"):
+        log_change(ctx["user"], "leads", "add_one", f"list={list_id}",
+                   new=f"phone={phone}", request=request)
+        return {"ok": True, "result": "added", "detail": out[:160]}
+    if "DUPLICATE" in out.upper():
+        return {"ok": False, "result": "duplicate", "detail": out[:160]}
+    reason = out.split(":", 1)[-1].strip()[:160] or "rejected"
+    # a DNC rejection (once DNC screening is on) surfaces here too
+    raise HTTPException(status_code=400, detail=reason)
+
+
 @app.get("/api/leads/badrows/{token}")
 def leads_badrows(token: str, ctx: dict = Depends(require_ctx)):
     token = re.sub(r"[^0-9a-f]", "", token)
