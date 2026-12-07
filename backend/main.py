@@ -1404,7 +1404,7 @@ def visible_lists(ctx: dict):
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT list_id, list_name, campaign_id, active "
+                "SELECT list_id, list_name, campaign_id, active, list_lastcalldate "
                 "FROM vicidial_lists ORDER BY list_id"
             )
             lists = [l for l in cur.fetchall()
@@ -1425,8 +1425,10 @@ def visible_lists(ctx: dict):
                 "GROUP BY campaign_id"
             )
             hopper = {r["campaign_id"]: int(r["cnt"]) for r in cur.fetchall()}
-            cur.execute("SELECT campaign_id, active FROM vicidial_campaigns")
-            camp_active = {r["campaign_id"]: r["active"] for r in cur.fetchall()}
+            cur.execute("SELECT campaign_id, active, campaign_name FROM vicidial_campaigns")
+            crows = cur.fetchall()
+            camp_active = {r["campaign_id"]: r["active"] for r in crows}
+            camp_name = {r["campaign_id"]: r["campaign_name"] for r in crows}
     finally:
         conn.close()
 
@@ -1446,11 +1448,17 @@ def visible_lists(ctx: dict):
             if new_cnt == 0:
                 reasons.append("no new leads")
             warn = "Hopper is empty" + (": " + ", ".join(reasons) if reasons else "")
+        lcd = l.get("list_lastcalldate")
+        # treat VICIdial's zero/epoch placeholder as "never called"
+        last_call = (lcd.isoformat(sep=" ")
+                     if lcd and getattr(lcd, "year", 0) > 1970 else None)
         out.append({
             "list_id": l["list_id"], "list_name": l["list_name"],
-            "campaign_id": l["campaign_id"], "active": l["active"],
+            "campaign_id": l["campaign_id"],
+            "campaign_name": camp_name.get(l["campaign_id"], l["campaign_id"]),
+            "active": l["active"],
             "total_leads": total, "new_leads": new_cnt,
-            "hopper_count": hop, "warning": warn,
+            "hopper_count": hop, "last_call_date": last_call, "warning": warn,
         })
     return out
 

@@ -247,6 +247,35 @@ function Leads({ onLogout }) {
       <h1 className="page-title">Leads</h1>
 
       <div className="card">
+        <h2 className="sub">Your lists</h2>
+        {lists === null ? <div className="muted">Loading lists…</div> : (
+          <div className="table-scroll">
+            <table className="mini">
+              <thead><tr>
+                <th>List</th><th>Campaign</th><th>Active</th>
+                <th className="num">Total</th><th className="num">New</th><th>Last call</th>
+              </tr></thead>
+              <tbody>
+                {lists.map((l) => (
+                  <tr key={l.list_id}>
+                    <td>{l.list_id} · {l.list_name}
+                      {l.warning && <span className="warn" title={l.warning}> ⚠</span>}</td>
+                    <td className="muted">{l.campaign_name} ({l.campaign_id})</td>
+                    <td><span className={`badge ${l.active === "Y" ? "on" : "off"}`}>
+                      {l.active === "Y" ? "active" : "inactive"}</span></td>
+                    <td className="num">{l.total_leads}</td>
+                    <td className="num">{l.new_leads}</td>
+                    <td className="muted">{l.last_call_date || "—"}</td>
+                  </tr>
+                ))}
+                {lists.length === 0 && <tr><td colSpan={6} className="muted">No lists.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
         <label htmlFor="lst">Choose a list</label>
         {lists === null ? <div className="muted">Loading lists…</div> : (
           <select id="lst" value={listId} onChange={(e) => setListId(e.target.value)}>
