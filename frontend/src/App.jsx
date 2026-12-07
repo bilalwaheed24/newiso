@@ -1143,7 +1143,7 @@ function Shell({ auth, onLogout }) {
         {view === "reports" && <Reports onLogout={onLogout} />}
         {view === "users" && <Users auth={auth} onLogout={onLogout} />}
         {view === "owner" && auth.role === "owner" && <Owner onLogout={onLogout} />}
-        <div className="muted foot">VICIdial Client Panel · v0.3</div>
+        <div className="muted foot">VICIdial Client Panel · v0.4</div>
       </main>
     </div>
   );
