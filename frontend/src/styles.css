@@ -184,3 +184,9 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
   :root:not([data-theme="dark"]) input,
   :root:not([data-theme="dark"]) select { background: #f8fafc; }
 }
+
+/* remote-agents 7-day sparkline */
+.spark { display: inline-flex; align-items: flex-end; gap: 2px; height: 28px; }
+.spark-bar { width: 5px; background: var(--accent); border-radius: 1px; }
+/* "changes apply within 30s" note */
+.change-note { margin: 6px 0 12px; font-size: 13px; }

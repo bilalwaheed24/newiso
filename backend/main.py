@@ -2143,6 +2143,59 @@ async def dnc_upload(request: Request, file: UploadFile = File(...),
             "skipped_or_duplicate": len(rows) - added}
 
 
+# ---------------------------------------------------------------------------
+# Remote agents (bots) — read-only.  NOTE: column names assume the standard
+# VICIdial vicidial_remote_agents schema (user_start, number_of_lines,
+# campaign_id, status, closer_campaigns). VERIFY on deploy and adjust if the
+# installed schema differs. The 7-day chart is per campaign (calls on the
+# agent's campaign), since remote-agent call attribution is campaign-based.
+# ---------------------------------------------------------------------------
+@app.get("/api/remote_agents")
+def remote_agents(ctx: dict = Depends(require_ctx)):
+    from datetime import date, timedelta
+    cf, cp = campaign_sql(ctx, "campaign_id")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT user_start, number_of_lines, campaign_id, status, "
+                "closer_campaigns FROM vicidial_remote_agents WHERE 1=1" + cf +
+                " ORDER BY user_start", cp)
+            agents = cur.fetchall()
+            cur.execute("SELECT campaign_id, campaign_name FROM vicidial_campaigns")
+            cnames = {r["campaign_id"]: r["campaign_name"] for r in cur.fetchall()}
+            camps = list({a["campaign_id"] for a in agents if a["campaign_id"]})
+            series = {}
+            if camps:
+                ph = ",".join(["%s"] * len(camps))
+                cur.execute(
+                    "SELECT campaign_id, DATE(call_date) d, COUNT(*) c FROM ("
+                    "SELECT campaign_id, call_date FROM vicidial_log "
+                    "WHERE call_date >= CURDATE() - INTERVAL 6 DAY AND campaign_id IN (" + ph + ") "
+                    "UNION ALL "
+                    "SELECT campaign_id, call_date FROM vicidial_closer_log "
+                    "WHERE call_date >= CURDATE() - INTERVAL 6 DAY AND campaign_id IN (" + ph + ") "
+                    ") t GROUP BY campaign_id, DATE(call_date)", camps + camps)
+                for r in cur.fetchall():
+                    series.setdefault(r["campaign_id"], {})[r["d"].isoformat()] = int(r["c"])
+    finally:
+        conn.close()
+    days = [(date.today() - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
+    out = []
+    for a in agents:
+        cs = series.get(a["campaign_id"], {})
+        out.append({
+            "user": a["user_start"],
+            "lines": a["number_of_lines"],
+            "status": a["status"],
+            "campaign_id": a["campaign_id"],
+            "campaign_name": cnames.get(a["campaign_id"], a["campaign_id"]),
+            "in_groups": a.get("closer_campaigns") or "",
+            "chart": [{"date": d, "calls": cs.get(d, 0)} for d in days],
+        })
+    return {"count": len(out), "days": days, "agents": out}
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)
