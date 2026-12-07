@@ -988,7 +988,17 @@ def report_export(request: Request, ctx: dict = Depends(require_ctx), campaign: 
 # Owner: per-group agent limits
 # ---------------------------------------------------------------------------
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\-]{2,20}$")
-PASS_RE = re.compile(r"^[A-Za-z0-9_\-]{2,20}$")
+PASS_RE = re.compile(r"^[A-Za-z0-9_\-]{8,20}$")
+
+
+def validate_password(password, username):
+    """Reject weak passwords: too short, bad chars, or equal to the user id."""
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    if not PASS_RE.match(password):
+        raise HTTPException(status_code=400, detail="Password: 8-20 letters, digits, _ or -")
+    if username and password.lower() == username.lower():
+        raise HTTPException(status_code=400, detail="Password cannot be the same as the user ID")
 # System / privileged accounts the panel must never list or modify:
 # the api user, VICIdial's internal dialer users, and anyone level >= 8.
 INTERNAL_USERS = {"panel_api", "VDAD", "VDCL"}
@@ -1111,8 +1121,7 @@ def add_user(body: UserIn, request: Request, ctx: dict = Depends(require_ctx)):
     uname = body.user.strip()
     if not USERNAME_RE.match(uname):
         raise HTTPException(status_code=400, detail="Username: 2-20 letters/digits/_/-")
-    if not PASS_RE.match(body.password):
-        raise HTTPException(status_code=400, detail="Password: 2-20 letters/digits/_/-")
+    validate_password(body.password, uname)
     if not body.full_name.strip():
         raise HTTPException(status_code=400, detail="Full name is required")
 
@@ -1187,8 +1196,7 @@ def reset_password(username: str, body: PassIn, request: Request,
                    ctx: dict = Depends(require_ctx)):
     if username == ctx["user"]:
         raise HTTPException(status_code=400, detail="You cannot reset your own password here")
-    if not PASS_RE.match(body.password):
-        raise HTTPException(status_code=400, detail="Password: 2-20 letters/digits/_/-")
+    validate_password(body.password, username)
     _update_user_guarded(ctx, username, request, "reset_password",
                          {"agent_pass": body.password}, new="(changed)")
     return {"ok": True, "user": username}
