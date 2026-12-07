@@ -285,7 +285,10 @@ def login(body: LoginIn, response: Response):
     if not row:
         raise HTTPException(status_code=401, detail="Invalid credentials or inactive user")
     set_auth_cookie(response, make_token(row["user"]))
-    return {"user": row["user"], "full_name": row.get("full_name") or row["user"]}
+    ctx = get_user_ctx(row["user"])
+    return {"user": ctx["user"], "full_name": ctx["full_name"],
+            "user_level": ctx["user_level"], "role": ctx["role"],
+            "user_group": ctx["user_group"]}
 
 
 @app.post("/api/logout")
