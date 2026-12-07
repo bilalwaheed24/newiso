@@ -47,6 +47,9 @@ VICI_API_URL = os.environ.get("VICI_API_URL", "http://127.0.0.1/vicidial/non_age
 PANEL_API_USER = os.environ.get("PANEL_API_USER", "")
 PANEL_API_PASS = os.environ.get("PANEL_API_PASS", "")
 BATCH_THRESHOLD = int(os.environ.get("BATCH_THRESHOLD", "5000"))
+# Large (batch) imports stay blocked until the DNC pre-filter is tested on the
+# VM. Flip to "1" in .env once verified; the code path is already in place.
+BATCH_IMPORTS_ENABLED = os.environ.get("BATCH_IMPORTS_ENABLED", "0") == "1"
 RECORDINGS_DIR = os.environ.get("RECORDINGS_DIR", "/var/spool/asterisk/monitorDONE")
 
 FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
@@ -1717,20 +1720,62 @@ def vici_api(function, extra):
         return r.read().decode(errors="replace").strip()
 
 
-def vici_add_lead(list_id, fields, duplicate_check):
-    extra = {"list_id": list_id, "duplicate_check": duplicate_check}
+def vici_add_lead(list_id, fields, duplicate_check, dnc_check="Y", campaign_dnc_check="N"):
+    # dnc_check=Y screens the global DNC; campaign_dnc_check=Y screens the
+    # campaign DNC. VICIdial rejects a DNC number with an error string.
+    extra = {"list_id": list_id, "duplicate_check": duplicate_check,
+             "dnc_check": dnc_check, "campaign_dnc_check": campaign_dnc_check}
     extra.update(fields)
     return vici_api("add_lead", extra)
 
 
-def batch_insert(list_id, mapped_rows):
+def campaign_dnc_flags(campaign_id):
+    """(use_internal_dnc, use_campaign_dnc) for a campaign ('Y'/'N'/'AREACODE')."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT use_internal_dnc, use_campaign_dnc "
+                        "FROM vicidial_campaigns WHERE campaign_id=%s", (campaign_id,))
+            r = cur.fetchone()
+    finally:
+        conn.close()
+    if not r:
+        return ("Y", "N")
+    return (r["use_internal_dnc"] or "Y", r["use_campaign_dnc"] or "N")
+
+
+def dnc_matches(phone, campaign_id, check_campaign):
+    """True if phone is on the global DNC (or the campaign DNC when asked)."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM vicidial_dnc WHERE phone_number=%s LIMIT 1", (phone,))
+            if cur.fetchone():
+                return True
+            if check_campaign and campaign_id:
+                cur.execute("SELECT 1 FROM vicidial_campaign_dnc "
+                            "WHERE phone_number=%s AND campaign_id=%s LIMIT 1",
+                            (phone, campaign_id))
+                if cur.fetchone():
+                    return True
+    finally:
+        conn.close()
+    return False
+
+
+def batch_insert(list_id, mapped_rows, campaign_id=None, check_campaign_dnc=False):
     """Direct INSERT into vicidial_list (used only above BATCH_THRESHOLD).
 
     Runs the same checks as the API path: phone format (done by caller),
-    duplicates in file (done by caller) and duplicates already in the list.
+    duplicates in file (done by caller), duplicates already in the list, and
+    DNC screening (global vicidial_dnc + campaign vicidial_campaign_dnc).
+    Returns (added, dups, dnc_skipped) where dnc_skipped is the list of
+    mapped rows rejected because the number is on a DNC list.
     """
     conn = get_conn()
     existing = set()
+    dnc_global = set()
+    dnc_camp = set()
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -1738,14 +1783,23 @@ def batch_insert(list_id, mapped_rows):
                 (list_id,),
             )
             existing = {r["phone_number"] for r in cur.fetchall()}
+            cur.execute("SELECT phone_number FROM vicidial_dnc")
+            dnc_global = {r["phone_number"] for r in cur.fetchall()}
+            if check_campaign_dnc and campaign_id:
+                cur.execute("SELECT phone_number FROM vicidial_campaign_dnc "
+                            "WHERE campaign_id=%s", (campaign_id,))
+                dnc_camp = {r["phone_number"] for r in cur.fetchall()}
     finally:
         conn.close()
 
-    to_insert, dups = [], 0
+    to_insert, dups, dnc_skipped = [], 0, []
     cols = ["list_id", "phone_number", "first_name", "last_name", "title",
             "address1", "address2", "city", "state", "postal_code", "email",
             "alt_phone", "vendor_lead_code", "comments"]
     for m in mapped_rows:
+        if m["phone_number"] in dnc_global or m["phone_number"] in dnc_camp:
+            dnc_skipped.append(m)
+            continue
         if m["phone_number"] in existing:
             dups += 1
             continue
@@ -1767,7 +1821,7 @@ def batch_insert(list_id, mapped_rows):
                     added += len(chunk)
         finally:
             conn.close()
-    return added, dups
+    return added, dups, dnc_skipped
 
 
 @app.post("/api/leads/import")
@@ -1814,23 +1868,39 @@ async def leads_import(file: UploadFile = File(...),
         m["_row"] = row
         mapped_valid.append(m)
 
+    # DNC screening: always screen global DNC; screen campaign DNC when the
+    # campaign uses it.
+    use_internal, use_camp = campaign_dnc_flags(lst["campaign_id"])
+    camp_dnc = "Y" if str(use_camp).upper().startswith("Y") else "N"
+
     added = duplicates = errored = 0
     use_batch = total > BATCH_THRESHOLD
     if use_batch:
-        added, duplicates = batch_insert(list_id, mapped_valid)
+        if not BATCH_IMPORTS_ENABLED:
+            raise HTTPException(status_code=400, detail=(
+                f"Large imports are temporarily disabled (over {BATCH_THRESHOLD} "
+                "rows). Please split the file into smaller files."))
+        added, duplicates, dnc_skipped = batch_insert(
+            list_id, mapped_valid, campaign_id=lst["campaign_id"],
+            check_campaign_dnc=(camp_dnc == "Y"))
+        for m in dnc_skipped:
+            bad_rows.append((m["_src_idx"], m["_row"], "DNC"))
     else:
         for m in mapped_valid:
             fields = {k: v for k, v in m.items() if k in LEAD_FIELDS}
             try:
-                out = vici_add_lead(list_id, fields, duplicate_check)
+                out = vici_add_lead(list_id, fields, duplicate_check,
+                                    dnc_check="Y", campaign_dnc_check=camp_dnc)
             except Exception as e:
                 errored += 1
                 bad_rows.append((m["_src_idx"], m["_row"], f"API error: {e}"))
                 continue
             if out.startswith("SUCCESS"):
                 added += 1
-            elif "DUPLICATE" in out:
+            elif "DUPLICATE" in out.upper():
                 duplicates += 1
+            elif "DNC" in out.upper():
+                bad_rows.append((m["_src_idx"], m["_row"], "DNC"))
             else:
                 errored += 1
                 reason = out.split(":", 1)[-1].strip()[:120] or "rejected"
@@ -1885,8 +1955,10 @@ def leads_add_one(body: SingleLeadIn, request: Request, ctx: dict = Depends(requ
         if k != "phone_number" and k in LEAD_FIELDS:
             fields[k] = str(v or "").strip()
     dup = body.duplicate_check if body.duplicate_check in ("DUPLIST", "DUPCAMP", "DUPLALL") else "DUPLIST"
+    _ui, use_camp = campaign_dnc_flags(lst["campaign_id"])
+    camp_dnc = "Y" if str(use_camp).upper().startswith("Y") else "N"
     try:
-        out = vici_add_lead(list_id, fields, dup)
+        out = vici_add_lead(list_id, fields, dup, dnc_check="Y", campaign_dnc_check=camp_dnc)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Dialer API error: {e}")
     if out.startswith("SUCCESS"):
@@ -1908,6 +1980,167 @@ def leads_badrows(token: str, ctx: dict = Depends(require_ctx)):
         raise HTTPException(status_code=404, detail="Not found")
     return FileResponse(path, media_type="text/csv",
                         filename="bad_rows.csv")
+
+
+# ---------------------------------------------------------------------------
+# Do-Not-Call (DNC): global (owner only) and campaign-level (client, own only)
+# ---------------------------------------------------------------------------
+class DncIn(BaseModel):
+    scope: str = "campaign"      # "global" or "campaign"
+    campaign_id: str = ""
+    phone: str = ""
+
+
+def _dnc_check_access(ctx, scope, campaign_id):
+    if scope == "global":
+        if ctx["role"] != "owner":
+            raise HTTPException(status_code=403,
+                                detail="Only the owner can manage the global DNC list")
+        return
+    if not campaign_id:
+        raise HTTPException(status_code=400, detail="campaign_id is required for campaign DNC")
+    if not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="Not allowed for your account")
+
+
+def _dnc_audit(phone, campaign_id, action, user):
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO vicidial_dnc_log (phone_number, campaign_id, action, "
+                "action_date, user) VALUES (%s,%s,%s,NOW(),%s)",
+                (phone, campaign_id or "", action, (user or "")[:20]))
+        conn.close()
+    except Exception:
+        pass
+
+
+@app.get("/api/dnc")
+def dnc_list(ctx: dict = Depends(require_ctx), scope: str = "campaign",
+             campaign_id: str = "", q: str = "", limit: int = 200):
+    limit = min(1000, max(1, int(limit)))
+    digits = re.sub(r"\D", "", q)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if scope == "global":
+                if ctx["role"] != "owner":
+                    raise HTTPException(status_code=403,
+                                        detail="Only the owner can view the global DNC list")
+                if digits:
+                    cur.execute("SELECT phone_number FROM vicidial_dnc WHERE phone_number "
+                                "LIKE %s ORDER BY phone_number LIMIT %s", (digits + "%", limit))
+                else:
+                    cur.execute("SELECT phone_number FROM vicidial_dnc "
+                                "ORDER BY phone_number LIMIT %s", (limit,))
+                rows = [{"phone_number": r["phone_number"], "campaign_id": None}
+                        for r in cur.fetchall()]
+            else:
+                _dnc_check_access(ctx, "campaign", campaign_id)
+                if digits:
+                    cur.execute("SELECT phone_number, campaign_id FROM vicidial_campaign_dnc "
+                                "WHERE campaign_id=%s AND phone_number LIKE %s "
+                                "ORDER BY phone_number LIMIT %s", (campaign_id, digits + "%", limit))
+                else:
+                    cur.execute("SELECT phone_number, campaign_id FROM vicidial_campaign_dnc "
+                                "WHERE campaign_id=%s ORDER BY phone_number LIMIT %s",
+                                (campaign_id, limit))
+                rows = cur.fetchall()
+    finally:
+        conn.close()
+    return {"scope": scope, "campaign_id": campaign_id or None,
+            "count": len(rows), "rows": rows}
+
+
+@app.post("/api/dnc")
+def dnc_add(body: DncIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _dnc_check_access(ctx, body.scope, body.campaign_id)
+    phone = clean_phone(body.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="Enter a valid phone number (7-15 digits)")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if body.scope == "global":
+                cur.execute("INSERT IGNORE INTO vicidial_dnc (phone_number) VALUES (%s)", (phone,))
+            else:
+                cur.execute("INSERT IGNORE INTO vicidial_campaign_dnc (phone_number, campaign_id) "
+                            "VALUES (%s,%s)", (phone, body.campaign_id))
+        conn.close()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not add to DNC: {e}")
+    tgt = "global" if body.scope == "global" else body.campaign_id
+    _dnc_audit(phone, "" if body.scope == "global" else body.campaign_id, "add", ctx["user"])
+    log_change(ctx["user"], "dnc", "add", tgt, new=phone, request=request)
+    return {"ok": True}
+
+
+@app.post("/api/dnc/remove")
+def dnc_remove(body: DncIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _dnc_check_access(ctx, body.scope, body.campaign_id)
+    phone = clean_phone(body.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="Enter a valid phone number")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if body.scope == "global":
+                cur.execute("DELETE FROM vicidial_dnc WHERE phone_number=%s", (phone,))
+            else:
+                cur.execute("DELETE FROM vicidial_campaign_dnc WHERE phone_number=%s "
+                            "AND campaign_id=%s", (phone, body.campaign_id))
+        conn.close()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not remove from DNC: {e}")
+    tgt = "global" if body.scope == "global" else body.campaign_id
+    _dnc_audit(phone, "" if body.scope == "global" else body.campaign_id, "delete", ctx["user"])
+    log_change(ctx["user"], "dnc", "remove", tgt, old=phone, request=request)
+    return {"ok": True}
+
+
+@app.post("/api/dnc/upload")
+async def dnc_upload(request: Request, file: UploadFile = File(...),
+                     scope: str = Form("campaign"), campaign_id: str = Form(""),
+                     ctx: dict = Depends(require_ctx)):
+    _dnc_check_access(ctx, scope, campaign_id)
+    raw = await file.read()
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File too large (max 20 MB)")
+    headers, rows = parse_csv(raw)
+    phcol = None
+    for h in (headers or []):
+        if HEADER_ALIASES.get(norm_header(h)) == "phone_number":
+            phcol = h
+            break
+    if phcol is None and headers:
+        phcol = headers[0]
+    seen, to_add = set(), []
+    for row in rows:
+        ph = clean_phone(row.get(phcol, "")) if phcol else ""
+        if not ph or ph in seen:
+            continue
+        seen.add(ph)
+        to_add.append(ph)
+    added = 0
+    if to_add:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                if scope == "global":
+                    cur.executemany("INSERT IGNORE INTO vicidial_dnc (phone_number) VALUES (%s)",
+                                    [(p,) for p in to_add])
+                else:
+                    cur.executemany("INSERT IGNORE INTO vicidial_campaign_dnc "
+                                    "(phone_number, campaign_id) VALUES (%s,%s)",
+                                    [(p, campaign_id) for p in to_add])
+                added = cur.rowcount
+        finally:
+            conn.close()
+    tgt = "global" if scope == "global" else campaign_id
+    log_change(ctx["user"], "dnc", "upload", tgt, new=f"{added} numbers", request=request)
+    return {"ok": True, "added": added, "total_rows": len(rows),
+            "skipped_or_duplicate": len(rows) - added}
 
 
 # serve the built React frontend (registered last so /api/* wins)
