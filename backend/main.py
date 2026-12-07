@@ -1256,16 +1256,22 @@ def add_user(body: UserIn, request: Request, ctx: dict = Depends(require_ctx)):
     })
     if not out.startswith("SUCCESS"):
         raise HTTPException(status_code=400, detail=out.split(":", 1)[-1].strip()[:160])
-    # optional contact details (best-effort; separate update so a bad value
-    # doesn't block the account creation above)
-    contact = {}
+    # optional contact details (best-effort; separate writes so a bad value
+    # doesn't block the account creation above). email is a VICIdial API field;
+    # mobile_number is NOT an update_user API field, so set it directly via a
+    # column-scoped UPDATE grant on vicidial_users(mobile_number).
     if body.email.strip():
-        contact["email"] = body.email.strip()[:100]
-    if body.mobile.strip():
-        contact["mobile_number"] = body.mobile.strip()[:20]
-    if contact:
         try:
-            vici_api("update_user", {"agent_user": uname, **contact})
+            vici_api("update_user", {"agent_user": uname, "email": body.email.strip()[:100]})
+        except Exception:
+            pass
+    if body.mobile.strip():
+        try:
+            conn = get_conn()
+            with conn.cursor() as cur:
+                cur.execute("UPDATE vicidial_users SET mobile_number=%s WHERE user=%s",
+                            (body.mobile.strip()[:20], uname))
+            conn.close()
         except Exception:
             pass
     # new agents must choose their own password on first login
@@ -1720,11 +1726,15 @@ def vici_api(function, extra):
         return r.read().decode(errors="replace").strip()
 
 
-def vici_add_lead(list_id, fields, duplicate_check, dnc_check="Y", campaign_dnc_check="N"):
+def vici_add_lead(list_id, fields, duplicate_check, dnc_check="Y",
+                  campaign_dnc_check="N", campaign_id=None):
     # dnc_check=Y screens the global DNC; campaign_dnc_check=Y screens the
-    # campaign DNC. VICIdial rejects a DNC number with an error string.
+    # campaign DNC. The campaign DNC check is only honoured when campaign_id is
+    # sent, so pass it whenever campaign_dnc_check is on.
     extra = {"list_id": list_id, "duplicate_check": duplicate_check,
              "dnc_check": dnc_check, "campaign_dnc_check": campaign_dnc_check}
+    if campaign_id:
+        extra["campaign_id"] = campaign_id
     extra.update(fields)
     return vici_api("add_lead", extra)
 
@@ -1890,7 +1900,8 @@ async def leads_import(file: UploadFile = File(...),
             fields = {k: v for k, v in m.items() if k in LEAD_FIELDS}
             try:
                 out = vici_add_lead(list_id, fields, duplicate_check,
-                                    dnc_check="Y", campaign_dnc_check=camp_dnc)
+                                    dnc_check="Y", campaign_dnc_check=camp_dnc,
+                                    campaign_id=lst["campaign_id"])
             except Exception as e:
                 errored += 1
                 bad_rows.append((m["_src_idx"], m["_row"], f"API error: {e}"))
@@ -1958,7 +1969,8 @@ def leads_add_one(body: SingleLeadIn, request: Request, ctx: dict = Depends(requ
     _ui, use_camp = campaign_dnc_flags(lst["campaign_id"])
     camp_dnc = "Y" if str(use_camp).upper().startswith("Y") else "N"
     try:
-        out = vici_add_lead(list_id, fields, dup, dnc_check="Y", campaign_dnc_check=camp_dnc)
+        out = vici_add_lead(list_id, fields, dup, dnc_check="Y",
+                            campaign_dnc_check=camp_dnc, campaign_id=lst["campaign_id"])
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Dialer API error: {e}")
     if out.startswith("SUCCESS"):
