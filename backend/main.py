@@ -214,9 +214,26 @@ def can_see_campaign(ctx: dict, campaign_id: str) -> bool:
     return ctx["allowed"] is None or campaign_id in ctx["allowed"]
 
 
+def _same_value(old, new):
+    """True if old and new mean the same thing (so the change is a no-op).
+
+    Compares numerically when both look like numbers (so 3 and 3.0 match),
+    otherwise as trimmed strings.
+    """
+    if old is None or new is None:
+        return False
+    try:
+        return float(old) == float(new)
+    except (TypeError, ValueError):
+        return str(old).strip() == str(new).strip()
+
+
 def log_change(user, area, action, target=None, old=None, new=None, request=None):
     """Write a row to the unified panel change log (never raises)."""
     try:
+        # skip no-op changes where the value did not actually change (e.g. 3 -> 3.0)
+        if _same_value(old, new):
+            return
         ip = request.client.host if (request and request.client) else None
         conn = get_conn(database=PANEL_DB)
         with conn.cursor() as cur:
