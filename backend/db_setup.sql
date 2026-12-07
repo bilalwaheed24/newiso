@@ -135,3 +135,19 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 -- VALUES
 --   ('panel_api', '<PANEL_API_PASS>', 'Panel API', 8, 'Y', 'ADMIN', '1',
 --    '1', '1', ' add_lead add_user update_user ', '1');
+
+-- ===========================================================================
+-- Phase 2 (v0.5) additions
+-- ===========================================================================
+-- Panel-owned tables (client_panel):
+--   CREATE TABLE IF NOT EXISTS force_pw_change (panel_user VARCHAR(20) PRIMARY KEY, created_at DATETIME);
+--   CREATE TABLE IF NOT EXISTS user_login (panel_user VARCHAR(20) PRIMARY KEY, last_login DATETIME, last_ip VARCHAR(45));
+-- Panel MySQL user grants added in Phase 2 (localhost + 127.0.0.1):
+--   GRANT SELECT,INSERT,UPDATE,DELETE ON client_panel.force_pw_change TO panel@...;
+--   GRANT SELECT,INSERT,UPDATE,DELETE ON client_panel.user_login      TO panel@...;
+--   GRANT SELECT,INSERT,DELETE ON asterisk.vicidial_dnc          TO panel@...;   -- SELECT for list + DELETE WHERE
+--   GRANT SELECT,INSERT,DELETE ON asterisk.vicidial_campaign_dnc TO panel@...;   -- SELECT for list + DELETE WHERE
+--   GRANT INSERT ON asterisk.vicidial_dnc_log                    TO panel@...;   -- DNC change audit
+--   GRANT SELECT ON asterisk.vicidial_remote_agents             TO panel@...;   -- remote-agents screen
+--   GRANT UPDATE (mobile_number) ON asterisk.vicidial_users      TO panel@...;   -- mobile not settable via API
+-- .env: BATCH_IMPORTS_ENABLED=0  (large >5000-row imports stay off until batch DNC pre-filter is verified)
