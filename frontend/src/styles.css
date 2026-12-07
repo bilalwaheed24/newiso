@@ -100,7 +100,7 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .nav-item:hover { background: rgba(148,163,184,.12); }
 .nav-item.active { background: var(--accent); color: #fff; }
 .sidebar-foot { border-top: 1px solid var(--line); padding-top: 12px; }
-.content { flex: 1; padding: 24px; max-width: 920px; }
+.content { flex: 1; min-width: 0; padding: 24px; max-width: 920px; }
 .page-title { font-size: 20px; margin: 0 0 16px; }
 .foot { margin-top: 18px; text-align: center; }
 .menu-toggle { display: none; background: transparent; color: var(--text); font-size: 20px; margin-bottom: 10px; }
@@ -119,7 +119,7 @@ select {
 .map-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
 .map-row { display: flex; flex-direction: column; gap: 4px; }
 .map-head { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.table-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+.table-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
 table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: nowrap; }
 .result-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; text-align: center; }
 .result-grid .big { font-size: 26px; font-weight: 700; }
