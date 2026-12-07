@@ -23,8 +23,10 @@ command -v mysql >/dev/null || { echo "mysql client not found — is this a Vici
 
 # --- 1) OS packages (openSUSE / ViciBox) ---
 echo "==> Installing packages (python3.11, nodejs, npm)…"
-zypper --non-interactive install python311 python311-pip nodejs20 npm20 >/dev/null 2>&1 || \
-  zypper --non-interactive install python311 python311-pip nodejs npm >/dev/null 2>&1 || true
+# libexpat1 is listed so it is upgraded too: a fresh ViciBox 12 ships libexpat1
+# 2.4.4, and the current python311 needs a newer one (pyexpat/pip fail otherwise).
+zypper --non-interactive install python311 python311-pip libexpat1 nodejs20 npm20 >/dev/null 2>&1 || \
+  zypper --non-interactive install python311 python311-pip libexpat1 nodejs npm >/dev/null 2>&1 || true
 PY=$(command -v python3.11 || command -v python3)
 
 # --- 2) .env (generate once; keep on re-run) ---
@@ -162,10 +164,25 @@ systemctl restart client-panel
 sleep 2
 
 # --- 8) firewall (open the panel port if firewalld is running) ---
+# On ViciBox, VB-firewall (cron, @reboot and every 6h) loads the VoIP blacklist
+# into firewalld, which then stays busy at 100% CPU for many minutes and does not
+# answer firewall-cmd. So: try the live daemon with a timeout; if it is busy,
+# write the port into the permanent config offline, which the next firewalld
+# reload or reboot applies.
 if systemctl is-active --quiet firewalld; then
   echo "==> Opening port $PORT/tcp in firewalld"
-  firewall-cmd --add-port=${PORT}/tcp --permanent >/dev/null 2>&1 || true
-  firewall-cmd --reload >/dev/null 2>&1 || true
+  if timeout 60 firewall-cmd --add-port=${PORT}/tcp --permanent >/dev/null 2>&1 && \
+     timeout 120 firewall-cmd --reload >/dev/null 2>&1; then
+    echo "    port $PORT open"
+  elif firewall-offline-cmd --add-port=${PORT}/tcp >/dev/null 2>&1 || \
+       grep -q "port=\"${PORT}\"" /etc/firewalld/zones/public.xml 2>/dev/null; then
+    echo "    firewalld is busy (ViciBox VoIP blacklist load); port $PORT saved to the"
+    echo "    permanent config and opens on the next reload/reboot. To open it now"
+    echo "    once firewalld is idle:  firewall-cmd --reload"
+  else
+    echo "    WARNING: could not open port $PORT in firewalld."
+    echo "    Fix:  firewall-cmd --add-port=${PORT}/tcp --permanent && firewall-cmd --reload"
+  fi
 fi
 
 IP=$(ip -4 route get 1 2>/dev/null | awk '{print $7; exit}')

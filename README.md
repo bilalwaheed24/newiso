@@ -20,14 +20,23 @@ campaigns, lists, calls, reports and agents; the owner sees everything.
 ```
 sudo ./install.sh
 ```
-`install.sh` is idempotent (safe to run twice) and must not change any VICIdial file. It:
-1. Creates the least-privilege MySQL user `panel` with exactly the grants each screen needs
-   (see "MySQL grants" below).
-2. Creates the `panel_api` VICIdial API user with only the API functions used (add_lead, add_user, update_user).
-3. Creates the `client_panel` database and its tables (`backend/db_setup.sql`).
-4. Writes `backend/.env` from `.env.template` (fill in real values; random secrets generated where possible).
-5. Installs and enables the `client-panel` systemd service (starts on boot).
-6. Adds an Apache reverse proxy at `/panel/` over HTTPS (no extra open port).
+`install.sh` is idempotent (safe to run twice: an existing `.env` and its passwords are kept)
+and does not change any VICIdial file. Tested end-to-end on a fresh ViciBox 12 VM. It:
+1. Installs python311, pip, nodejs20/npm20 and upgrades `libexpat1` (fresh ViciBox 12 ships
+   2.4.4, which breaks the current python311's pip).
+2. Writes `/opt/client-panel/.env` (mode 600) with random secrets on the first run.
+3. Creates the `client_panel` database and its tables.
+4. Creates the least-privilege MySQL user `panel` (localhost + 127.0.0.1) with exactly the
+   grants each screen needs (see "MySQL grants" below).
+5. Creates the `panel_api` VICIdial API user with only the API functions used (add_lead, add_user, update_user).
+6. Installs Python deps and builds the frontend.
+7. Installs, enables and starts the `client-panel` systemd service (starts on boot).
+8. Opens port 8080/tcp in firewalld. If firewalld is busy (ViciBox's `VB-firewall` cron loads
+   the VoIP blacklist at boot and every 6 h, keeping firewalld at 100% CPU for minutes), the
+   port is written to the permanent config and opens on the next firewalld reload or reboot.
+
+The panel is served directly on port 8080. `install.sh` does **not** set up an Apache
+reverse proxy or HTTPS; for production, put it behind HTTPS and set `COOKIE_SECURE=1`.
 
 ### MySQL grants the panel user needs (documented in db_setup.sql)
 - `asterisk`: SELECT on vicidial_users, vicidial_user_groups, vicidial_campaigns, vicidial_hopper,
