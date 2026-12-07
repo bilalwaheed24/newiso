@@ -125,9 +125,15 @@ function Campaigns({ auth, onLogout }) {
 
   const dialEditable = (c) => isOwner || (!c.locked && c.dial_min != null && c.dial_max != null);
   const changeDial = (c) => {
-    const hint = isOwner ? "1.0 - 10.0" : `${c.dial_min} - ${c.dial_max}`;
-    const v = window.prompt(`Dial level for ${c.campaign_name} (${hint}):`, c.auto_dial_level);
+    const lo = isOwner ? 1.0 : Number(c.dial_min);
+    const hi = isOwner ? 10.0 : Number(c.dial_max);
+    const v = window.prompt(`Dial level for ${c.campaign_name} (${lo} - ${hi}):`, c.auto_dial_level);
     if (v === null || v === "") return;
+    const n = Number(v);
+    if (Number.isNaN(n) || n < lo || n > hi) {
+      setErr(`Dial level must be between ${lo} and ${hi} for ${c.campaign_name}.`);
+      return;
+    }
     setSavingId(c.campaign_id); setErr("");
     api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/dial-level`, { method: "POST", body: { level: Number(v) } })
       .then((r) => setRows((rs) => rs.map((x) => x.campaign_id === c.campaign_id ? { ...x, auto_dial_level: r.auto_dial_level } : x)))
