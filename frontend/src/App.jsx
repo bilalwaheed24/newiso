@@ -915,14 +915,25 @@ function Users({ auth, onLogout }) {
 
 function Owner({ onLogout }) {
   const [camps, setCamps] = useState(null);
+  const [agentLimits, setAgentLimits] = useState(null);
+  const [stuck, setStuck] = useState("");
   const [log, setLog] = useState(null);
   const [logPage, setLogPage] = useState(1);
   const [area, setArea] = useState("");
   const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
 
   const loadCamps = useCallback(async () => {
     try { setCamps(await api("/api/owner/campaign-settings")); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  const loadLimits = useCallback(async () => {
+    try { setAgentLimits(await api("/api/owner/agent-limits")); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  const loadStuck = useCallback(async () => {
+    try { const s = await api("/api/owner/settings"); setStuck(String(s.stuck_minutes)); }
     catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
   }, [onLogout]);
   const loadLog = useCallback(async (pg, ar) => {
@@ -931,7 +942,8 @@ function Owner({ onLogout }) {
       setLog(await api(`/api/owner/change-log?${q.toString()}`)); setLogPage(pg);
     } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
   }, [onLogout]);
-  useEffect(() => { loadCamps(); loadLog(1, ""); }, [loadCamps, loadLog]);
+  useEffect(() => { loadCamps(); loadLimits(); loadStuck(); loadLog(1, ""); },
+    [loadCamps, loadLimits, loadStuck, loadLog]);
 
   const save = (c, patch) => {
     setBusy(true); setErr("");
@@ -949,12 +961,37 @@ function Owner({ onLogout }) {
     save(c, { dial_min: Number(mn), dial_max: Number(mx) });
   };
 
+  const setAgentLimit = (g) => {
+    const v = window.prompt(
+      `Max agents for client group ${g.user_group} (0 or more; currently ${g.max_agents ?? "unlimited"}):`,
+      g.max_agents ?? "");
+    if (v === null || v === "") return;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0) { setErr("Max agents must be a whole number ≥ 0"); return; }
+    setBusy(true); setErr(""); setMsg("");
+    api("/api/owner/agent-limits", { method: "PUT",
+      body: { user_group: g.user_group, max_agents: n } })
+      .then(() => { setMsg(`Limit updated for ${g.user_group}.`); return loadLimits(); })
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setBusy(false));
+  };
+  const saveStuck = () => {
+    const n = Number(stuck);
+    if (!(n >= 1 && n <= 120)) { setErr("Stuck minutes must be 1-120"); return; }
+    setBusy(true); setErr(""); setMsg("");
+    api("/api/owner/settings", { method: "PUT", body: { stuck_minutes: n } })
+      .then(() => { setMsg("Real-time stuck limit saved."); return loadStuck(); })
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setBusy(false));
+  };
+
   const totalPages = log ? Math.max(1, Math.ceil(log.total / log.page_size)) : 1;
 
   return (
     <div>
       <h1 className="page-title">Owner area</h1>
       {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
 
       <div className="card">
         <h2 className="sub">Campaign controls</h2>
@@ -978,6 +1015,40 @@ function Owner({ onLogout }) {
             </tbody>
           </table>
         </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <h2 className="sub">Agent limits per client</h2>
+        <div className="muted" style={{ marginBottom: 8 }}>Cap how many active agents each client group may have. Adding an agent above the cap is refused.</div>
+        <div className="table-scroll">
+          <table className="mini">
+            <thead><tr><th>Client group</th><th className="num">Current</th><th className="num">Max</th><th></th></tr></thead>
+            <tbody>
+              {agentLimits && agentLimits.map((g) => (
+                <tr key={g.user_group}>
+                  <td>{g.user_group} <span className="muted">{g.group_name}</span></td>
+                  <td className="num">{g.current_agents}</td>
+                  <td className="num">{g.max_agents ?? "∞"}</td>
+                  <td><button className="btn-ghost" disabled={busy} onClick={() => setAgentLimit(g)}>Set limit</button></td>
+                </tr>
+              ))}
+              {agentLimits && agentLimits.length === 0 && <tr><td colSpan={4} className="muted">No client groups.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <h2 className="sub">Real-time settings</h2>
+        <div className="muted" style={{ marginBottom: 8 }}>On Real-time, an agent paused or stuck on a dead call longer than this is flagged red.</div>
+        <div className="filters">
+          <div>
+            <label>Stuck limit (minutes)</label>
+            <input type="number" min="1" max="120" value={stuck}
+                   onChange={(e) => setStuck(e.target.value)} style={{ width: 120 }} />
+          </div>
+        </div>
+        <button className="btn-primary inline" disabled={busy} onClick={saveStuck}>Save</button>
       </div>
 
       <div className="card" style={{ marginTop: 14 }}>
