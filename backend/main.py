@@ -1675,6 +1675,21 @@ def leads_badrows(token: str, ctx: dict = Depends(require_ctx)):
                         filename="bad_rows.csv")
 
 
-# serve the built React frontend (mounted last so /api/* wins)
+# serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
-    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="static")
+    _DIST = os.path.abspath(FRONTEND_DIST)
+    _ASSETS = os.path.join(_DIST, "assets")
+    if os.path.isdir(_ASSETS):
+        app.mount("/assets", StaticFiles(directory=_ASSETS), name="assets")
+
+    @app.get("/{full_path:path}")
+    def spa_fallback(full_path: str):
+        # SPA deep links: serve the real file if it exists, otherwise hand back
+        # index.html so client-side routes (/owner, /calls, …) load on refresh.
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = os.path.abspath(os.path.join(_DIST, full_path))
+        if (full_path and os.path.isfile(candidate)
+                and os.path.commonpath([candidate, _DIST]) == _DIST):
+            return FileResponse(candidate)
+        return FileResponse(os.path.join(_DIST, "index.html"))
