@@ -1070,6 +1070,9 @@ export default function App() {
   const [auth, setAuth] = useState(null);
   const [checking, setChecking] = useState(true);
   useEffect(() => {
+    // Auth now lives in an httpOnly cookie; drop any token/user left in
+    // localStorage by older builds so nothing sensitive lingers in the browser.
+    try { localStorage.removeItem("panel_token"); localStorage.removeItem("panel_user"); } catch { /* ignore */ }
     api("/api/me").then(setAuth).catch(() => setAuth(null)).finally(() => setChecking(false));
   }, []);
   const onLogout = useCallback(async () => {
