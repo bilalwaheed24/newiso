@@ -151,3 +151,7 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 --   GRANT SELECT ON asterisk.vicidial_remote_agents             TO panel@...;   -- remote-agents screen
 --   GRANT UPDATE (mobile_number) ON asterisk.vicidial_users      TO panel@...;   -- mobile not settable via API
 -- .env: BATCH_IMPORTS_ENABLED=0  (large >5000-row imports stay off until batch DNC pre-filter is verified)
+-- Phase 3 (v0.6) added grants:
+--   GRANT SELECT ON asterisk.vicidial_agent_log TO panel@...;   -- agent-detail (talk/pause/calls today)
+--   GRANT SELECT ON asterisk.vicidial_user_log  TO panel@...;   -- agent-detail (login time)
+-- Panel setting: service_level_seconds (default 20) in panel_settings (owner-set).

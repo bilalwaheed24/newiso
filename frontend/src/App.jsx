@@ -668,6 +668,14 @@ function Realtime({ auth, onLogout }) {
 
   const setF = (k, v) => setFilters((o) => ({ ...o, [k]: v }));
   const onSort = (key) => setSort((s) => ({ key, dir: s.key === key ? -s.dir : 1 }));
+  const [agentDetail, setAgentDetail] = useState(null);
+  const openAgent = async (u) => {
+    setAgentDetail({ user: u, loading: true });
+    try {
+      const d = await api(`/api/realtime/agent/${encodeURIComponent(u)}`);
+      setAgentDetail({ ...d, loading: false });
+    } catch (e) { if (e.status === 401) return onLogout(); setAgentDetail({ user: u, error: e.message }); }
+  };
 
   const agents = React.useMemo(() => {
     let list = data?.agents || [];
@@ -695,6 +703,14 @@ function Realtime({ auth, onLogout }) {
         </div>
       </div>
       {err && <div className="error">{err}</div>}
+
+      {data && data.alerts && data.alerts.length > 0 && (
+        <div className="rt-alerts">
+          {data.alerts.map((a, i) => (
+            <div key={i} className={`rt-alert ${a.level}`}>⚠ {a.text}</div>
+          ))}
+        </div>
+      )}
 
       {/* filters */}
       <div className="card rt-filters">
@@ -741,6 +757,20 @@ function Realtime({ auth, onLogout }) {
         })}
       </div>
 
+      {/* inbound service level */}
+      {data && data.inbound && (
+        <div className="card rt-sl" style={{ marginTop: 14 }}>
+          <h2 className="sub">Inbound service level (today)</h2>
+          <div className="result-grid">
+            <div><div className={`big ${data.inbound.service_level_pct < 80 ? "off" : "on"}`}>{data.inbound.service_level_pct}%</div>
+              <div className="muted">answered within {data.inbound.service_level_seconds}s</div></div>
+            <div><div className="big">{fmtMMSS(data.inbound.avg_wait_secs)}</div><div className="muted">avg wait</div></div>
+            <div><div className="big">{data.inbound.answered}</div><div className="muted">answered</div></div>
+            <div><div className={`big ${data.inbound.abandoned > 0 ? "off" : ""}`}>{data.inbound.abandoned}</div><div className="muted">abandoned</div></div>
+          </div>
+        </div>
+      )}
+
       {/* campaign health strip */}
       <div className="card" style={{ marginTop: 14 }}>
         <h2 className="sub">Campaign health</h2>
@@ -760,6 +790,16 @@ function Realtime({ auth, onLogout }) {
               <span>dropped <b className={c.dropped_pct > 3 ? "txt-red" : ""}>{c.dropped_pct}%</b></span>
               <span>agents <b>{c.agents_logged_in}</b></span>
             </div>
+            {c.hours && (() => {
+              const mx = Math.max(1, ...c.hours);
+              return (
+                <div className="spark strip-hours" title={"Calls by hour today\n" + c.hours.map((v, h) => `${h}:00 ${v}`).join("\n")}>
+                  {c.hours.map((v, h) => (
+                    <span key={h} className="spark-bar" style={{ height: `${Math.max(2, (v / mx) * 24)}px` }} />
+                  ))}
+                </div>
+              );
+            })()}
             {c.warnings.length > 0 && (
               <div className="strip-warn">{c.warnings.map((w, i) => <span key={i}>⚠ {w}</span>)}</div>
             )}
@@ -798,7 +838,7 @@ function Realtime({ auth, onLogout }) {
             <tbody>
               {agents.map((ag) => (
                 <tr key={ag.user}>
-                  <td>{ag.full_name}</td>
+                  <td><button className="btn-ghost link" onClick={() => openAgent(ag.user)}>{ag.full_name}</button></td>
                   <td>
                     <span className={`rt-dot ${ag.color}`} /> {ag.status_word}
                     {ag.stuck && <span className="txt-red"> (stuck)</span>}
@@ -814,8 +854,42 @@ function Realtime({ auth, onLogout }) {
             </tbody>
           </table>
         </div>
-        {data && <div className="muted" style={{ marginTop: 8 }}>Red = stuck longer than {data.stuck_minutes} min (paused or dead call).</div>}
+        {data && <div className="muted" style={{ marginTop: 8 }}>Red = stuck longer than {data.stuck_minutes} min (paused or dead call). Click an agent for details.</div>}
       </div>
+
+      {agentDetail && (
+        <div className="modal-overlay" onClick={() => setAgentDetail(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="row-between">
+              <h2 className="sub">{agentDetail.full_name || agentDetail.user}</h2>
+              <button className="btn-ghost" onClick={() => setAgentDetail(null)}>✕</button>
+            </div>
+            {agentDetail.loading && <div className="muted">Loading…</div>}
+            {agentDetail.error && <div className="error">{agentDetail.error}</div>}
+            {!agentDetail.loading && !agentDetail.error && (
+              <>
+                <div className="result-grid" style={{ marginTop: 6 }}>
+                  <div><div className="big">{agentDetail.calls_today}</div><div className="muted">calls today</div></div>
+                  <div><div className="big">{fmtDuration(agentDetail.talk_sec)}</div><div className="muted">talk time</div></div>
+                  <div><div className="big">{fmtDuration(agentDetail.pause_sec)}</div><div className="muted">pause time</div></div>
+                </div>
+                <div className="muted" style={{ marginTop: 8 }}>
+                  Campaign {agentDetail.campaign_id || "—"} · logged in {agentDetail.login_time || "—"}
+                </div>
+                <h2 className="sub" style={{ marginTop: 12 }}>Pause reasons today</h2>
+                {(!agentDetail.pause_reasons || agentDetail.pause_reasons.length === 0)
+                  ? <div className="muted">No pauses today.</div>
+                  : (
+                    <table className="mini"><thead><tr><th>Reason</th><th className="num">Time</th><th className="num">Times</th></tr></thead>
+                      <tbody>{agentDetail.pause_reasons.map((p, i) => (
+                        <tr key={i}><td>{p.name}</td><td className="num">{fmtDuration(p.pause_sec)}</td><td className="num">{p.count}</td></tr>
+                      ))}</tbody></table>
+                  )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1206,6 +1280,7 @@ function Owner({ onLogout }) {
   const [camps, setCamps] = useState(null);
   const [agentLimits, setAgentLimits] = useState(null);
   const [stuck, setStuck] = useState("");
+  const [sl, setSl] = useState("");
   const [log, setLog] = useState(null);
   const [logPage, setLogPage] = useState(1);
   const [area, setArea] = useState("");
@@ -1222,7 +1297,7 @@ function Owner({ onLogout }) {
     catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
   }, [onLogout]);
   const loadStuck = useCallback(async () => {
-    try { const s = await api("/api/owner/settings"); setStuck(String(s.stuck_minutes)); }
+    try { const s = await api("/api/owner/settings"); setStuck(String(s.stuck_minutes)); setSl(String(s.service_level_seconds)); }
     catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
   }, [onLogout]);
   const loadLog = useCallback(async (pg, ar) => {
@@ -1265,11 +1340,12 @@ function Owner({ onLogout }) {
       .finally(() => setBusy(false));
   };
   const saveStuck = () => {
-    const n = Number(stuck);
+    const n = Number(stuck); const sls = Number(sl);
     if (!(n >= 1 && n <= 120)) { setErr("Stuck minutes must be 1-120"); return; }
+    if (!(sls >= 1 && sls <= 600)) { setErr("Service level seconds must be 1-600"); return; }
     setBusy(true); setErr(""); setMsg("");
-    api("/api/owner/settings", { method: "PUT", body: { stuck_minutes: n } })
-      .then(() => { setMsg("Real-time stuck limit saved."); return loadStuck(); })
+    api("/api/owner/settings", { method: "PUT", body: { stuck_minutes: n, service_level_seconds: sls } })
+      .then(() => { setMsg("Real-time settings saved."); return loadStuck(); })
       .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
       .finally(() => setBusy(false));
   };
@@ -1335,6 +1411,11 @@ function Owner({ onLogout }) {
             <label>Stuck limit (minutes)</label>
             <input type="number" min="1" max="120" value={stuck}
                    onChange={(e) => setStuck(e.target.value)} style={{ width: 120 }} />
+          </div>
+          <div>
+            <label>Inbound service level (seconds)</label>
+            <input type="number" min="1" max="600" value={sl}
+                   onChange={(e) => setSl(e.target.value)} style={{ width: 120 }} />
           </div>
         </div>
         <button className="btn-primary inline" disabled={busy} onClick={saveStuck}>Save</button>
@@ -1620,7 +1701,7 @@ function Shell({ auth, onLogout }) {
         {view === "reports" && <Reports onLogout={onLogout} />}
         {view === "users" && <Users auth={auth} onLogout={onLogout} />}
         {view === "owner" && auth.role === "owner" && <Owner onLogout={onLogout} />}
-        <div className="muted foot">VICIdial Client Panel · v0.5</div>
+        <div className="muted foot">VICIdial Client Panel · v0.6</div>
       </main>
     </div>
   );

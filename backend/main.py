@@ -579,6 +579,7 @@ def realtime(ctx: dict = Depends(require_ctx), campaign: str = "", user_group: s
 
     stuck_min = _to_float(get_setting("stuck_minutes", "10"), 10.0)
     stuck_secs = stuck_min * 60
+    sl_secs = int(_to_float(get_setting("service_level_seconds", "20"), 20.0))
 
     conn = get_conn()
     try:
@@ -635,8 +636,37 @@ def realtime(ctx: dict = Depends(require_ctx), campaign: str = "", user_group: s
                 "SUM(status='DROP') AS dropped FROM vicidial_log "
                 "WHERE call_date >= CURDATE()" + cf + " GROUP BY campaign_id", cp)
             log_today = {r["campaign_id"]: r for r in cur.fetchall()}
+            # inbound service level today (answered within sl_secs, avg wait, abandoned)
+            cur.execute(
+                "SELECT COUNT(*) AS total, SUM(status='DROP') AS abandoned, "
+                "SUM(length_in_sec>0) AS answered, "
+                "SUM(length_in_sec>0 AND queue_seconds<=%s) AS within_sl, "
+                "AVG(queue_seconds) AS avg_wait FROM vicidial_closer_log "
+                "WHERE call_date >= CURDATE()" + cf, [sl_secs] + cp)
+            sl = cur.fetchone() or {}
+            # calls today by hour, per campaign
+            cur.execute(
+                "SELECT campaign_id, HOUR(call_date) AS h, COUNT(*) AS c "
+                "FROM vicidial_log WHERE call_date >= CURDATE()" + cf +
+                " GROUP BY campaign_id, HOUR(call_date)", cp)
+            by_hour = {}
+            for r in cur.fetchall():
+                by_hour.setdefault(r["campaign_id"], [0] * 24)[int(r["h"])] = int(r["c"])
     finally:
         conn.close()
+
+    answered = int(sl.get("answered") or 0)
+    abandoned = int(sl.get("abandoned") or 0)
+    within_sl = int(sl.get("within_sl") or 0)
+    sl_denom = answered + abandoned
+    inbound = {
+        "service_level_seconds": sl_secs,
+        "answered": answered,
+        "abandoned": abandoned,
+        "within_sl": within_sl,
+        "service_level_pct": round(within_sl / sl_denom * 100, 1) if sl_denom else 100.0,
+        "avg_wait_secs": round(float(sl.get("avg_wait") or 0), 1),
+    }
 
     # --- agent buckets ---
     def bucketize(a):
@@ -718,8 +748,25 @@ def realtime(ctx: dict = Depends(require_ctx), campaign: str = "", user_group: s
             "active": c["active"], "dial_level": _to_float(c["auto_dial_level"]),
             "hopper": hop, "dialable": dial, "calls": calls, "answered": answered,
             "dropped_pct": dropped_pct, "agents_logged_in": logged,
+            "hours": by_hour.get(cid, [0] * 24),
             "warnings": warnings,
         })
+
+    # --- top alerts (things that need attention right now) ---
+    alerts = []
+    for s in strip:
+        if s["active"] == "Y" and s["agents_logged_in"] == 0:
+            alerts.append({"level": "red",
+                           "text": f"No agents logged in on {s['campaign_name']}"})
+        if s["active"] == "Y" and s["dialable"] < 100:
+            alerts.append({"level": "yellow",
+                           "text": f"Low dialable leads on {s['campaign_name']} ({s['dialable']})"})
+    for a in agent_list:
+        if a["stuck"]:
+            mins = int(a["secs_in_status"] // 60)
+            why = "paused" if a["bucket"] == "paused" else "on a dead call"
+            alerts.append({"level": "red",
+                           "text": f"{a['full_name']} {why} {mins}m (over the {int(stuck_min)}m limit)"})
 
     waiting = [{"queue": w["campaign_id"],
                 "wait_secs": int(w["wait"] or 0),
@@ -732,9 +779,63 @@ def realtime(ctx: dict = Depends(require_ctx), campaign: str = "", user_group: s
         "tz": now.tzname() or time.strftime("%Z"),
         "stuck_minutes": stuck_min,
         "counters": counters,
+        "inbound": inbound,
+        "alerts": alerts,
         "campaigns": strip,
         "agents": agent_list,
         "waiting": waiting,
+    }
+
+
+@app.get("/api/realtime/agent/{username}")
+def realtime_agent(username: str, ctx: dict = Depends(require_ctx)):
+    """Today's detail for one agent: login time, pause/talk/calls, pause reasons."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT campaign_id FROM vicidial_live_agents WHERE user=%s", (username,))
+            r = cur.fetchone()
+            camp = r["campaign_id"] if r else None
+            if camp is None:
+                cur.execute("SELECT campaign_id FROM vicidial_agent_log WHERE user=%s "
+                            "AND event_time >= CURDATE() ORDER BY agent_log_id DESC LIMIT 1",
+                            (username,))
+                r = cur.fetchone()
+                camp = r["campaign_id"] if r else None
+            if ctx["allowed"] is not None and (camp is None or not can_see_campaign(ctx, camp)):
+                raise HTTPException(status_code=403, detail="Not allowed for your account")
+            cur.execute(
+                "SELECT COUNT(*) AS calls, COALESCE(SUM(talk_sec),0) AS talk, "
+                "COALESCE(SUM(pause_sec),0) AS pause, COALESCE(SUM(wait_sec),0) AS wait "
+                "FROM vicidial_agent_log WHERE user=%s AND event_time >= CURDATE()", (username,))
+            tot = cur.fetchone() or {}
+            cur.execute("SELECT MIN(event_date) AS first_login FROM vicidial_user_log "
+                        "WHERE user=%s AND event='LOGIN' AND event_date >= CURDATE()", (username,))
+            lg = cur.fetchone() or {}
+            cur.execute(
+                "SELECT sub_status AS code, COALESCE(SUM(pause_sec),0) AS sec, COUNT(*) AS n "
+                "FROM vicidial_agent_log WHERE user=%s AND event_time >= CURDATE() "
+                "AND pause_sec>0 GROUP BY sub_status ORDER BY sec DESC", (username,))
+            prows = cur.fetchall()
+            cur.execute("SELECT pause_code, pause_code_name FROM vicidial_pause_codes")
+            pnames = {r["pause_code"]: r["pause_code_name"] for r in cur.fetchall()}
+            cur.execute("SELECT full_name FROM vicidial_users WHERE user=%s", (username,))
+            fn = cur.fetchone()
+    finally:
+        conn.close()
+    fl = lg.get("first_login")
+    return {
+        "user": username, "full_name": (fn or {}).get("full_name") or username,
+        "campaign_id": camp,
+        "login_time": fl.isoformat(sep=" ") if fl else None,
+        "calls_today": int(tot.get("calls") or 0),
+        "talk_sec": int(tot.get("talk") or 0),
+        "pause_sec": int(tot.get("pause") or 0),
+        "wait_sec": int(tot.get("wait") or 0),
+        "pause_reasons": [{"code": p["code"] or "—",
+                           "name": pnames.get(p["code"], p["code"] or "—"),
+                           "pause_sec": int(p["sec"] or 0), "count": int(p["n"])}
+                          for p in prows],
     }
 
 
@@ -1458,13 +1559,15 @@ def set_campaign_settings(body: CampaignSettingIn, request: Request,
 
 class SettingIn(BaseModel):
     stuck_minutes: float
+    service_level_seconds: int = 20
 
 
 @app.get("/api/owner/settings")
 def get_owner_settings(ctx: dict = Depends(require_ctx)):
     if ctx["role"] != "owner":
         raise HTTPException(status_code=403, detail="Owner only")
-    return {"stuck_minutes": _to_float(get_setting("stuck_minutes", "10"), 10.0)}
+    return {"stuck_minutes": _to_float(get_setting("stuck_minutes", "10"), 10.0),
+            "service_level_seconds": int(_to_float(get_setting("service_level_seconds", "20"), 20.0))}
 
 
 @app.put("/api/owner/settings")
@@ -1473,11 +1576,19 @@ def put_owner_settings(body: SettingIn, request: Request, ctx: dict = Depends(re
         raise HTTPException(status_code=403, detail="Owner only")
     if not (1 <= body.stuck_minutes <= 120):
         raise HTTPException(status_code=400, detail="stuck_minutes must be 1-120")
+    if not (1 <= body.service_level_seconds <= 600):
+        raise HTTPException(status_code=400, detail="service_level_seconds must be 1-600")
     old = get_setting("stuck_minutes", "10")
+    old_sl = get_setting("service_level_seconds", "20")
     set_setting("stuck_minutes", body.stuck_minutes, ctx["user"])
+    set_setting("service_level_seconds", body.service_level_seconds, ctx["user"])
     log_change(ctx["user"], "owner", "set_stuck_minutes", "realtime",
                old=old, new=body.stuck_minutes, request=request)
-    return {"ok": True, "stuck_minutes": body.stuck_minutes}
+    if str(old_sl) != str(body.service_level_seconds):
+        log_change(ctx["user"], "owner", "set_service_level", "realtime",
+                   old=old_sl, new=body.service_level_seconds, request=request)
+    return {"ok": True, "stuck_minutes": body.stuck_minutes,
+            "service_level_seconds": body.service_level_seconds}
 
 
 @app.get("/api/owner/change-log")

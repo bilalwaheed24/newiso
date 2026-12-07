@@ -190,3 +190,11 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 .spark-bar { width: 5px; background: var(--accent); border-radius: 1px; }
 /* "changes apply within 30s" note */
 .change-note { margin: 6px 0 12px; font-size: 13px; }
+
+/* real-time alerts banner + helpers (Phase 3) */
+.rt-alerts { margin: 10px 0; display: flex; flex-direction: column; gap: 6px; }
+.rt-alert { padding: 8px 12px; border-radius: 8px; font-size: 13px; }
+.rt-alert.red { background: rgba(239,68,68,.15); color: #b91c1c; }
+.rt-alert.yellow { background: rgba(234,179,8,.15); color: #a16207; }
+.strip-hours { margin-top: 4px; }
+.btn-ghost.link { padding: 0 2px; text-decoration: underline; }
