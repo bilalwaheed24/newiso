@@ -1069,6 +1069,9 @@ function Shell({ auth, onLogout }) {
 export default function App() {
   const [auth, setAuth] = useState(null);
   const [checking, setChecking] = useState(true);
+  // Bumped on sign-out so <Login> remounts as a fresh instance with empty
+  // fields — no previous username/password can linger in React state.
+  const [loginKey, setLoginKey] = useState(0);
   useEffect(() => {
     // Auth now lives in an httpOnly cookie; drop any token/user left in
     // localStorage by older builds so nothing sensitive lingers in the browser.
@@ -1077,8 +1080,11 @@ export default function App() {
   }, []);
   const onLogout = useCallback(async () => {
     try { await api("/api/logout", { method: "POST" }); } catch { /* ignore */ }
-    setAuth(null);
+    setAuth(null);            // drops Shell and all its in-memory state
+    setLoginKey((k) => k + 1); // force a clean Login form
   }, []);
   if (checking) return <div className="login-wrap"><div className="muted">Loading…</div></div>;
-  return auth ? <Shell auth={auth} onLogout={onLogout} /> : <Login onLogin={setAuth} />;
+  return auth
+    ? <Shell auth={auth} onLogout={onLogout} />
+    : <Login key={loginKey} onLogin={setAuth} />;
 }
