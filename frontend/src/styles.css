@@ -100,7 +100,7 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .nav-item:hover { background: rgba(148,163,184,.12); }
 .nav-item.active { background: var(--accent); color: #fff; }
 .sidebar-foot { border-top: 1px solid var(--line); padding-top: 12px; }
-.content { flex: 1; min-width: 0; padding: 24px; max-width: 920px; }
+.content { flex: 1; min-width: 0; padding: 24px; max-width: 1400px; width: 100%; }
 .page-title { font-size: 20px; margin: 0 0 16px; }
 .foot { margin-top: 18px; text-align: center; }
 .menu-toggle { display: none; background: transparent; color: var(--text); font-size: 20px; margin-bottom: 10px; }
