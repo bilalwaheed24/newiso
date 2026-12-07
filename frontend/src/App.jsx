@@ -473,14 +473,20 @@ function Realtime({ auth, onLogout }) {
 
       {/* big counters */}
       <div className="rt-counters">
-        {RT_COUNTERS.map(([k, label]) => (
-          <div className="rt-counter card" key={k}>
-            <div className={`rt-big ${k === "dead_call" || k === "calls_waiting" ? "warn" : ""}`}>
-              {data ? data.counters[k] : "—"}
+        {RT_COUNTERS.map(([k, label]) => {
+          // dead call / calls waiting are red only when there is something to
+          // worry about (> 0); at zero they read as neutral like the others.
+          const alert = (k === "dead_call" || k === "calls_waiting")
+            && data && data.counters[k] > 0;
+          return (
+            <div className="rt-counter card" key={k}>
+              <div className={`rt-big ${alert ? "warn" : ""}`}>
+                {data ? data.counters[k] : "—"}
+              </div>
+              <div className="muted">{label}</div>
             </div>
-            <div className="muted">{label}</div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* campaign health strip */}
