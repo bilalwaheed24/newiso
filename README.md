@@ -4,7 +4,8 @@ A simple web panel that lets non-technical clients run their own dialer campaign
 shared VICIdial server, with strict per-client scoping. Clients see only their own
 campaigns, lists, calls, reports and agents; the owner sees everything.
 
-- **Backend:** FastAPI (Python 3.11, uvicorn), served on port 8080.
+- **Backend:** FastAPI (Python 3.11, uvicorn) on 127.0.0.1:8080 only, published by Apache over HTTPS
+  as its own name-based vhost (no public 8080).
 - **Frontend:** React + Vite, built to `frontend/dist`, served by FastAPI.
 - **Auth:** signed token in an httpOnly, SameSite=Strict cookie (`panel_token`).
 - **DBs:** reads VICIdial's `asterisk` DB (least-privilege MySQL user `panel`); the panel's
@@ -18,25 +19,43 @@ campaigns, lists, calls, reports and agents; the owner sees everything.
 
 ## Install (fresh server)
 ```
-sudo ./install.sh
+sudo bash install.sh --domain panel.example.com --email you@example.com   # production
+sudo bash install.sh                                                       # test, no domain
 ```
-`install.sh` is idempotent (safe to run twice: an existing `.env` and its passwords are kept)
-and does not change any VICIdial file. Tested end-to-end on a fresh ViciBox 12 VM. It:
+`--domain`/`--email` can also be given as `PANEL_DOMAIN=` / `PANEL_EMAIL=` environment variables.
+`install.sh` is idempotent (safe to run twice: an existing `.env` and its passwords are kept, and
+the Apache file is rewritten, never appended). It does not change any VICIdial file or vhost.
+Tested end-to-end on a fresh ViciBox 12 VM. It:
 1. Installs python311, pip, nodejs20/npm20 and upgrades `libexpat1` (fresh ViciBox 12 ships
    2.4.4, which breaks the current python311's pip).
-2. Writes `/opt/client-panel/.env` (mode 600) with random secrets on the first run.
+2. Writes `/opt/client-panel/.env` (mode 600) with random secrets on the first run; sets
+   `COOKIE_SECURE=1` and stores `PANEL_DOMAIN`/`PANEL_EMAIL` (re-runs reuse the stored domain).
 3. Creates the `client_panel` database and its tables.
 4. Creates the least-privilege MySQL user `panel` (localhost + 127.0.0.1) with exactly the
    grants each screen needs (see "MySQL grants" below).
 5. Creates the `panel_api` VICIdial API user with only the API functions used (add_lead, add_user, update_user).
 6. Installs Python deps and builds the frontend.
-7. Installs, enables and starts the `client-panel` systemd service (starts on boot).
-8. Opens port 8080/tcp in firewalld. If firewalld is busy (ViciBox's `VB-firewall` cron loads
-   the VoIP blacklist at boot and every 6 h, keeping firewalld at 100% CPU for minutes), the
-   port is written to the permanent config and opens on the next firewalld reload or reboot.
-
-The panel is served directly on port 8080. `install.sh` does **not** set up an Apache
-reverse proxy or HTTPS; for production, put it behind HTTPS and set `COOKIE_SECURE=1`.
+7. Installs, enables and starts the `client-panel` systemd service, listening on
+   **127.0.0.1:8080 only** (uvicorn trusts `X-Forwarded-For` from 127.0.0.1 only, so login
+   lockouts and audit logs see the real client IP and a spoofed header is ignored).
+8. Writes its own Apache vhost, `/etc/apache2/vhosts.d/client-panel.conf`, and enables
+   mod_proxy, mod_proxy_http, mod_headers, mod_ssl, mod_rewrite:
+   - `*:443` for the panel name, proxying to 127.0.0.1:8080, with
+     `Strict-Transport-Security: max-age=31536000`, `X-Frame-Options: DENY`,
+     `X-Content-Type-Options: nosniff`;
+   - `*:80` redirects to HTTPS (except `/.well-known/acme-challenge/` for Let's Encrypt).
+   ViciBox's own vhosts stay the default, so VICIdial by IP (`https://<ip>/vicidial/…`) is unchanged.
+   If `apachectl -t` fails, the file is removed again so VICIdial keeps working.
+9. Certificate:
+   - **With `--domain`** that resolves to this server: Let's Encrypt via `certbot certonly
+     --webroot`, renewed by the `client-panel-certbot.timer` (twice daily; reloads Apache).
+     If DNS does not point here or certbot fails, it falls back to self-signed with a warning.
+   - **Without `--domain`**: the vhost is named `client-panel.local` with a self-signed
+     certificate in `/etc/client-panel/ssl/`, and a clear warning is printed. Browse to
+     `https://client-panel.local/` after adding `<server-ip> client-panel.local` to your hosts file.
+10. Removes any firewalld rule for 8080 (80/443 are already open on ViciBox). If firewalld is
+    busy (ViciBox's `VB-firewall` cron loads the VoIP blacklist at boot and every 6 h, keeping
+    firewalld at 100% CPU for minutes), the permanent config is fixed offline instead.
 
 ### MySQL grants the panel user needs (documented in db_setup.sql)
 - `asterisk`: SELECT on vicidial_users, vicidial_user_groups, vicidial_campaigns, vicidial_hopper,
@@ -54,12 +73,16 @@ git pull
 cd frontend && npm install && npm run build
 sudo systemctl restart client-panel
 ```
+Upgrading from a version without HTTPS (before this release): simply re-run
+`sudo bash install.sh [--domain …]` — it moves the backend to 127.0.0.1, adds the Apache vhost,
+sets `COOKIE_SECURE=1` and closes 8080.
+
 Each release lists any migrations. Phase 2 added tables `force_pw_change`, `user_login` and
 DNC grants — run those once (see db_setup.sql / the release notes).
 
 ## Uninstall
 ```
-sudo ./uninstall.sh                 # service + proxy + panel user + panel_api
+sudo ./uninstall.sh                 # service + Apache vhost + renew timer + self-signed certs + panel user + panel_api
 sudo ./uninstall.sh --purge-db      # also drop the client_panel database
 sudo ./uninstall.sh --remove-app    # also delete /opt/client-panel
 ```

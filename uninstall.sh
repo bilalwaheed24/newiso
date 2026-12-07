@@ -1,7 +1,8 @@
 #!/bin/bash
 # uninstall.sh — remove the VICIdial Client Panel cleanly.
-# Removes ONLY panel-owned things: the systemd service, the Apache reverse-proxy
-# snippet, the panel MySQL user, the panel's own client_panel database, the
+# Removes ONLY panel-owned things: the systemd service, the Apache HTTPS vhost
+# (/etc/apache2/vhosts.d/client-panel.conf), the certificate renew timer and
+# self-signed certs, the panel MySQL user, the panel's own client_panel database, the
 # panel_api VICIdial API user, and (optionally) the app directory.
 # It NEVER touches the VICIdial `asterisk` database, campaigns, leads or config.
 #
@@ -49,8 +50,16 @@ for c in "${APACHE_CONF_CANDIDATES[@]}"; do
   if [ -f "$c" ]; then rm -f "$c"; removed_conf=1; echo "    removed $c"; fi
 done
 if [ "$removed_conf" -eq 1 ]; then
-  (apachectl -k graceful 2>/dev/null || systemctl reload apache2 2>/dev/null || systemctl reload httpd 2>/dev/null) || true
+  (systemctl reload apache2 2>/dev/null || apachectl -k graceful 2>/dev/null || systemctl reload httpd 2>/dev/null) || true
 fi
+
+echo "==> Removing the certificate renew timer, self-signed certs and ACME webroot (if any)"
+systemctl disable --now client-panel-certbot.timer 2>/dev/null || true
+rm -f /etc/systemd/system/client-panel-certbot.timer /etc/systemd/system/client-panel-certbot.service
+systemctl daemon-reload 2>/dev/null || true
+rm -rf /etc/client-panel /srv/www/client-panel-acme
+# A Let's Encrypt certificate (if one was issued) is left in /etc/letsencrypt;
+# remove it with:  certbot delete --cert-name <panel domain>
 
 echo "==> Removing MySQL panel user and panel_api API user (VICIdial data untouched)"
 # These statements are safe to run even if the objects are already gone.

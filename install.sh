@@ -3,7 +3,15 @@
 # One-script installer for the VICIdial Client Panel on a fresh ViciBox 12.
 # Run as root ON the ViciBox server (the one running VICIdial + MariaDB locally).
 #
-#   cd /opt/client-panel && sudo bash install.sh
+#   cd /opt/client-panel && sudo bash install.sh [--domain panel.example.com] [--email you@example.com]
+#
+# The panel listens on 127.0.0.1:8080 only and is published by Apache over HTTPS
+# as its own name-based vhost (/etc/apache2/vhosts.d/client-panel.conf).
+#   --domain  (or PANEL_DOMAIN=...)  public name of the panel. If it resolves to this
+#             server, a Let's Encrypt certificate is obtained and auto-renewed.
+#             Without it, the vhost is named client-panel.local and uses a
+#             self-signed certificate (testing only; a warning is printed).
+#   --email   (or PANEL_EMAIL=...)   Let's Encrypt account email (optional).
 #
 # It is safe to re-run: an existing .env (with its passwords) is kept, tables
 # use CREATE IF NOT EXISTS, and grants/users are upserted. It never changes
@@ -16,6 +24,27 @@ ENV_FILE="$APP_DIR/.env"
 DB_NAME="asterisk"          # VICIdial DB (local)
 PANEL_DB="client_panel"     # the panel's own DB
 PORT="8080"
+DEFAULT_NAME="client-panel.local"
+VHOST_FILE="/etc/apache2/vhosts.d/client-panel.conf"
+SSL_DIR="/etc/client-panel/ssl"
+ACME_ROOT="/srv/www/client-panel-acme"
+
+ARG_DOMAIN="${PANEL_DOMAIN:-}"; ARG_EMAIL="${PANEL_EMAIL:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --domain) ARG_DOMAIN="${2:-}"; shift 2 ;;
+    --domain=*) ARG_DOMAIN="${1#*=}"; shift ;;
+    --email) ARG_EMAIL="${2:-}"; shift 2 ;;
+    --email=*) ARG_EMAIL="${1#*=}"; shift ;;
+    *) echo "Unknown option: $1"; exit 2 ;;
+  esac
+done
+if [ -n "$ARG_DOMAIN" ] && ! [[ "$ARG_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+  echo "Invalid --domain: $ARG_DOMAIN"; exit 2
+fi
+if [ -n "$ARG_EMAIL" ] && ! [[ "$ARG_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]; then
+  echo "Invalid --email: $ARG_EMAIL"; exit 2
+fi
 
 echo "==> VICIdial Client Panel installer"
 [ "$(id -u)" = "0" ] || { echo "Please run as root."; exit 1; }
@@ -27,6 +56,7 @@ echo "==> Installing packages (python3.11, nodejs, npm)…"
 # 2.4.4, and the current python311 needs a newer one (pyexpat/pip fail otherwise).
 zypper --non-interactive install python311 python311-pip libexpat1 nodejs20 npm20 >/dev/null 2>&1 || \
   zypper --non-interactive install python311 python311-pip libexpat1 nodejs npm >/dev/null 2>&1 || true
+command -v openssl >/dev/null || zypper --non-interactive install openssl >/dev/null 2>&1 || true
 PY=$(command -v python3.11 || command -v python3)
 
 # --- 2) .env (generate once; keep on re-run) ---
@@ -59,13 +89,23 @@ VICI_API_URL=http://127.0.0.1/vicidial/non_agent_api.php
 BATCH_THRESHOLD=5000
 # large (>BATCH_THRESHOLD) imports stay off until the batch DNC pre-filter is verified
 BATCH_IMPORTS_ENABLED=0
-# security: set COOKIE_SECURE=1 in production (HTTPS via Apache proxy)
-COOKIE_SECURE=0
+# the panel is only reached over HTTPS (Apache vhost), so the cookie is Secure
+COOKIE_SECURE=1
 LOGIN_MAX_FAILS=5
 LOGIN_LOCK_SECS=900
 RECORDINGS_DIR=/var/spool/asterisk/monitorDONE
 ENV
 fi
+# set KEY=VALUE in .env (replace if present, append if not): re-runs never duplicate
+env_set() {
+  if grep -q "^$1=" "$ENV_FILE"; then sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"; else echo "$1=$2" >> "$ENV_FILE"; fi
+}
+# domain: --domain wins; otherwise keep the one from a previous run
+PANEL_DOMAIN="${ARG_DOMAIN:-${PANEL_DOMAIN:-}}"
+PANEL_EMAIL="${ARG_EMAIL:-${PANEL_EMAIL:-}}"
+env_set COOKIE_SECURE 1
+env_set PANEL_DOMAIN "$PANEL_DOMAIN"
+env_set PANEL_EMAIL "$PANEL_EMAIL"
 chmod 600 "$ENV_FILE"
 
 # --- 3) Panel DB + tables ---
@@ -163,32 +203,157 @@ systemctl enable client-panel >/dev/null 2>&1 || true
 systemctl restart client-panel
 sleep 2
 
-# --- 8) firewall (open the panel port if firewalld is running) ---
-# On ViciBox, VB-firewall (cron, @reboot and every 6h) loads the VoIP blacklist
-# into firewalld, which then stays busy at 100% CPU for many minutes and does not
-# answer firewall-cmd. So: try the live daemon with a timeout; if it is busy,
-# write the port into the permanent config offline, which the next firewalld
-# reload or reboot applies.
-if systemctl is-active --quiet firewalld; then
-  echo "==> Opening port $PORT/tcp in firewalld"
-  if timeout 60 firewall-cmd --add-port=${PORT}/tcp --permanent >/dev/null 2>&1 && \
-     timeout 120 firewall-cmd --reload >/dev/null 2>&1; then
-    echo "    port $PORT open"
-  elif firewall-offline-cmd --add-port=${PORT}/tcp >/dev/null 2>&1 || \
-       grep -q "port=\"${PORT}\"" /etc/firewalld/zones/public.xml 2>/dev/null; then
-    echo "    firewalld is busy (ViciBox VoIP blacklist load); port $PORT saved to the"
-    echo "    permanent config and opens on the next reload/reboot. To open it now"
-    echo "    once firewalld is idle:  firewall-cmd --reload"
+# --- 8) Apache HTTPS vhost (own file; ViciBox's vhosts are not touched) ---
+SERVER_NAME="${PANEL_DOMAIN:-$DEFAULT_NAME}"
+echo "==> Apache HTTPS vhost for $SERVER_NAME"
+for m in proxy proxy_http headers ssl rewrite; do a2enmod -q "$m" >/dev/null 2>&1 || a2enmod "$m" >/dev/null 2>&1 || true; done
+mkdir -p "$ACME_ROOT/.well-known/acme-challenge" "$SSL_DIR"
+
+write_vhost() {  # $1 = cert file, $2 = key file
+  local tmp; tmp=$(mktemp)
+  cat > "$tmp" <<VHOST
+# VICIdial Client Panel — managed by /opt/client-panel/install.sh, removed by uninstall.sh.
+# Do not edit: re-running install.sh rewrites this file.
+<VirtualHost *:80>
+    ServerName $SERVER_NAME
+    # Let's Encrypt HTTP-01 challenge (webroot); everything else goes to HTTPS
+    Alias /.well-known/acme-challenge/ $ACME_ROOT/.well-known/acme-challenge/
+    <Directory "$ACME_ROOT/.well-known/acme-challenge">
+        Require all granted
+    </Directory>
+    RewriteEngine On
+    RewriteCond %{REQUEST_URI} !^/\.well-known/acme-challenge/
+    RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+</VirtualHost>
+
+<VirtualHost *:443>
+    ServerName $SERVER_NAME
+    SSLEngine on
+    SSLCertificateFile $1
+    SSLCertificateKeyFile $2
+    SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
+
+    ProxyPreserveHost On
+    ProxyRequests Off
+    RequestHeader set X-Forwarded-Proto "https"
+    ProxyPass        / http://127.0.0.1:$PORT/ retry=0
+    ProxyPassReverse / http://127.0.0.1:$PORT/
+
+    Header always set Strict-Transport-Security "max-age=31536000"
+    Header always set X-Frame-Options "DENY"
+    Header always set X-Content-Type-Options "nosniff"
+
+    ErrorLog /var/log/apache2/client-panel_error_log
+    CustomLog /var/log/apache2/client-panel_access_log combined
+</VirtualHost>
+VHOST
+  install -m 644 "$tmp" "$VHOST_FILE"; rm -f "$tmp"
+}
+
+apache_reload() {
+  if apachectl -t >/dev/null 2>&1; then
+    systemctl reload apache2 2>/dev/null || systemctl restart apache2
   else
-    echo "    WARNING: could not open port $PORT in firewalld."
-    echo "    Fix:  firewall-cmd --add-port=${PORT}/tcp --permanent && firewall-cmd --reload"
+    echo "    ERROR: Apache config test failed:"; apachectl -t 2>&1 | sed 's/^/      /'
+    rm -f "$VHOST_FILE"; systemctl reload apache2 2>/dev/null || true
+    echo "    Removed $VHOST_FILE so VICIdial keeps working."; exit 1
+  fi
+}
+
+# self-signed certificate for $SERVER_NAME (kept on re-run if the name matches)
+SELF_CRT="$SSL_DIR/$SERVER_NAME.crt"; SELF_KEY="$SSL_DIR/$SERVER_NAME.key"
+if [ ! -s "$SELF_CRT" ] || [ ! -s "$SELF_KEY" ]; then
+  openssl req -x509 -nodes -newkey rsa:2048 -days 825 -subj "/CN=$SERVER_NAME" \
+    -addext "subjectAltName=DNS:$SERVER_NAME" -keyout "$SELF_KEY" -out "$SELF_CRT" >/dev/null 2>&1
+  chmod 600 "$SELF_KEY"
+fi
+
+CERT_MODE="self-signed"
+LE_DIR="/etc/letsencrypt/live/$SERVER_NAME"
+if [ -n "$PANEL_DOMAIN" ]; then
+  # does the domain point to this server? (local addresses + public address)
+  DNS_IPS=$(getent ahostsv4 "$PANEL_DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u || true)
+  MY_IPS=$(ip -4 -o addr show | awk '{split($4,a,"/"); print a[1]}')
+  PUB_IP=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null || true)
+  POINTS_HERE=0
+  for d in $DNS_IPS; do
+    for m in $MY_IPS $PUB_IP; do if [ "$d" = "$m" ]; then POINTS_HERE=1; fi; done
+  done
+  if [ -s "$LE_DIR/fullchain.pem" ]; then
+    CERT_MODE="letsencrypt"
+  elif [ "$POINTS_HERE" = 1 ]; then
+    echo "==> $PANEL_DOMAIN points to this server; requesting a Let's Encrypt certificate"
+    zypper --non-interactive install python3-certbot >/dev/null 2>&1 || true
+    # vhost with the self-signed cert first, so port 80 serves the challenge
+    write_vhost "$SELF_CRT" "$SELF_KEY"; apache_reload
+    if [ -n "$PANEL_EMAIL" ]; then EM=(--email "$PANEL_EMAIL"); else EM=(--register-unsafely-without-email); fi
+    if certbot certonly --webroot -w "$ACME_ROOT" -d "$PANEL_DOMAIN" --non-interactive --agree-tos "${EM[@]}" \
+         --deploy-hook "systemctl reload apache2"; then
+      CERT_MODE="letsencrypt"
+    else
+      echo "    WARNING: certbot failed; falling back to the self-signed certificate."
+    fi
+  else
+    echo "    WARNING: $PANEL_DOMAIN does not resolve to this server (DNS: ${DNS_IPS:-none})."
+    echo "    Using a self-signed certificate. Fix DNS, then re-run install.sh to get Let's Encrypt."
+  fi
+fi
+
+if [ "$CERT_MODE" = "letsencrypt" ]; then
+  write_vhost "$LE_DIR/fullchain.pem" "$LE_DIR/privkey.pem"
+  # auto-renew: our own timer (twice a day; certbot only renews when due)
+  cat > /etc/systemd/system/client-panel-certbot.service <<'UNIT'
+[Unit]
+Description=Renew the Client Panel Let's Encrypt certificate
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/certbot renew --quiet --deploy-hook "systemctl reload apache2"
+UNIT
+  cat > /etc/systemd/system/client-panel-certbot.timer <<'UNIT'
+[Unit]
+Description=Twice-daily renewal check for the Client Panel certificate
+[Timer]
+OnCalendar=*-*-* 03,15:17:00
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now client-panel-certbot.timer >/dev/null 2>&1
+else
+  write_vhost "$SELF_CRT" "$SELF_KEY"
+fi
+apache_reload
+
+# --- 9) firewall: 8080 must not be public (backend is on 127.0.0.1 anyway) ---
+# On ViciBox, VB-firewall (cron, @reboot and every 6h) loads the VoIP blacklist
+# into firewalld, which then stays busy at 100% CPU for minutes and does not
+# answer firewall-cmd. So: try the live daemon with a timeout, and also fix the
+# permanent config offline, which the next reload/reboot applies.
+if systemctl is-active --quiet firewalld; then
+  echo "==> firewalld: removing any 8080 rule; 80/443 are served by Apache"
+  timeout 60 firewall-cmd --remove-port=${PORT}/tcp --permanent >/dev/null 2>&1 || true
+  timeout 60 firewall-cmd --remove-port=${PORT}/tcp >/dev/null 2>&1 || true
+  if grep -q "port=\"${PORT}\"" /etc/firewalld/zones/*.xml 2>/dev/null; then
+    firewall-offline-cmd --remove-port=${PORT}/tcp >/dev/null 2>&1 || \
+      sed -i "/<port port=\"${PORT}\" protocol=\"tcp\"\/>/d" /etc/firewalld/zones/*.xml
   fi
 fi
 
 IP=$(ip -4 route get 1 2>/dev/null | awk '{print $7; exit}')
 echo
-echo "==> Done. Panel is running."
-echo "    Local:  http://127.0.0.1:${PORT}"
-[ -n "${IP:-}" ] && echo "    Host:   http://${IP}:${PORT}"
+echo "==> Done."
+echo "    Panel:  https://${SERVER_NAME}/"
+if [ "$CERT_MODE" = "self-signed" ]; then
+  echo
+  echo "    !!! WARNING: SELF-SIGNED CERTIFICATE — for testing only. Browsers will warn. !!!"
+  if [ -z "$PANEL_DOMAIN" ]; then
+    echo "    No --domain given, so the panel is at https://${SERVER_NAME}/ — add this line to"
+    echo "    the hosts file of the PC you browse from:   ${IP:-<server-ip>}  ${SERVER_NAME}"
+  fi
+  echo "    For production: point a DNS name at this server and re-run:"
+  echo "      sudo bash install.sh --domain panel.example.com --email you@example.com"
+fi
 echo "    Log in with a VICIdial user (user_level 9 = Owner)."
 systemctl is-active client-panel >/dev/null && echo "    Service: active" || echo "    Service: NOT active — check: journalctl -u client-panel"
