@@ -843,7 +843,11 @@ def recording_download(recording_id: int, ctx: dict = Depends(require_ctx)):
 def _report_filter(ctx, campaign, dfrom, dto):
     where = ["call_date >= %s", "call_date < %s + INTERVAL 1 DAY"]
     params = [dfrom, dto]
-    if campaign and can_see_campaign(ctx, campaign):
+    if campaign:
+        # a specific campaign was asked for: refuse it outright if the user may
+        # not see it, instead of silently falling back to their own campaigns.
+        if not can_see_campaign(ctx, campaign):
+            raise HTTPException(status_code=403, detail="Not allowed for your account")
         where.append("campaign_id = %s")
         params.append(campaign)
         return " AND ".join(where), params
@@ -908,7 +912,7 @@ def report_agents(ctx: dict = Depends(require_ctx), campaign: str = "",
 
 
 @app.get("/api/reports/export")
-def report_export(ctx: dict = Depends(require_ctx), campaign: str = "",
+def report_export(request: Request, ctx: dict = Depends(require_ctx), campaign: str = "",
                   statuses: str = "", date_from: str = "", date_to: str = "",
                   src: str = "ALL"):
     from datetime import date, timedelta
@@ -953,8 +957,11 @@ def report_export(ctx: dict = Depends(require_ctx), campaign: str = "",
                 c.close()
 
     fname = f"calls_{dfrom}_{dto}.csv"
+    # record what was actually exported: scope, call type, statuses and range
+    scope = campaign or ("ALL" if ctx["role"] == "owner" else "MY-CAMPAIGNS")
     log_change(ctx["user"], "reports", "export",
-               f"{campaign or 'all'} {dfrom}..{dto}", new=statuses or "all-statuses")
+               f"campaign={scope} type={src} {dfrom}..{dto}",
+               new=f"statuses={statuses or 'all'}", request=request)
     return StreamingResponse(rows(), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
