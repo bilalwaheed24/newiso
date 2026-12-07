@@ -85,6 +85,42 @@ function Login({ onLogin }) {
   );
 }
 
+function ForcePassword({ auth, onDone, onLogout }) {
+  const [p1, setP1] = useState("");
+  const [p2, setP2] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (p1 !== p2) { setErr("The two passwords do not match."); return; }
+    if (p1.length < 8) { setErr("Password must be at least 8 characters."); return; }
+    if (p1.toLowerCase() === auth.user.toLowerCase()) { setErr("Password cannot be the same as your user ID."); return; }
+    setBusy(true); setErr("");
+    try {
+      await api("/api/me/password", { method: "POST", body: { new_password: p1 } });
+      onDone();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <div className="login-wrap">
+      <form className="card login-card" onSubmit={submit}>
+        <h1>Choose a new password</h1>
+        <div className="muted">For your security, set your own password before continuing.</div>
+        <label>New password</label>
+        <input type="password" value={p1} onChange={(e) => setP1(e.target.value)} autoComplete="new-password" autoFocus />
+        <label>Repeat new password</label>
+        <input type="password" value={p2} onChange={(e) => setP2(e.target.value)} autoComplete="new-password" />
+        <button className="btn-primary" disabled={busy || !p1 || !p2}>{busy ? "Saving…" : "Save password"}</button>
+        {err && <div className="error">{err}</div>}
+        <button type="button" className="btn-ghost" style={{ marginTop: 8 }} onClick={onLogout}>Sign out</button>
+      </form>
+    </div>
+  );
+}
+
 function Switch({ on, disabled, busy, onChange, label }) {
   return (
     <button type="button" role="switch" aria-checked={on} aria-label={label}
@@ -990,7 +1026,7 @@ function Users({ auth, onLogout }) {
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({ user: "", password: "", full_name: "", user_level: 1, user_group: "" });
+  const [form, setForm] = useState({ user: "", password: "", full_name: "", user_level: 1, user_group: "", email: "", mobile: "" });
 
   const load = useCallback(async () => {
     setErr("");
@@ -1011,14 +1047,14 @@ function Users({ auth, onLogout }) {
 
   const addAgent = () => act(async () => {
     await api("/api/users", { method: "POST", body: { ...form, user_level: Number(form.user_level) } });
-    setMsg(`Agent ${form.user} added.`);
-    setForm({ user: "", password: "", full_name: "", user_level: 1, user_group: "" });
+    setMsg(`Agent ${form.user} added. They must set their own password on first login.`);
+    setForm({ user: "", password: "", full_name: "", user_level: 1, user_group: "", email: "", mobile: "" });
   });
   const toggleActive = (u) => act(async () => {
     await api(`/api/users/${encodeURIComponent(u.user)}/${u.active === "Y" ? "disable" : "enable"}`, { method: "POST" });
   });
   const resetPw = (u) => {
-    const p = window.prompt(`New password for ${u.user} (2-20 chars):`);
+    const p = window.prompt(`New password for ${u.user} (at least 8 chars, not the user ID):`);
     if (!p) return;
     act(async () => { await api(`/api/users/${encodeURIComponent(u.user)}/reset-password`, { method: "POST", body: { password: p } }); setMsg(`Password reset for ${u.user}.`); });
   };
@@ -1045,6 +1081,8 @@ function Users({ auth, onLogout }) {
           <div><label>Username</label><input value={form.user} onChange={(e) => setForm({ ...form, user: e.target.value })} /></div>
           <div><label>Password</label><input value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} /></div>
           <div><label>Full name</label><input value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} /></div>
+          <div><label>Email</label><input value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></div>
+          <div><label>Mobile</label><input value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value })} /></div>
           {isOwner && <div><label>Level (1-8)</label><input type="number" min="1" max="8" value={form.user_level} onChange={(e) => setForm({ ...form, user_level: e.target.value })} /></div>}
           {isOwner && <div><label>User group</label>
             <select value={form.user_group} onChange={(e) => setForm({ ...form, user_group: e.target.value })}>
@@ -1062,12 +1100,16 @@ function Users({ auth, onLogout }) {
         <h2 className="sub">Agents</h2>
         <div className="table-scroll">
           <table className="mini">
-            <thead><tr><th>User</th><th>Name</th><th>Level</th><th>Group</th><th>Active</th><th>Actions</th></tr></thead>
+            <thead><tr><th>User</th><th>Name</th><th>Email</th><th>Mobile</th><th>Level</th><th>Group</th><th>Last login</th><th>Active</th><th>Actions</th></tr></thead>
             <tbody>
               {users && users.map((u) => (
                 <tr key={u.user}>
-                  <td>{u.user}</td><td>{u.full_name}</td><td className="num">{u.user_level}</td>
+                  <td>{u.user}</td><td>{u.full_name}</td>
+                  <td className="muted">{u.email || "—"}</td>
+                  <td className="muted">{u.mobile_number || "—"}</td>
+                  <td className="num">{u.user_level}</td>
                   <td className="muted">{u.user_group}</td>
+                  <td className="muted">{u.last_login ? <span title={u.last_ip ? `from ${u.last_ip}` : ""}>{u.last_login}</span> : "—"}</td>
                   <td><span className={`badge ${u.active === "Y" ? "on" : "off"}`}>{u.active === "Y" ? "active" : "disabled"}</span></td>
                   <td className="actions">
                     <button className="btn-ghost" disabled={busy} onClick={() => toggleActive(u)}>{u.active === "Y" ? "Disable" : "Enable"}</button>
@@ -1076,7 +1118,7 @@ function Users({ auth, onLogout }) {
                   </td>
                 </tr>
               ))}
-              {users && users.length === 0 && <tr><td colSpan={6} className="muted">No users.</td></tr>}
+              {users && users.length === 0 && <tr><td colSpan={9} className="muted">No users.</td></tr>}
             </tbody>
           </table>
         </div>
@@ -1348,6 +1390,10 @@ export default function App() {
     setLoginKey((k) => k + 1); // force a clean Login form
   }, []);
   if (checking) return <div className="login-wrap"><div className="muted">Loading…</div></div>;
+  if (auth && auth.must_change_password) {
+    return <ForcePassword auth={auth} onLogout={onLogout}
+      onDone={() => setAuth((a) => ({ ...a, must_change_password: false }))} />;
+  }
   return auth
     ? <Shell auth={auth} onLogout={onLogout} />
     : <Login key={loginKey} onLogin={setAuth} />;

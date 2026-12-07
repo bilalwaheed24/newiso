@@ -275,6 +275,72 @@ def set_setting(key, value, user):
         conn.close()
 
 
+def record_login(user, request):
+    """Remember when and from where a user last signed in (panel DB)."""
+    try:
+        ip = request.client.host if (request and request.client) else None
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO user_login (panel_user, last_login, last_ip) "
+                "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE "
+                "last_login=VALUES(last_login), last_ip=VALUES(last_ip)",
+                (user, datetime.now(), ip))
+        conn.close()
+    except Exception:
+        pass
+
+
+def must_change_password(user):
+    """True if this user must change their password before using the panel."""
+    try:
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM force_pw_change WHERE panel_user=%s", (user,))
+            r = cur.fetchone()
+        conn.close()
+        return bool(r)
+    except Exception:
+        return False
+
+
+def set_force_pw_change(user, on=True):
+    """Flag (or clear) that a user must change their password on next login."""
+    try:
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            if on:
+                cur.execute("INSERT IGNORE INTO force_pw_change (panel_user, created_at) "
+                            "VALUES (%s,%s)", (user, datetime.now()))
+            else:
+                cur.execute("DELETE FROM force_pw_change WHERE panel_user=%s", (user,))
+        conn.close()
+    except Exception:
+        pass
+
+
+def get_logins(users):
+    """Return {user: {last_login, last_ip}} for the given users (panel DB)."""
+    out = {}
+    if not users:
+        return out
+    try:
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            ph = ",".join(["%s"] * len(users))
+            cur.execute(
+                "SELECT panel_user, last_login, last_ip FROM user_login "
+                "WHERE panel_user IN (" + ph + ")", list(users))
+            for r in cur.fetchall():
+                out[r["panel_user"]] = {
+                    "last_login": r["last_login"].isoformat(sep=" ") if r["last_login"] else None,
+                    "last_ip": r["last_ip"]}
+        conn.close()
+    except Exception:
+        pass
+    return out
+
+
 def campaign_sql(ctx: dict, col: str = "campaign_id"):
     """Return (sql_fragment, params) restricting a query to allowed campaigns."""
     allowed = ctx["allowed"]
@@ -287,7 +353,7 @@ def campaign_sql(ctx: dict, col: str = "campaign_id"):
 
 
 @app.post("/api/login")
-def login(body: LoginIn, response: Response):
+def login(body: LoginIn, request: Request, response: Response):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -302,10 +368,12 @@ def login(body: LoginIn, response: Response):
     if not row:
         raise HTTPException(status_code=401, detail="Invalid credentials or inactive user")
     set_auth_cookie(response, make_token(row["user"]))
+    record_login(row["user"], request)
     ctx = get_user_ctx(row["user"])
     return {"user": ctx["user"], "full_name": ctx["full_name"],
             "user_level": ctx["user_level"], "role": ctx["role"],
-            "user_group": ctx["user_group"]}
+            "user_group": ctx["user_group"],
+            "must_change_password": must_change_password(ctx["user"])}
 
 
 @app.post("/api/logout")
@@ -318,7 +386,27 @@ def logout(response: Response):
 def me(ctx: dict = Depends(require_ctx)):
     return {"user": ctx["user"], "full_name": ctx["full_name"],
             "user_level": ctx["user_level"], "role": ctx["role"],
-            "user_group": ctx["user_group"]}
+            "user_group": ctx["user_group"],
+            "must_change_password": must_change_password(ctx["user"])}
+
+
+class SelfPassIn(BaseModel):
+    new_password: str
+
+
+@app.post("/api/me/password")
+def change_own_password(body: SelfPassIn, request: Request,
+                        ctx: dict = Depends(require_ctx)):
+    """A user changes their own password (used for the forced first-login change)."""
+    validate_password(body.new_password, ctx["user"])
+    out = vici_api("update_user", {"agent_user": ctx["user"],
+                                   "agent_pass": body.new_password})
+    if not out.startswith("SUCCESS"):
+        raise HTTPException(status_code=400, detail=out.split(":", 1)[-1].strip()[:160])
+    set_force_pw_change(ctx["user"], False)
+    log_change(ctx["user"], "users", "change_own_password", ctx["user"],
+               new="(changed)", request=request)
+    return {"ok": True}
 
 
 def all_campaign_settings():
@@ -1016,6 +1104,8 @@ class UserIn(BaseModel):
     full_name: str
     user_level: int = 1
     user_group: str = ""
+    email: str = ""
+    mobile: str = ""
 
 
 class PassIn(BaseModel):
@@ -1089,17 +1179,23 @@ def list_users(ctx: dict = Depends(require_ctx)):
         with conn.cursor() as cur:
             if ctx["role"] == "owner":
                 cur.execute(
-                    "SELECT user, full_name, user_level, user_group, active "
-                    "FROM vicidial_users ORDER BY user_group, user")
+                    "SELECT user, full_name, user_level, user_group, active, "
+                    "email, mobile_number FROM vicidial_users ORDER BY user_group, user")
             else:
                 cur.execute(
-                    "SELECT user, full_name, user_level, user_group, active "
-                    "FROM vicidial_users WHERE user_group=%s ORDER BY user",
+                    "SELECT user, full_name, user_level, user_group, active, "
+                    "email, mobile_number FROM vicidial_users WHERE user_group=%s ORDER BY user",
                     (ctx["user_group"],))
             # never expose system users or level >= 8 accounts
             rows = [r for r in cur.fetchall() if not is_protected_user(r)]
     finally:
         conn.close()
+    # merge last-login time/IP recorded by the panel (panel DB)
+    logins = get_logins([r["user"] for r in rows])
+    for r in rows:
+        li = logins.get(r["user"], {})
+        r["last_login"] = li.get("last_login")
+        r["last_ip"] = li.get("last_ip")
     return rows
 
 
@@ -1157,6 +1253,20 @@ def add_user(body: UserIn, request: Request, ctx: dict = Depends(require_ctx)):
     })
     if not out.startswith("SUCCESS"):
         raise HTTPException(status_code=400, detail=out.split(":", 1)[-1].strip()[:160])
+    # optional contact details (best-effort; separate update so a bad value
+    # doesn't block the account creation above)
+    contact = {}
+    if body.email.strip():
+        contact["email"] = body.email.strip()[:100]
+    if body.mobile.strip():
+        contact["mobile_number"] = body.mobile.strip()[:20]
+    if contact:
+        try:
+            vici_api("update_user", {"agent_user": uname, **contact})
+        except Exception:
+            pass
+    # new agents must choose their own password on first login
+    set_force_pw_change(uname, True)
     log_change(ctx["user"], "users", "add", uname,
                new=f"level={level},group={group}", request=request)
     return {"ok": True, "user": uname, "user_group": group, "user_level": level}
