@@ -155,3 +155,9 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 --   GRANT SELECT ON asterisk.vicidial_agent_log TO panel@...;   -- agent-detail (talk/pause/calls today)
 --   GRANT SELECT ON asterisk.vicidial_user_log  TO panel@...;   -- agent-detail (login time)
 -- Panel setting: service_level_seconds (default 20) in panel_settings (owner-set).
+-- Phase 4 item 32 (security) .env options:
+--   COOKIE_SECURE=1        # production (HTTPS via Apache proxy); 0 for http testing
+--   LOGIN_MAX_FAILS=5      # failed logins per IP before a temporary lock
+--   LOGIN_LOCK_SECS=900    # lock duration (seconds)
+-- Session timeout is TOKEN_TTL = 8h (signed cookie exp). 403 denials + failed
+-- logins are recorded in change_log under area="security" (no secrets logged).

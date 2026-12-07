@@ -1432,6 +1432,7 @@ function Owner({ onLogout }) {
             <option value="reports">Reports</option>
             <option value="leads">Leads</option>
             <option value="dnc">DNC</option>
+            <option value="security">Security</option>
           </select>
           <DownloadBtn filename="change_log.csv" rows={(log && log.rows) || []}
             columns={[{ key: "changed_at", label: "When" }, { key: "panel_user", label: "Who" },

@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 from fastapi import (FastAPI, HTTPException, Depends, Request, Response,
                      UploadFile, File, Form)
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,8 +39,15 @@ DB_USER = os.environ["DB_USER"]
 DB_PASS = os.environ["DB_PASS"]
 PANEL_DB = os.environ["PANEL_DB"]
 JWT_SECRET = os.environ["JWT_SECRET"].encode()
-TOKEN_TTL = 8 * 3600  # 8 hours
+TOKEN_TTL = 8 * 3600  # 8 hours (session timeout)
 COOKIE_NAME = "panel_token"
+# Set COOKIE_SECURE=1 in .env for production (HTTPS via the Apache proxy); keep
+# 0 for direct-http LAN/tunnel testing or the cookie won't be sent.
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
+# Login rate limit: after LOGIN_MAX_FAILS failures from one IP, lock it for
+# LOGIN_LOCK_SECS.
+LOGIN_MAX_FAILS = int(os.environ.get("LOGIN_MAX_FAILS", "5"))
+LOGIN_LOCK_SECS = int(os.environ.get("LOGIN_LOCK_SECS", "900"))
 
 # Lead import (Non-Agent API) config
 VICI_API_URL = os.environ.get("VICI_API_URL", "http://127.0.0.1/vicidial/non_agent_api.php")
@@ -113,15 +120,63 @@ def verify_token(token: str):
 
 
 def set_auth_cookie(response: Response, token: str):
-    # Served over http on the LAN/tunnel, so Secure is off; SameSite=Strict
-    # blocks cross-site use of the cookie (basic CSRF mitigation).
+    # httpOnly + SameSite=Strict (CSRF mitigation). Secure is on in production
+    # (COOKIE_SECURE=1, HTTPS via the Apache proxy) and off for http testing.
     response.set_cookie(
         COOKIE_NAME, token, max_age=TOKEN_TTL, httponly=True,
-        samesite="strict", path="/",
+        samesite="strict", secure=COOKIE_SECURE, path="/",
     )
 
 
+# --- login rate limit + security log ---
+_login_fails = {}  # ip -> (count, first_fail_epoch)
+
+
+def _client_ip(request):
+    return request.client.host if (request and request.client) else "unknown"
+
+
+def login_locked(ip):
+    rec = _login_fails.get(ip)
+    if not rec:
+        return False
+    count, first = rec
+    if time.time() - first > LOGIN_LOCK_SECS:
+        _login_fails.pop(ip, None)
+        return False
+    return count >= LOGIN_MAX_FAILS
+
+
+def login_record_fail(ip):
+    count, first = _login_fails.get(ip, (0, time.time()))
+    if time.time() - first > LOGIN_LOCK_SECS:
+        count, first = 0, time.time()
+    _login_fails[ip] = (count + 1, first)
+
+
+def login_reset(ip):
+    _login_fails.pop(ip, None)
+
+
+def security_log(action, target, request, detail=None):
+    """Record a security-relevant event (failed login, denied access) to the
+    change log under area 'security'. Never logs secrets."""
+    log_change("-", "security", action, target, new=detail, request=request)
+
+
 app = FastAPI(title="VICIdial Client Panel", version="0.2.0")
+
+
+@app.exception_handler(HTTPException)
+def _security_exception_handler(request: Request, exc: HTTPException):
+    # record authorization denials (403) to the security log, then respond as usual
+    if exc.status_code == 403:
+        try:
+            security_log("access_denied", str(request.url.path)[:120], request)
+        except Exception:
+            pass
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail},
+                        headers=getattr(exc, "headers", None))
 
 
 def current_user(request: Request) -> str:
@@ -357,6 +412,11 @@ def campaign_sql(ctx: dict, col: str = "campaign_id"):
 
 @app.post("/api/login")
 def login(body: LoginIn, request: Request, response: Response):
+    ip = _client_ip(request)
+    if login_locked(ip):
+        security_log("login_locked", body.username, request, detail=f"ip={ip}")
+        raise HTTPException(status_code=429,
+                            detail="Too many failed attempts. Please wait a few minutes and try again.")
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -369,7 +429,10 @@ def login(body: LoginIn, request: Request, response: Response):
     finally:
         conn.close()
     if not row:
+        login_record_fail(ip)
+        security_log("login_failed", body.username, request, detail=f"ip={ip}")
         raise HTTPException(status_code=401, detail="Invalid credentials or inactive user")
+    login_reset(ip)
     set_auth_cookie(response, make_token(row["user"]))
     record_login(row["user"], request)
     ctx = get_user_ctx(row["user"])
