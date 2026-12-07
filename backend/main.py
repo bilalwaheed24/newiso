@@ -1438,8 +1438,13 @@ def visible_lists(ctx: dict):
         total = int(cnt.get("total") or 0)
         new_cnt = int(cnt.get("new_cnt") or 0)
         hop = hopper.get(l["campaign_id"], 0)
+        # a list whose campaign no longer exists (orphan). Only owners ever reach
+        # this: clients are filtered out above by can_see_campaign.
+        campaign_missing = l["campaign_id"] not in camp_active
         warn = None
-        if hop == 0:
+        if campaign_missing:
+            warn = f"Campaign {l['campaign_id']} does not exist"
+        elif hop == 0:
             reasons = []
             if camp_active.get(l["campaign_id"]) != "Y":
                 reasons.append("campaign is off")
@@ -1458,7 +1463,8 @@ def visible_lists(ctx: dict):
             "campaign_name": camp_name.get(l["campaign_id"], l["campaign_id"]),
             "active": l["active"],
             "total_leads": total, "new_leads": new_cnt,
-            "hopper_count": hop, "last_call_date": last_call, "warning": warn,
+            "hopper_count": hop, "last_call_date": last_call,
+            "campaign_missing": campaign_missing, "warning": warn,
         })
     return out
 

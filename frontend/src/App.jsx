@@ -259,8 +259,11 @@ function Leads({ onLogout }) {
                 {lists.map((l) => (
                   <tr key={l.list_id}>
                     <td>{l.list_id} · {l.list_name}
-                      {l.warning && <span className="warn" title={l.warning}> ⚠</span>}</td>
-                    <td className="muted">{l.campaign_name} ({l.campaign_id})</td>
+                      {l.warning && !l.campaign_missing && <span className="warn" title={l.warning}> ⚠</span>}</td>
+                    <td className={l.campaign_missing ? "warn" : "muted"}>
+                      {l.campaign_missing
+                        ? <span title={l.warning}>⚠ {l.campaign_id} (missing)</span>
+                        : <span>{l.campaign_name} ({l.campaign_id})</span>}</td>
                     <td><span className={`badge ${l.active === "Y" ? "on" : "off"}`}>
                       {l.active === "Y" ? "active" : "inactive"}</span></td>
                     <td className="num">{l.total_leads}</td>
