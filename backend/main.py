@@ -1487,6 +1487,71 @@ def api_lists(ctx: dict = Depends(require_ctx)):
     return visible_lists(ctx)
 
 
+@app.get("/api/leads/search")
+def leads_search(ctx: dict = Depends(require_ctx), q: str = "", limit: int = 50):
+    """Search leads by phone or name, only within the user's visible lists."""
+    q = (q or "").strip()
+    if len(q) < 2:
+        raise HTTPException(status_code=400, detail="Enter at least 2 characters to search")
+    limit = min(200, max(1, int(limit)))
+    cf, cp = campaign_sql(ctx, "vls.campaign_id")
+    digits = re.sub(r"\D", "", q)
+    conds, params = [], []
+    if digits:
+        conds.append("vl.phone_number LIKE %s"); params.append(digits + "%")
+    conds.append("vl.first_name LIKE %s"); params.append("%" + q + "%")
+    conds.append("vl.last_name LIKE %s"); params.append("%" + q + "%")
+    where = "(" + " OR ".join(conds) + ")"
+    sql = ("SELECT vl.lead_id, vl.list_id, vls.campaign_id, vl.phone_number, "
+           "vl.first_name, vl.last_name, vl.status, vl.called_count, "
+           "vl.last_local_call_time FROM vicidial_list vl "
+           "JOIN vicidial_lists vls ON vl.list_id = vls.list_id "
+           "WHERE " + where + cf + " ORDER BY vl.lead_id DESC LIMIT %s")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params + cp + [limit])
+            rows = cur.fetchall()
+            cur.execute("SELECT status, status_name FROM vicidial_statuses")
+            snames = {r["status"]: r["status_name"] for r in cur.fetchall()}
+            cur.execute("SELECT campaign_id, campaign_name FROM vicidial_campaigns")
+            cnames = {r["campaign_id"]: r["campaign_name"] for r in cur.fetchall()}
+    finally:
+        conn.close()
+    for r in rows:
+        r["status_name"] = snames.get(r["status"], r["status"])
+        r["campaign_name"] = cnames.get(r["campaign_id"], r["campaign_id"])
+        lt = r.get("last_local_call_time")
+        r["last_local_call_time"] = (lt.isoformat(sep=" ")
+                                     if lt and getattr(lt, "year", 0) > 1970 else None)
+    return {"query": q, "count": len(rows), "rows": rows}
+
+
+@app.get("/api/leads/{lead_id}/history")
+def lead_history(lead_id: int, ctx: dict = Depends(require_ctx)):
+    """Call history (outbound + inbound) for one lead the user may see."""
+    authorize_lead(ctx, lead_id)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT 'OUT' AS src, uniqueid, campaign_id, call_date, "
+                "length_in_sec, status, user FROM vicidial_log WHERE lead_id=%s "
+                "UNION ALL "
+                "SELECT 'IN' AS src, uniqueid, campaign_id, call_date, "
+                "length_in_sec, status, user FROM vicidial_closer_log WHERE lead_id=%s "
+                "ORDER BY call_date DESC LIMIT 500", (lead_id, lead_id))
+            rows = cur.fetchall()
+            cur.execute("SELECT status, status_name FROM vicidial_statuses")
+            snames = {r["status"]: r["status_name"] for r in cur.fetchall()}
+    finally:
+        conn.close()
+    for r in rows:
+        r["status_name"] = snames.get(r["status"], r["status"])
+        r["call_date"] = r["call_date"].isoformat(sep=" ") if r["call_date"] else None
+    return {"lead_id": lead_id, "count": len(rows), "rows": rows}
+
+
 def parse_csv(raw: bytes):
     text = raw.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))

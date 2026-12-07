@@ -190,6 +190,100 @@ function Campaigns({ auth, onLogout }) {
   );
 }
 
+function LeadSearch({ onLogout }) {
+  const [q, setQ] = useState("");
+  const [data, setData] = useState(null);
+  const [expanded, setExpanded] = useState(null);
+  const [history, setHistory] = useState({});
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const search = async () => {
+    if (q.trim().length < 2) { setErr("Type at least 2 characters."); return; }
+    setBusy(true); setErr(""); setExpanded(null);
+    try { setData(await api(`/api/leads/search?q=${encodeURIComponent(q.trim())}`)); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  const toggle = async (lead) => {
+    if (expanded === lead.lead_id) { setExpanded(null); return; }
+    setExpanded(lead.lead_id);
+    if (!history[lead.lead_id]) {
+      try {
+        const h = await api(`/api/leads/${lead.lead_id}/history`);
+        setHistory((m) => ({ ...m, [lead.lead_id]: h.rows }));
+      } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    }
+  };
+
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">Find a lead</h2>
+      <div className="filters">
+        <div style={{ flex: 1 }}>
+          <label>Phone or name</label>
+          <input value={q} onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && search()} placeholder="e.g. 3001234567 or Ahmed" />
+        </div>
+      </div>
+      <button className="btn-primary inline" disabled={busy} onClick={search}>
+        {busy ? "Searching…" : "Search"}
+      </button>
+      {err && <div className="error">{err}</div>}
+      {data && (
+        <div className="table-scroll" style={{ marginTop: 12 }}>
+          <table className="mini">
+            <thead><tr>
+              <th>Lead</th><th>Phone</th><th>Name</th><th>Campaign</th>
+              <th>Status</th><th className="num">Calls</th><th>Last call</th><th></th>
+            </tr></thead>
+            <tbody>
+              {data.rows.map((r) => (
+                <React.Fragment key={r.lead_id}>
+                  <tr>
+                    <td className="muted">{r.lead_id}</td>
+                    <td>{r.phone_number}</td>
+                    <td>{[r.first_name, r.last_name].filter(Boolean).join(" ") || "—"}</td>
+                    <td className="muted">{r.campaign_name} ({r.campaign_id})</td>
+                    <td>{r.status} <span className="muted">{r.status_name}</span></td>
+                    <td className="num">{r.called_count}</td>
+                    <td className="muted">{r.last_local_call_time || "—"}</td>
+                    <td><button className="btn-ghost" onClick={() => toggle(r)}>
+                      {expanded === r.lead_id ? "Hide" : "History"}</button></td>
+                  </tr>
+                  {expanded === r.lead_id && (
+                    <tr><td colSpan={8}>
+                      {!history[r.lead_id] ? <span className="muted">Loading…</span>
+                        : history[r.lead_id].length === 0 ? <span className="muted">No calls yet.</span>
+                        : (
+                          <table className="mini"><thead><tr>
+                            <th>When</th><th>Type</th><th>Campaign</th><th>Outcome</th><th className="num">Sec</th><th>Agent</th>
+                          </tr></thead><tbody>
+                            {history[r.lead_id].map((h, i) => (
+                              <tr key={i}>
+                                <td>{h.call_date}</td>
+                                <td><span className={`badge ${h.src === "IN" ? "on" : "off"}`}>{h.src}</span></td>
+                                <td className="muted">{h.campaign_id}</td>
+                                <td>{h.status} <span className="muted">{h.status_name}</span></td>
+                                <td className="num">{h.length_in_sec}</td>
+                                <td>{h.user}</td>
+                              </tr>
+                            ))}
+                          </tbody></table>
+                        )}
+                    </td></tr>
+                  )}
+                </React.Fragment>
+              ))}
+              {data.rows.length === 0 && <tr><td colSpan={8} className="muted">No leads match.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Leads({ onLogout }) {
   const [lists, setLists] = useState(null);
   const [listId, setListId] = useState("");
@@ -277,6 +371,8 @@ function Leads({ onLogout }) {
           </div>
         )}
       </div>
+
+      <LeadSearch onLogout={onLogout} />
 
       <div className="card" style={{ marginTop: 14 }}>
         <label htmlFor="lst">Choose a list</label>
