@@ -655,7 +655,7 @@ function Calls({ onLogout }) {
                     <td><span className={`badge ${r.src === "IN" ? "on" : "off"}`}>{r.src}</span></td>
                     <td>{r.phone_number}</td><td>{r.user}</td>
                     <td className="muted">{r.campaign_id}</td>
-                    <td>{r.status}</td><td className="num">{r.length_in_sec}</td>
+                    <td>{r.status} <span className="muted">{r.status_name}</span></td><td className="num">{r.length_in_sec}</td>
                     <td>{r.recordings > 0 ? (
                       <button className="btn-ghost" onClick={() => setExpanded(expanded === r.lead_id ? null : r.lead_id)}>
                         🎧 {r.recordings}

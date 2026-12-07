@@ -720,11 +720,14 @@ def api_calls(ctx: dict = Depends(require_ctx), phone: str = "", agent: str = ""
                 rec_count = {r["lead_id"]: int(r["c"]) for r in cur.fetchall()}
             cur.execute("SELECT campaign_id, campaign_name FROM vicidial_campaigns")
             names = {r["campaign_id"]: r["campaign_name"] for r in cur.fetchall()}
+            cur.execute("SELECT status, status_name FROM vicidial_statuses")
+            status_names = {r["status"]: r["status_name"] for r in cur.fetchall()}
     finally:
         conn.close()
 
     for r in rows:
         r["campaign_name"] = names.get(r["campaign_id"], r["campaign_id"])
+        r["status_name"] = status_names.get(r["status"], r["status"])
         r["call_date"] = r["call_date"].isoformat(sep=" ") if r["call_date"] else None
         r["recordings"] = rec_count.get(r["lead_id"], 0)
     return {"total": total, "page": page, "page_size": page_size,
