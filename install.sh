@@ -190,6 +190,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, INSERT, UPDATE, DELETE ON $DB_NAME.vicidial_pause_codes TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_call_times TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_remote_agents TO 'panel'@'$H';
+    GRANT SELECT (group_id, group_name, active, call_time_id, after_hours_action) ON $DB_NAME.vicidial_inbound_groups TO 'panel'@'$H';
+    GRANT SELECT (did_pattern, did_description, did_active, did_route, group_id, record_call) ON $DB_NAME.vicidial_inbound_dids TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_agent_log TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_user_log TO 'panel'@'$H';
     GRANT UPDATE (mobile_number) ON $DB_NAME.vicidial_users TO 'panel'@'$H';

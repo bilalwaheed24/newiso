@@ -582,6 +582,25 @@ st, b, _ = c.req("GET", "/api/campaigns/1001/summary"); check("N1 Summary", "cli
 st, b, _ = c.req("GET", "/api/campaigns/ZZTEST/history"); check("N1 History", "client", "change history for own campaign (and its lists)", st == 200 and len(b) > 0 and all(r["area"] not in ("security", "owner") for r in b), (st, str(b)[:120]))
 st, b, _ = c.req("GET", "/api/campaigns/1001/history"); check("N1 History", "client", "other client's history refused", st == 403, (st, detail(b)))
 
+
+# ------------------------------------------------------------------ N2: inbound queues and numbers (read-only)
+def n2_cleanup():
+    sql("delete from vicidial_inbound_dids where did_pattern='5550100900'"); sql("delete from vicidial_inbound_groups where group_id='ZZINQ'")
+    sql("update vicidial_campaigns set closer_campaigns=NULL where campaign_id='ZZTEST'")
+n2_cleanup()
+st, b, _ = c.req("GET", "/api/inbound"); check("N2 Inbound", "client", "no queues yet: plain note", st == 200 and b["queues"] == [] and b.get("note"), (st, str(b)[:100]))
+sql("insert into vicidial_inbound_groups (group_id,group_name,active,call_time_id,after_hours_action) values ('ZZINQ','ZZ test queue','N','9am-5pm','MESSAGE')")
+sql("insert into vicidial_inbound_dids (did_pattern,did_description,did_active,did_route,group_id,record_call) values ('5550100900','ZZ test number','N','IN_GROUP','ZZINQ','Y')")
+sql("update vicidial_campaigns set closer_campaigns=' ZZINQ -' where campaign_id='ZZTEST'")
+st, b, _ = c.req("GET", "/api/inbound")
+q = (b.get("queues") or [{}])[0] if st == 200 else {}
+check("N2 Inbound", "client", "own queue with opening hours and after-hours in words", st == 200 and q.get("group_id") == "ZZINQ" and q.get("after_hours") == "A recorded message is played" and q["hours"][1]["text"] == "09:00 - 17:00", (st, str(b)[:160]))
+check("N2 Inbound", "client", "only own queues (not 1002's localtransfer)", st == 200 and [x["group_id"] for x in b["queues"]] == ["ZZINQ"], [x["group_id"] for x in b.get("queues", [])])
+check("N2 Inbound", "client", "own phone number with queue and recording", st == 200 and b["numbers"] == [{"number": "5550100900", "description": "ZZ test number", "active": "N", "queue": "ZZ test queue", "recorded": "Yes"}], b.get("numbers"))
+check("N2 Inbound", "client", "no server or carrier fields", not any(k in json.dumps(b) for k in ("server_ip", "carrier", "did_carrier")), "")
+st, b, _ = o.req("GET", "/api/inbound"); check("N2 Inbound", "owner", "owner sees all queues", st == 200 and {"ZZINQ", "localtransfer"} <= {x["group_id"] for x in b["queues"]}, (st, [x["group_id"] for x in b.get("queues", [])]))
+n2_cleanup()
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

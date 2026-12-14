@@ -192,3 +192,7 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 
 -- T4 (2026-12-14): copy list + scripts
 -- GRANT INSERT, UPDATE (script_name, script_comments, script_text, active) ON asterisk.vicidial_scripts; GRANT UPDATE (campaign_script) ON asterisk.vicidial_campaigns
+
+-- N2 (2026-12-14): inbound queues + numbers (column grants only; no carrier/server columns)
+-- GRANT SELECT (group_id, group_name, active, call_time_id, after_hours_action) ON asterisk.vicidial_inbound_groups
+-- GRANT SELECT (did_pattern, did_description, did_active, did_route, group_id, record_call) ON asterisk.vicidial_inbound_dids

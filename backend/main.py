@@ -4320,6 +4320,96 @@ def campaign_history(campaign_id: str, ctx: dict = Depends(require_ctx), limit: 
 
 
 
+# ---------------------------------------------------------------------------
+# N2: inbound queues (in-groups) and phone numbers (DIDs), read-only for clients
+# ---------------------------------------------------------------------------
+AFTER_HOURS_WORDS = {"HANGUP": "The call is ended", "MESSAGE": "A recorded message is played",
+                     "EXTENSION": "The call goes to another number", "VOICEMAIL": "The caller can leave a voicemail",
+                     "IN_GROUP": "The call goes to another queue", "CALLMENU": "The caller hears a menu"}
+
+
+def _call_time_text(call_time_id):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM vicidial_call_times WHERE call_time_id=%s", (call_time_id,))
+            ct = cur.fetchone()
+    finally:
+        conn.close()
+    if not ct:
+        return []
+    out = []
+    for d in _DAYS:
+        a, b = int(ct.get(f"ct_{d}_start") or 0), int(ct.get(f"ct_{d}_stop") or 0)
+        if a == 0 and b == 0:
+            a, b = int(ct["ct_default_start"] or 0), int(ct["ct_default_stop"] or 0)
+        txt = "Closed" if a >= b else ("All day" if a == 0 and b >= 2400 else f"{_hhmm(a)} - {_hhmm(b)}")
+        out.append({"day": d.capitalize(), "text": txt})
+    return out
+
+
+def client_ingroups(ctx):
+    """In-groups used by the campaigns this account may see (owner: all)."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if ctx["role"] == "owner":
+                cur.execute("SELECT group_id FROM vicidial_inbound_groups")
+                return {r["group_id"] for r in cur.fetchall()}
+            cur.execute("SELECT campaign_id, closer_campaigns FROM vicidial_campaigns")
+            ids = set()
+            arch = archived_ids("campaign")
+            for r in cur.fetchall():
+                if can_see_campaign(ctx, r["campaign_id"]) and r["campaign_id"] not in arch:
+                    ids |= {t for t in (r["closer_campaigns"] or "").split() if t and t != "-"}
+            return ids
+    finally:
+        conn.close()
+
+
+@app.get("/api/inbound")
+def inbound_overview(ctx: dict = Depends(require_ctx)):
+    groups = sorted(client_ingroups(ctx))
+    if not groups:
+        return {"queues": [], "numbers": [], "note": "No inbound queues are set up for your campaigns."}
+    ph = ",".join(["%s"] * len(groups))
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT group_id, group_name, active, call_time_id, after_hours_action FROM vicidial_inbound_groups "
+                        "WHERE group_id IN (" + ph + ") ORDER BY group_id", groups)
+            qs = cur.fetchall()
+            cur.execute("SELECT campaign_id, COUNT(*) AS n FROM vicidial_closer_log WHERE call_date >= CURDATE() "
+                        "AND campaign_id IN (" + ph + ") GROUP BY campaign_id", groups)
+            today = {r["campaign_id"]: int(r["n"]) for r in cur.fetchall()}
+            cur.execute("SELECT campaign_id, COUNT(*) AS n FROM vicidial_auto_calls WHERE call_type='IN' AND status='LIVE' "
+                        "AND campaign_id IN (" + ph + ") GROUP BY campaign_id", groups)
+            waiting = {r["campaign_id"]: int(r["n"]) for r in cur.fetchall()}
+            cur.execute("SELECT closer_campaigns FROM vicidial_live_agents")
+            live = [r["closer_campaigns"] or "" for r in cur.fetchall()]
+            cur.execute("SELECT closer_campaigns, number_of_lines FROM vicidial_remote_agents WHERE status='ACTIVE'")
+            bots = cur.fetchall()
+            cur.execute("SELECT did_pattern, did_description, did_active, group_id, record_call FROM vicidial_inbound_dids "
+                        "WHERE did_route='IN_GROUP' AND group_id IN (" + ph + ") ORDER BY did_pattern", groups)
+            dids = cur.fetchall()
+    finally:
+        conn.close()
+    names = {q["group_id"]: q["group_name"] for q in qs}
+    queues = [{"group_id": q["group_id"], "name": q["group_name"], "active": q["active"],
+               "hours": _call_time_text(q["call_time_id"]),
+               "after_hours": AFTER_HOURS_WORDS.get(q["after_hours_action"], q["after_hours_action"]),
+               "calls_today": today.get(q["group_id"], 0), "waiting_now": waiting.get(q["group_id"], 0),
+               "agents_now": sum(1 for c in live if q["group_id"] in c.split()),
+               "bot_lines": sum(int(b["number_of_lines"] or 0) for b in bots if q["group_id"] in (b["closer_campaigns"] or "").split())}
+              for q in qs]
+    numbers = [{"number": d["did_pattern"], "description": d["did_description"] or "", "active": d["did_active"],
+                "queue": names.get(d["group_id"], d["group_id"]),
+                "recorded": {"Y": "Yes", "N": "No", "Y_QUEUESTOP": "Yes, until answered"}.get(d["record_call"], d["record_call"])}
+               for d in dids]
+    return {"queues": queues, "numbers": numbers, "note": "Only the owner can change queues and numbers."}
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)

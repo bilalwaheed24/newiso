@@ -6,6 +6,7 @@ import { Dnc } from "./screens/Dnc";
 import { Leads } from "./screens/Leads";
 import { Login, ForcePassword } from "./screens/Login";
 import { Owner } from "./screens/Owner";
+import { Inbound } from "./screens/Inbound";
 import { Scripts } from "./screens/Scripts";
 import { AgentStats } from "./screens/AgentStats";
 import { PauseCodes } from "./screens/PauseCodes";
@@ -20,6 +21,7 @@ function Shell({ auth, onLogout }) {
   const nav = [
     { key: "campaigns", label: "Campaigns" },
     { key: "realtime", label: "Real-time" },
+    { key: "inbound", label: "Inbound" },
     { key: "calls", label: "Calls" },
     { key: "leads", label: "Leads" },
     { key: "dnc", label: "DNC" },
@@ -55,6 +57,7 @@ function Shell({ auth, onLogout }) {
         <button className="menu-toggle" onClick={() => setMenuOpen((o) => !o)} aria-label="Menu">☰</button>
         {view === "campaigns" && <Campaigns auth={auth} onLogout={onLogout} />}
         {view === "realtime" && <Realtime auth={auth} onLogout={onLogout} />}
+        {view === "inbound" && <Inbound onLogout={onLogout} />}
         {view === "calls" && <Calls onLogout={onLogout} />}
         {view === "leads" && <Leads auth={auth} onLogout={onLogout} />}
         {view === "dnc" && <Dnc auth={auth} onLogout={onLogout} />}
