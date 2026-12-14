@@ -444,7 +444,7 @@ def login(body: LoginIn, request: Request, response: Response):
     if not row:
         login_record_fail(ip)
         security_log("login_failed", body.username, request, detail=f"ip={ip}")
-        raise HTTPException(status_code=401, detail="Invalid credentials or inactive user")
+        raise HTTPException(status_code=401, detail="Wrong username or password, or this account is turned off.")
     login_reset(ip)
     set_auth_cookie(response, make_token(row["user"]))
     record_login(row["user"], request)

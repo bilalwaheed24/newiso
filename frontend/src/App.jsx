@@ -2,25 +2,46 @@ import React, { useState, useEffect, useCallback } from "react";
 
 // Auth lives in an httpOnly cookie set by the server; the browser sends it
 // automatically (same origin). We never read the token in JS.
+const OFFLINE = "We can't reach the panel right now. Check your internet connection and try again.";
+function offline() { const e = new Error(OFFLINE); e.status = 0; throw e; }
+
 function api(path, { method = "GET", body } = {}) {
   return fetch(path, {
     method,
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
-  }).then(handle);
+  }).then((r) => handle(r, path), offline);
 }
 
 function apiForm(path, formData) {
   return fetch(path, {
     method: "POST", credentials: "same-origin", body: formData,
-  }).then(handle);
+  }).then((r) => handle(r, path), offline);
 }
 
-async function handle(r) {
+// Plain-word messages for people who do not know HTTP codes.
+const PLAIN_ERRORS = {
+  401: "Your session has ended. Please sign in again.",
+  403: "You don't have permission to do that.",
+  404: "We couldn't find that. It may have been removed.",
+  413: "That file is too large.",
+  422: "Some details are missing or not valid. Please check the form.",
+  429: "Too many attempts. Please wait a few minutes and try again.",
+  500: "Something went wrong on our side. Please try again in a minute.",
+  502: "The dialer did not answer. Please try again in a minute.",
+  503: "The service is busy. Please try again in a minute.",
+};
+// set when the server says the session is over, so the sign-in page can say why
+let sessionEnded = false;
+async function handle(r, path = "") {
   const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== "/api/login" && path !== "/api/me") sessionEnded = true;
   if (!r.ok) {
-    const err = new Error(data.detail || `Error ${r.status}`);
+    const d = typeof data.detail === "string" ? data.detail : "";
+    // server messages are already plain for 4xx; never show raw 5xx internals or codes
+    const useServer = d && d.length < 200 && r.status < 500 && (r.status !== 401 || path === "/api/login");
+    const err = new Error(useServer ? d : (PLAIN_ERRORS[r.status] || "Something went wrong. Please try again."));
     err.status = r.status;
     throw err;
   }
@@ -53,6 +74,7 @@ function ConfirmModal({ title, message, confirmLabel, onConfirm, onCancel }) {
 function Login({ onLogin }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [note] = useState(() => { const n = sessionEnded; sessionEnded = false; return n ? PLAIN_ERRORS[401] : ""; });
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -79,6 +101,7 @@ function Login({ onLogin }) {
         <button className="btn-primary" disabled={busy || !username || !password}>
           {busy ? "Signing in…" : "Sign in"}
         </button>
+        {note && !err && <div className="notice">{note}</div>}
         {err && <div className="error">{err}</div>}
       </form>
     </div>
@@ -1319,11 +1342,19 @@ function Users({ auth, onLogout }) {
     setMsg(`Agent ${form.user} added. They must set their own password on first login.`);
     setForm({ user: "", password: "", full_name: "", user_level: 1, user_group: "", email: "", mobile: "" });
   });
-  const toggleActive = (u) => act(async () => {
+  const [ask, setAsk] = useState(null);
+  const doToggle = (u) => act(async () => {
     await api(`/api/users/${encodeURIComponent(u.user)}/${u.active === "Y" ? "disable" : "enable"}`, { method: "POST" });
+    setMsg(u.active === "Y" ? `${u.user} is disabled.` : `${u.user} is enabled again.`);
   });
+  const toggleActive = (u) => {
+    if (u.active !== "Y") return doToggle(u);
+    setAsk({ title: `Disable ${u.full_name || u.user}?`,
+      message: "They will not be able to sign in or take calls until you enable them again.",
+      label: "Disable", run: () => doToggle(u) });
+  };
   const resetPw = (u) => {
-    const p = window.prompt(`New password for ${u.user} (at least 8 chars, not the user ID):`);
+    const p = window.prompt(`New password for ${u.user} (at least 8 characters, not the user ID).\nTheir current password will stop working, and they must choose their own password at the next sign-in.`);
     if (!p) return;
     act(async () => { await api(`/api/users/${encodeURIComponent(u.user)}/reset-password`, { method: "POST", body: { password: p } }); setMsg(`Password reset for ${u.user}.`); });
   };
@@ -1342,6 +1373,8 @@ function Users({ auth, onLogout }) {
     <div>
       <h1 className="page-title">Users</h1>
       <ChangeNote />
+      {ask && <ConfirmModal title={ask.title} message={ask.message} confirmLabel={ask.label}
+        onCancel={() => setAsk(null)} onConfirm={() => { const a = ask; setAsk(null); a.run(); }} />}
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
 
@@ -1661,11 +1694,15 @@ function Dnc({ auth, onLogout }) {
     catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
     finally { setBusy(false); }
   };
-  const add = () => act(async () => {
-    if (!phone.trim()) throw new Error("Enter a phone number.");
+  const [askDnc, setAskDnc] = useState(false);
+  const doAdd = () => act(async () => {
     await api("/api/dnc", { method: "POST", body: { scope, campaign_id: campaignId, phone } });
-    setMsg(`Added ${phone} to DNC.`); setPhone("");
+    setMsg(`Added ${phone} to the Do Not Call list.`); setPhone("");
   });
+  const add = () => {
+    if (!phone.trim()) { setErr("Enter a phone number."); return; }
+    setAskDnc(true);
+  };
   const remove = (p) => act(async () => {
     await api("/api/dnc/remove", { method: "POST", body: { scope, campaign_id: campaignId, phone: p } });
     setMsg(`Removed ${p} from DNC.`);
@@ -1680,6 +1717,10 @@ function Dnc({ auth, onLogout }) {
 
   return (
     <div>
+      {askDnc && <ConfirmModal title="Add to Do Not Call?"
+        message={`${phone} will not be called again${scope === "global" ? " on any campaign" : " on this campaign"}. You can remove it later.`}
+        confirmLabel="Add to Do Not Call" onCancel={() => setAskDnc(false)}
+        onConfirm={() => { setAskDnc(false); doAdd(); }} />}
       <h1 className="page-title">Do-Not-Call</h1>
       <ChangeNote />
       <div className="card">

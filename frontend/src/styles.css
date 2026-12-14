@@ -214,3 +214,5 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 /* modal opened from inside a table cell: keep normal text flow */
 .modal { text-align: left; white-space: normal; }
 .edit-card { margin-top: 12px; }
+
+.notice { background: rgba(59,130,246,.12); border: 1px solid rgba(59,130,246,.4); color: inherit; padding: 8px 10px; border-radius: 6px; margin: 8px 0; font-size: 14px; }
