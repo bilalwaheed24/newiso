@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api } from "../api";
-import { DownloadBtn } from "../components/common";
+import { ConfirmModal, DownloadBtn } from "../components/common";
 
 export function Owner({ onLogout }) {
+  const [clientsKey, setClientsKey] = useState(0);
   const [camps, setCamps] = useState(null);
   const [agentLimits, setAgentLimits] = useState(null);
   const [stuck, setStuck] = useState("");
@@ -115,7 +116,8 @@ export function Owner({ onLogout }) {
   return (
     <div>
       <h1 className="page-title">Owner area</h1>
-      <ClientsCard onLogout={onLogout} />
+      <ClientsCard onLogout={onLogout} reloadKey={clientsKey} />
+      <NewClientForm onLogout={onLogout} onCreated={() => setClientsKey((k) => k + 1)} />
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
 
@@ -232,13 +234,24 @@ export function Owner({ onLogout }) {
   );
 }
 
-function ClientsCard({ onLogout }) {
+function ClientsCard({ onLogout, reloadKey }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState("");
+  const [ask, setAsk] = useState(null);
+  const [msg, setMsg] = useState("");
+  const switchClient = async (g, off) => {
+    setErr(""); setMsg("");
+    try {
+      const r = await api(`/api/owner/clients/${encodeURIComponent(g.user_group)}/${off ? "disable" : "enable"}`, { method: "POST" });
+      setMsg(off ? `${g.user_group} is off: ${r.logins_off.length} logins and ${r.campaigns_off.length} campaigns turned off.`
+        : `${g.user_group} is on again: ${r.logins_on.length} logins turned on. Campaigns stay off until the client turns them on.`);
+      load();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  };
   const load = useCallback(() => {
     api("/api/owner/clients").then(setRows).catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
   }, [onLogout]);
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { load(); }, [load, reloadKey]);
   const num = (label, cur) => {
     const v = window.prompt(label, cur ?? "");
     if (v === null) return undefined;
@@ -265,6 +278,10 @@ function ClientsCard({ onLogout }) {
       <h2 className="sub">Clients and their limits</h2>
       <div className="muted" style={{ marginBottom: 8 }}>Each client is a user group. These limits are checked on the server for every change the client makes.</div>
       {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      {ask && <ConfirmModal title={`Turn off client ${ask.group_name}?`}
+        message="All their logins are turned off and all their campaigns stop calling. Turning the client on again restores the logins; campaigns stay off."
+        confirmLabel="Turn client off" onCancel={() => setAsk(null)} onConfirm={() => { const g = ask; setAsk(null); switchClient(g, true); }} />}
       <div className="table-scroll">
         <table className="mini">
           <thead><tr><th>Client</th><th>Campaigns</th><th className="num">Agents</th><th className="num">Lists</th><th>List numbers</th><th>Templates</th><th></th></tr></thead>
@@ -277,12 +294,74 @@ function ClientsCard({ onLogout }) {
                 <td className="num">{g.lists ?? "—"}{g.limits.max_lists != null && ` / ${g.limits.max_lists}`}</td>
                 <td>{g.limits.list_id_min != null ? `${g.limits.list_id_min} – ${g.limits.list_id_max}` : <span className="muted">not set</span>}</td>
                 <td className="muted">{(g.limits.allowed_templates || []).join(" ") || "—"}</td>
-                <td><button className="btn-ghost" onClick={() => edit(g)}>Limits</button></td>
+                <td className="actions"><button className="btn-ghost" onClick={() => edit(g)}>Limits</button>
+                  {g.limits.disabled
+                    ? <button className="btn-ghost" onClick={() => switchClient(g, false)}>Turn on</button>
+                    : <button className="btn-ghost" onClick={() => setAsk(g)}>Turn off</button>}
+                  {g.limits.disabled && <span className="badge off">off</span>}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+    </div>
+  );
+}
+
+function NewClientForm({ onLogout, onCreated }) {
+  const empty = { user_group: "", group_name: "", allowed_campaigns: [], max_agents: "", max_campaigns: "", max_lists: "",
+    list_id_min: "", list_id_max: "", allowed_templates: "", m_user: "", m_full_name: "", m_password: "" };
+  const [f, setF] = useState(empty);
+  const [camps, setCamps] = useState([]);
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { api("/api/campaigns").then(setCamps).catch((e) => { if (e.status === 401) onLogout(); }); }, [onLogout]);
+  const n = (v) => (v === "" ? null : Number(v));
+  const toggleCamp = (id) => setF((x) => ({ ...x, allowed_campaigns: x.allowed_campaigns.includes(id) ? x.allowed_campaigns.filter((c) => c !== id) : [...x.allowed_campaigns, id] }));
+  const create = async () => {
+    setBusy(true); setErr(""); setMsg("");
+    try {
+      const r = await api("/api/owner/clients", { method: "POST", body: {
+        user_group: f.user_group, group_name: f.group_name, allowed_campaigns: f.allowed_campaigns,
+        max_agents: n(f.max_agents), max_campaigns: n(f.max_campaigns), max_lists: n(f.max_lists),
+        list_id_min: n(f.list_id_min), list_id_max: n(f.list_id_max),
+        allowed_templates: f.allowed_templates.split(/\s+/).filter(Boolean),
+        manager: { user: f.m_user, full_name: f.m_full_name, password: f.m_password } } });
+      setMsg(`Client ${r.user_group} created. Manager ${r.manager} can sign in now and must choose a new password.`);
+      setF(empty); onCreated && onCreated();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">New client</h2>
+      <div className="muted" style={{ marginBottom: 8 }}>Creates the client group, its campaigns, its limits and the manager's panel login in one step.</div>
+      <div className="filters">
+        <div><label>Client ID (capitals)</label><input maxLength={20} value={f.user_group} onChange={(e) => setF({ ...f, user_group: e.target.value.toUpperCase() })} placeholder="ACME" /></div>
+        <div style={{ flex: 1 }}><label>Client name</label><input maxLength={40} value={f.group_name} onChange={set("group_name")} placeholder="Acme Ltd" /></div>
+      </div>
+      <label>Campaigns this client may use</label>
+      <div className="status-grid">
+        {camps.map((c) => <label key={c.campaign_id} className="check-row"><input type="checkbox" checked={f.allowed_campaigns.includes(c.campaign_id)} onChange={() => toggleCamp(c.campaign_id)} /> {c.campaign_name} ({c.campaign_id})</label>)}
+      </div>
+      <div className="filters">
+        <div><label>Max agents</label><input type="number" min="0" value={f.max_agents} onChange={set("max_agents")} /></div>
+        <div><label>Max campaigns</label><input type="number" min="0" value={f.max_campaigns} onChange={set("max_campaigns")} /></div>
+        <div><label>Max lists</label><input type="number" min="0" value={f.max_lists} onChange={set("max_lists")} /></div>
+        <div><label>List numbers from</label><input type="number" min="1000" value={f.list_id_min} onChange={set("list_id_min")} /></div>
+        <div><label>to</label><input type="number" min="1000" value={f.list_id_max} onChange={set("list_id_max")} /></div>
+        <div><label>Templates (space separated)</label><input value={f.allowed_templates} onChange={set("allowed_templates")} /></div>
+      </div>
+      <div className="filters">
+        <div><label>Manager username</label><input maxLength={20} value={f.m_user} onChange={set("m_user")} /></div>
+        <div><label>Manager full name</label><input value={f.m_full_name} onChange={set("m_full_name")} /></div>
+        <div><label>First password</label><input type="password" autoComplete="new-password" value={f.m_password} onChange={set("m_password")} /></div>
+      </div>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      <button className="btn-primary inline" disabled={busy || !f.user_group || !f.group_name || !f.m_user || !f.m_full_name || !f.m_password} onClick={create}>Create client</button>
     </div>
   );
 }

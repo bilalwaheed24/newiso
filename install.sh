@@ -151,6 +151,9 @@ CREATE TABLE IF NOT EXISTS client_limits (
 CREATE TABLE IF NOT EXISTS archived_items (
   kind VARCHAR(20) NOT NULL, item_id VARCHAR(40) NOT NULL, archived_at DATETIME NOT NULL,
   archived_by VARCHAR(60) NOT NULL, PRIMARY KEY (kind, item_id));
+CREATE TABLE IF NOT EXISTS client_disable_log (
+  user_group VARCHAR(40) NOT NULL, kind VARCHAR(20) NOT NULL, item_id VARCHAR(40) NOT NULL, at DATETIME NOT NULL,
+  PRIMARY KEY (user_group, kind, item_id));
 SQL
 
 # --- 4) Panel MySQL user (least privilege) ---
@@ -163,7 +166,7 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, UPDATE (active) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT UPDATE (auto_dial_level, campaign_name, campaign_description, dial_statuses, lead_order) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_scripts TO 'panel'@'$H';
-    GRANT SELECT ON $DB_NAME.vicidial_user_groups TO 'panel'@'$H';
+    GRANT SELECT, INSERT ON $DB_NAME.vicidial_user_groups TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE (active) ON $DB_NAME.vicidial_lists TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $DB_NAME.vicidial_list TO 'panel'@'$H';
     GRANT UPDATE (first_name, last_name, phone_number, status, called_since_last_reset) ON $DB_NAME.vicidial_list TO 'panel'@'$H';
@@ -193,7 +196,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.user_login TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $PANEL_DB.list_reset_log TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.client_limits TO 'panel'@'$H';
-    GRANT SELECT, INSERT, DELETE ON $PANEL_DB.archived_items TO 'panel'@'$H';"
+    GRANT SELECT, INSERT, DELETE ON $PANEL_DB.archived_items TO 'panel'@'$H';
+    GRANT SELECT, INSERT, DELETE ON $PANEL_DB.client_disable_log TO 'panel'@'$H';"
 done
 mysql -e "FLUSH PRIVILEGES;"
 

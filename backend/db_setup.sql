@@ -183,3 +183,6 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 -- M2 (2026-12-14): client limits + client creates lists
 -- CREATE TABLE client_panel.client_limits (...); CREATE TABLE client_panel.archived_items (...)
 -- GRANT INSERT ON asterisk.vicidial_lists; GRANT SELECT, INSERT, UPDATE ON client_panel.client_limits; GRANT SELECT, INSERT, DELETE ON client_panel.archived_items
+
+-- M3 (2026-12-14): new client + turn client off/on
+-- CREATE TABLE client_panel.client_disable_log (...); GRANT INSERT ON asterisk.vicidial_user_groups; GRANT SELECT, INSERT, DELETE ON client_panel.client_disable_log

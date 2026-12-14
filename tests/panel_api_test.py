@@ -417,6 +417,48 @@ st, b, _ = o.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "D
 sql("delete from vicidial_lists where list_id between 990000 and 990010")
 psql("delete from client_limits where user_group in ('ZZCLIENT','ZZOTHER')")
 
+
+# ------------------------------------------------------------------ M3: new client in one step, turn client off/on
+def m3_cleanup():
+    sql("delete from vicidial_users where user in ('zz_new_mgr','zz_new_agent')")
+    sql("delete from vicidial_user_groups where user_group='ZZNEW'")
+    psql("delete from client_limits where user_group='ZZNEW'"); psql("delete from agent_limits where user_group='ZZNEW'")
+    psql("delete from client_disable_log where user_group='ZZNEW'"); psql("delete from force_pw_change where panel_user like 'zz_new%'")
+m3_cleanup()
+mgr_pw = "Mgr" + uuid.uuid4().hex[:12]
+newc = {"user_group": "ZZNEW", "group_name": "ZZ New Client", "allowed_campaigns": ["ZZTEST"], "max_agents": 2, "max_campaigns": 1,
+        "max_lists": 5, "list_id_min": 991000, "list_id_max": 991009, "allowed_templates": [],
+        "manager": {"user": "zz_new_mgr", "full_name": "ZZ New Manager", "password": mgr_pw}}
+st, b, _ = c.req("POST", "/api/owner/clients", newc); check("M3 New client", "client", "client cannot create clients", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "user_group": "zz new"}); check("M3 New client", "owner", "bad client ID refused", st == 400, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "allowed_campaigns": ["NOPE99"]}); check("M3 New client", "owner", "unknown campaign refused, nothing created", st == 400 and sql("select count(*) from vicidial_user_groups where user_group='ZZNEW'") == "0", (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "manager": {**newc["manager"], "password": "zz_new_mgr"}}); check("M3 New client", "owner", "weak manager password refused", st == 400, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients", newc)
+ok = (st == 200 and sql("select allowed_campaigns from vicidial_user_groups where user_group='ZZNEW'") == "ZZTEST -"
+      and sql("select concat(user_level,'/',user_group,'/',active) from vicidial_users where user='zz_new_mgr'") == "7/ZZNEW/Y"
+      and psql("select concat(max_lists,'/',list_id_min,'-',list_id_max) from client_limits where user_group='ZZNEW'") == "5/991000-991009"
+      and psql("select max_agents from agent_limits where user_group='ZZNEW'") == "2")
+check("M3 New client", "owner", "one step: group + campaigns + limits + manager (level 7)", ok, (st, detail(b)))
+check("M3 New client", "owner", "manager must change password at first sign-in", psql("select count(*) from force_pw_change where panel_user='zz_new_mgr'") == "1", "")
+st, b, _ = o.req("POST", "/api/owner/clients", newc); check("M3 New client", "owner", "same client ID again refused", st == 409, (st, detail(b)))
+mg = S("zz_new_mgr"); st, b, _ = mg.login(pw=mgr_pw)
+check("M3 New client", "manager", "manager signs in and is asked for a new password", st == 200 and b.get("role") == "client" and b.get("must_change_password") is True, (st, detail(b)))
+mpw2 = "Own" + uuid.uuid4().hex[:12]; mg.req("POST", "/api/me/password", {"new_password": mpw2})
+st, b, _ = mg.req("GET", "/api/campaigns"); check("M3 New client", "manager", "after new password: sees only ZZTEST", st == 200 and [x["campaign_id"] for x in b] == ["ZZTEST"], (st, str(b)[:80]))
+st, b, _ = c.req("POST", "/api/owner/clients/ZZNEW/disable"); check("M3 Turn off", "client", "client cannot turn a client off", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients/ADMIN/disable"); check("M3 Turn off", "owner", "ADMIN group cannot be turned off", st == 400, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients/ZZNEW/disable")
+ok = st == 200 and sql("select active from vicidial_users where user='zz_new_mgr'") == "N" and sql("select active from vicidial_campaigns where campaign_id='ZZTEST'") == "N"
+check("M3 Turn off", "owner", "turn client off: manager login and campaign ZZTEST off", ok, (st, b))
+st, b, _ = mg.req("GET", "/api/campaigns"); check("M3 Turn off", "manager", "turned-off client is blocked in the panel", st in (401, 403), (st, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/clients"); check("M3 Turn off", "owner", "owner list shows the client as off", any(g["user_group"] == "ZZNEW" and g["limits"]["disabled"] for g in b), "")
+st, b, _ = o.req("POST", "/api/owner/clients/ZZNEW/enable")
+ok = st == 200 and sql("select active from vicidial_users where user='zz_new_mgr'") == "Y" and sql("select active from vicidial_campaigns where campaign_id='ZZTEST'") == "N"
+check("M3 Turn off", "owner", "turn client on: login back, campaign stays off", ok, (st, b))
+st, b, _ = S("zz_new_mgr").login(pw=mpw2); check("M3 Turn off", "manager", "manager can sign in again", st == 200, (st, detail(b)))
+sql("update vicidial_campaigns set active='Y' where campaign_id='ZZTEST'")
+m3_cleanup()
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

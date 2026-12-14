@@ -278,6 +278,8 @@ def require_ctx(request: Request) -> dict:
         if ctx["role"] == "agent":
             raise HTTPException(status_code=403,
                                 detail="This panel is for team managers. Agents can only change their password here.")
+        if ctx["role"] == "client" and client_is_disabled(ctx["user_group"]):
+            raise HTTPException(status_code=403, detail="This account is turned off. Please contact your account manager.")
     return ctx
 
 
@@ -3433,6 +3435,205 @@ def list_create(body: NewListIn, request: Request, ctx: dict = Depends(require_c
         conn.close()
     log_change(ctx["user"], "lists", "create", f"list={list_id}", new=f"{name} in {body.campaign_id} (off)", request=request)
     return {"ok": True, "list_id": list_id, "list_name": name, "campaign_id": body.campaign_id, "active": "N"}
+
+
+
+# ---------------------------------------------------------------------------
+# M3: owner creates a whole client in one step; owner turns a client off / on
+# ---------------------------------------------------------------------------
+def client_is_disabled(user_group):
+    try:
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            cur.execute("SELECT disabled FROM client_limits WHERE user_group=%s", (user_group,))
+            r = cur.fetchone()
+        conn.close()
+        return bool(r and r["disabled"])
+    except Exception:
+        return False
+
+
+class NewManagerIn(BaseModel):
+    user: str
+    full_name: str
+    password: str
+
+
+class NewClientIn(BaseModel):
+    user_group: str
+    group_name: str
+    allowed_campaigns: list[str] = []
+    max_agents: int | None = None
+    max_campaigns: int | None = None
+    max_lists: int | None = None
+    list_id_min: int | None = None
+    list_id_max: int | None = None
+    allowed_templates: list[str] = []
+    manager: NewManagerIn
+
+
+@app.post("/api/owner/clients")
+def owner_new_client(body: NewClientIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can create clients.")
+    g = (body.user_group or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_]{2,20}", g) or g in ("ADMIN", "---ALL---"):
+        raise HTTPException(status_code=400, detail="Client ID: 2-20 capital letters, digits or _.")
+    gname = (body.group_name or "").strip()
+    if not (2 <= len(gname) <= 40):
+        raise HTTPException(status_code=400, detail="Client name: 2-40 characters.")
+    m = body.manager
+    mu = (m.user or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{2,20}", mu):
+        raise HTTPException(status_code=400, detail="Manager username: 2-20 letters, digits, _ or -.")
+    if not m.full_name.strip():
+        raise HTTPException(status_code=400, detail="Manager full name is required.")
+    validate_password(m.password, mu)
+    camps = []
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM vicidial_user_groups WHERE user_group=%s", (g,))
+            if cur.fetchone():
+                raise HTTPException(status_code=409, detail="A client with that ID already exists.")
+            if fetch_target_user(mu):
+                raise HTTPException(status_code=409, detail="That manager username is already taken.")
+            for cid in body.allowed_campaigns:
+                cur.execute("SELECT campaign_id FROM vicidial_campaigns WHERE campaign_id=%s", (cid,))
+                if not cur.fetchone():
+                    raise HTTPException(status_code=400, detail=f"Campaign {cid} does not exist.")
+                camps.append(cid)
+    finally:
+        conn.close()
+    if body.max_agents is not None and not (0 <= body.max_agents <= 1000):
+        raise HTTPException(status_code=400, detail="Max agents must be 0-1000.")
+    # validates limits (ranges, overlap) before anything is written
+    lim_body = ClientLimitsIn(max_campaigns=body.max_campaigns, max_lists=body.max_lists,
+                              list_id_min=body.list_id_min, list_id_max=body.list_id_max,
+                              allowed_templates=body.allowed_templates)
+    if (lim_body.list_id_min is None) != (lim_body.list_id_max is None) or (
+            lim_body.list_id_min is not None and not (1000 <= lim_body.list_id_min <= lim_body.list_id_max)):
+        raise HTTPException(status_code=400, detail="List numbers: from at least 1000, and from must not be above to.")
+    done = []
+    try:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO vicidial_user_groups (user_group, group_name, allowed_campaigns) VALUES (%s,%s,%s)",
+                            (g, gname, (" " + " ".join(camps) + " -") if camps else " -"))
+        finally:
+            conn.close()
+        done.append("client group")
+        owner_set_client_limits(g, lim_body, request, ctx)
+        if body.max_agents is not None:
+            pc = get_conn(database=PANEL_DB)
+            try:
+                with pc.cursor() as cur:
+                    cur.execute("INSERT INTO agent_limits (user_group, max_agents, updated_at, updated_by) VALUES (%s,%s,%s,%s) "
+                                "ON DUPLICATE KEY UPDATE max_agents=VALUES(max_agents), updated_at=VALUES(updated_at), "
+                                "updated_by=VALUES(updated_by)", (g, body.max_agents, datetime.now(), ctx["user"]))
+            finally:
+                pc.close()
+        done.append("limits")
+        out = vici_api("add_user", {"agent_user": mu, "agent_pass": m.password, "agent_user_level": "7",
+                                    "agent_full_name": m.full_name.strip(), "agent_user_group": g})
+        if not out.startswith("SUCCESS"):
+            raise HTTPException(status_code=400, detail="The dialer refused to create the manager login.")
+        done.append("manager login")
+        set_force_pw_change(mu, True)
+    except HTTPException as e:
+        raise HTTPException(status_code=e.status_code,
+                            detail=f"{e.detail} Already done: {', '.join(done) or 'nothing'}.")
+    except Exception:
+        raise HTTPException(status_code=502, detail=f"Something went wrong. Already done: {', '.join(done) or 'nothing'}.")
+    log_change(ctx["user"], "owner", "new_client", g,
+               new=f"campaigns={' '.join(camps)}, manager={mu}, agents={body.max_agents}", request=request)
+    return {"ok": True, "user_group": g, "manager": mu, "allowed_campaigns": camps,
+            "note": "The manager must choose a new password at the first sign-in."}
+
+
+def _set_client_disabled(g, on, user):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO client_limits (user_group, disabled, updated_at, updated_by) VALUES (%s,%s,%s,%s) "
+                        "ON DUPLICATE KEY UPDATE disabled=VALUES(disabled), updated_at=VALUES(updated_at), "
+                        "updated_by=VALUES(updated_by)", (g, 1 if on else 0, datetime.now(), user))
+    finally:
+        conn.close()
+
+
+@app.post("/api/owner/clients/{user_group}/disable")
+def owner_disable_client(user_group: str, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can do this.")
+    if user_group in ("ADMIN", ctx["user_group"]):
+        raise HTTPException(status_code=400, detail="You cannot turn off your own group.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM vicidial_user_groups WHERE user_group=%s", (user_group,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="This client was not found.")
+            cur.execute("SELECT user, user_level FROM vicidial_users WHERE user_group=%s AND active='Y'", (user_group,))
+            users = [r["user"] for r in cur.fetchall() if int(r["user_level"] or 0) <= MANAGE_MAX_LEVEL]
+    finally:
+        conn.close()
+    camps = group_campaigns(user_group)
+    if camps is None:
+        raise HTTPException(status_code=400, detail="This group may use all campaigns, so it cannot be turned off here.")
+    _set_client_disabled(user_group, True, ctx["user"])
+    pc = get_conn(database=PANEL_DB)
+    try:
+        with pc.cursor() as cur:
+            cur.execute("DELETE FROM client_disable_log WHERE user_group=%s", (user_group,))
+            for u in users:
+                cur.execute("INSERT INTO client_disable_log (user_group, kind, item_id, at) VALUES (%s,'user',%s,%s)",
+                            (user_group, u, datetime.now()))
+    finally:
+        pc.close()
+    off_users = []
+    for u in users:
+        if vici_api("update_user", {"agent_user": u, "active": "N"}).startswith("SUCCESS"):
+            off_users.append(u)
+    off_camps = []
+    if camps:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                for cid in camps:
+                    if cur.execute("UPDATE vicidial_campaigns SET active='N' WHERE campaign_id=%s AND active='Y'", (cid,)):
+                        off_camps.append(cid)
+        finally:
+            conn.close()
+    log_change(ctx["user"], "owner", "disable_client", user_group,
+               new=f"logins off: {' '.join(off_users) or '-'}; campaigns off: {' '.join(off_camps) or '-'}", request=request)
+    return {"ok": True, "user_group": user_group, "logins_off": off_users, "campaigns_off": off_camps,
+            "failed_logins": sorted(set(users) - set(off_users))}
+
+
+@app.post("/api/owner/clients/{user_group}/enable")
+def owner_enable_client(user_group: str, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can do this.")
+    pc = get_conn(database=PANEL_DB)
+    try:
+        with pc.cursor() as cur:
+            cur.execute("SELECT item_id FROM client_disable_log WHERE user_group=%s AND kind='user'", (user_group,))
+            users = [r["item_id"] for r in cur.fetchall()]
+    finally:
+        pc.close()
+    on_users = [u for u in users if vici_api("update_user", {"agent_user": u, "active": "Y"}).startswith("SUCCESS")]
+    _set_client_disabled(user_group, False, ctx["user"])
+    pc = get_conn(database=PANEL_DB)
+    try:
+        with pc.cursor() as cur:
+            cur.execute("DELETE FROM client_disable_log WHERE user_group=%s", (user_group,))
+    finally:
+        pc.close()
+    log_change(ctx["user"], "owner", "enable_client", user_group, new=f"logins on: {' '.join(on_users) or '-'}", request=request)
+    return {"ok": True, "user_group": user_group, "logins_on": on_users,
+            "note": "Campaigns stay off. The client turns them on when ready."}
 
 
 
