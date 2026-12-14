@@ -13,3 +13,6 @@ Live change log with backups: /root/before-changes/<date>/CHANGELOG.md on the se
 | firewall/portal_add.php | /usr/src/firewall/portal_add.php (A4: root helper, password check + lockout + dynamicIP write) |
 | firewall/whitelist_ip.php | /srv/www/htdocs/whitelist_ip.php and /srv/www/htdocs/api/whitelist_ip.php (A4) |
 | sudoers/sd-portal | /etc/sudoers.d/sd-portal (A4: only the helper, exact arguments) |
+| logs/cleanup_logs.sh | /root/cleanup_logs.sh (A5: keep 30 days, no truncation) |
+| logs/logrotate-apache2 | /etc/logrotate.d/apache2 (A5: daily, 30 days) |
+| logs/logrotate-zz-idrak-asterisk | /etc/logrotate.d/zz-idrak-asterisk (A5) |

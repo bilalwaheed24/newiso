@@ -1,0 +1,12 @@
+# IDRAK A5: keep 30 days of Asterisk logs (copytruncate: no command is sent to Asterisk)
+/var/log/asterisk/messages /var/log/asterisk/queue_log {
+    daily
+    rotate 30
+    maxage 30
+    compress
+    dateext
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}
