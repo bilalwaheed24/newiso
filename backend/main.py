@@ -2916,6 +2916,150 @@ def list_reset(list_id: str, request: Request, ctx: dict = Depends(require_ctx))
 
 
 
+# ---------------------------------------------------------------------------
+# B3c: agent stats, time sheet, copy user
+# ---------------------------------------------------------------------------
+MAX_REPORT_DAYS = 93
+
+
+def _agent_range(ctx, campaign, date_from, date_to, col="event_time"):
+    from datetime import date as _date
+    dto = _san_date(date_to, _date.today().isoformat())
+    dfrom = _san_date(date_from, (_date.today() - timedelta(days=6)).isoformat())
+    d1, d2 = datetime.strptime(dfrom, "%Y-%m-%d"), datetime.strptime(dto, "%Y-%m-%d")
+    if d1 > d2:
+        raise HTTPException(status_code=400, detail="The start date must be before the end date.")
+    if (d2 - d1).days > MAX_REPORT_DAYS:
+        raise HTTPException(status_code=400, detail=f"Choose at most {MAX_REPORT_DAYS} days.")
+    where = [f"{col} >= %s", f"{col} < %s + INTERVAL 1 DAY"]
+    params = [dfrom, dto]
+    if campaign:
+        if not can_see_campaign(ctx, campaign):
+            raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+        where.append("campaign_id = %s"); params.append(campaign)
+        return dfrom, dto, " AND ".join(where), params
+    cf, cp = campaign_sql(ctx)
+    return dfrom, dto, " AND ".join(where) + cf, params + cp
+
+
+@app.get("/api/reports/agent-stats")
+def agent_stats(ctx: dict = Depends(require_ctx), campaign: str = "", date_from: str = "", date_to: str = ""):
+    dfrom, dto, w, p = _agent_range(ctx, campaign, date_from, date_to)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user, SUM(lead_id > 0) AS calls, "
+                        "COALESCE(SUM(talk_sec),0) - COALESCE(SUM(dead_sec),0) AS talk, "
+                        "COALESCE(SUM(pause_sec),0) AS pause, COALESCE(SUM(wait_sec),0) AS wait, "
+                        "COALESCE(SUM(dispo_sec),0) AS wrap FROM vicidial_agent_log WHERE " + w +
+                        " GROUP BY user", p)
+            agents = {r["user"]: {"user": r["user"], "calls": int(r["calls"] or 0), "talk_sec": max(0, int(r["talk"] or 0)),
+                                  "pause_sec": int(r["pause"] or 0), "wait_sec": int(r["wait"] or 0),
+                                  "wrapup_sec": int(r["wrap"] or 0), "outcomes": {}, "recordings": 0}
+                      for r in cur.fetchall()}
+            cur.execute("SELECT user, status, COUNT(*) AS c FROM vicidial_agent_log WHERE " + w +
+                        " AND lead_id > 0 AND status IS NOT NULL AND status <> '' GROUP BY user, status", p)
+            for r in cur.fetchall():
+                if r["user"] in agents:
+                    agents[r["user"]]["outcomes"][r["status"]] = int(r["c"])
+            if agents:
+                ph = ",".join(["%s"] * len(agents))
+                cur.execute("SELECT r.user, COUNT(*) AS c FROM recording_log r WHERE r.start_time >= %s "
+                            "AND r.start_time < %s + INTERVAL 1 DAY AND r.user IN (" + ph + ") "
+                            "AND r.lead_id IN (SELECT lead_id FROM vicidial_agent_log WHERE " + w + " AND lead_id > 0) "
+                            "GROUP BY r.user", [dfrom, dto, *agents.keys(), *p])
+                for r in cur.fetchall():
+                    agents[r["user"]]["recordings"] = int(r["c"])
+                cur.execute("SELECT user, full_name FROM vicidial_users WHERE user IN (" + ph + ")", list(agents.keys()))
+                names = {r["user"]: r["full_name"] for r in cur.fetchall()}
+            else:
+                names = {}
+            cur.execute("SELECT status, status_name FROM vicidial_statuses")
+            snames = {r["status"]: r["status_name"] for r in cur.fetchall()}
+    finally:
+        conn.close()
+    rows = []
+    for a in sorted(agents.values(), key=lambda x: x["calls"], reverse=True):
+        if a["user"] in ("VDAD", "VDCL"):
+            continue
+        a["full_name"] = names.get(a["user"], a["user"])
+        a["outcomes"] = [{"status": s, "status_name": snames.get(s, s), "count": c}
+                         for s, c in sorted(a["outcomes"].items(), key=lambda kv: -kv[1])]
+        rows.append(a)
+    return {"date_from": dfrom, "date_to": dto, "agents": rows}
+
+
+@app.get("/api/reports/timesheet")
+def timesheet(ctx: dict = Depends(require_ctx), campaign: str = "", date_from: str = "", date_to: str = ""):
+    dfrom, dto, w, p = _agent_range(ctx, campaign, date_from, date_to, col="event_date")
+    _f, _t, wa, pa = _agent_range(ctx, campaign, date_from, date_to, col="event_time")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user, DATE(event_date) AS d, MIN(IF(event='LOGIN', event_date, NULL)) AS first_in, "
+                        "MAX(IF(event='LOGOUT', event_date, NULL)) AS last_out FROM vicidial_user_log WHERE " + w +
+                        " AND event IN ('LOGIN','LOGOUT') GROUP BY user, DATE(event_date)", p)
+            days = {(r["user"], str(r["d"])): {"user": r["user"], "date": str(r["d"]),
+                                               "first_login": r["first_in"].strftime("%H:%M") if r["first_in"] else None,
+                                               "last_logout": r["last_out"].strftime("%H:%M") if r["last_out"] else None,
+                                               "logged_in_sec": 0, "talk_sec": 0}
+                    for r in cur.fetchall()}
+            cur.execute("SELECT user, DATE(event_time) AS d, "
+                        "COALESCE(SUM(pause_sec),0)+COALESCE(SUM(wait_sec),0)+COALESCE(SUM(talk_sec),0)+COALESCE(SUM(dispo_sec),0) AS t, "
+                        "COALESCE(SUM(talk_sec),0) - COALESCE(SUM(dead_sec),0) AS talk "
+                        "FROM vicidial_agent_log WHERE " + wa + " GROUP BY user, DATE(event_time)", pa)
+            for r in cur.fetchall():
+                k = (r["user"], str(r["d"]))
+                row = days.setdefault(k, {"user": r["user"], "date": str(r["d"]), "first_login": None,
+                                          "last_logout": None, "logged_in_sec": 0, "talk_sec": 0})
+                row["logged_in_sec"] = int(r["t"] or 0)
+                row["talk_sec"] = max(0, int(r["talk"] or 0))
+    finally:
+        conn.close()
+    rows = sorted((r for r in days.values() if r["user"] not in ("VDAD", "VDCL")),
+                  key=lambda r: (r["date"], r["user"]), reverse=True)
+    return {"date_from": dfrom, "date_to": dto, "rows": rows,
+            "note": "First sign-in and last sign-out come from the dialer's login log. Hours count time signed in to a campaign."}
+
+
+class CopyUserIn(BaseModel):
+    user: str
+    password: str
+    full_name: str
+
+
+@app.post("/api/users/{username}/copy")
+def copy_user(username: str, body: CopyUserIn, request: Request, ctx: dict = Depends(require_ctx)):
+    """New agent with the same settings (group, level, campaigns) as an existing one."""
+    src = fetch_target_user(username)
+    if not src or not can_manage(ctx, src):
+        raise HTTPException(status_code=403, detail="You can only copy agents in your own team.")
+    if ctx["role"] != "owner" and int(src.get("user_level") or 0) >= CLIENT_MIN_LEVEL:
+        raise HTTPException(status_code=403, detail="You can copy agents, not managers.")
+    new = (body.user or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{2,20}", new):
+        raise HTTPException(status_code=400, detail="Username: 2-20 letters, digits, _ or -.")
+    if not body.full_name.strip():
+        raise HTTPException(status_code=400, detail="Full name is required.")
+    if fetch_target_user(new):
+        raise HTTPException(status_code=409, detail="That username is already taken.")
+    validate_password(body.password, new)
+    limit = get_group_limit(src["user_group"])
+    if limit is not None and count_agents_in_group(src["user_group"]) >= limit:
+        raise HTTPException(status_code=409, detail=f"Your team already has the most agents allowed ({limit}).")
+    try:
+        out = vici_api("copy_user", {"agent_user": new, "agent_pass": body.password,
+                                     "agent_full_name": body.full_name.strip(), "source_user": src["user"]})
+    except Exception:
+        raise HTTPException(status_code=502, detail="The dialer did not answer. Please try again in a minute.")
+    if not out.startswith("SUCCESS"):
+        raise HTTPException(status_code=400, detail="The dialer refused to copy this user. Please check the details.")
+    set_force_pw_change(new, True)
+    log_change(ctx["user"], "users", "copy", new, old=f"from={src['user']}", new=f"group={src['user_group']}", request=request)
+    return {"ok": True, "user": new, "user_group": src["user_group"], "copied_from": src["user"]}
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)

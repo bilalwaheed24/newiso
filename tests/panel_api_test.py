@@ -324,6 +324,37 @@ psql("delete from list_reset_log where list_id=99901")
 sql("delete from vicidial_lead_recycle where campaign_id='ZZTEST'")
 o.req("PUT", "/api/owner/redial-limits", {"campaign_id": "ZZTEST", "min_hours": None, "max_attempts": None})
 
+
+# ------------------------------------------------------------------ B3c: agent stats, time sheet, copy user
+st, b, _ = c.req("GET", "/api/reports/agent-stats?date_from=2026-12-01&date_to=2026-12-14")
+check("B3 Stats", "client", "agent stats load for own campaigns", st == 200 and "agents" in b, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/reports/agent-stats?campaign=1001"); check("B3 Stats", "client", "agent stats for other client's campaign refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/reports/agent-stats?date_from=2026-01-01&date_to=2026-12-14"); check("B3 Stats", "client", "date range over 93 days refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/reports/agent-stats?date_from=2026-12-14&date_to=2026-12-01"); check("B3 Stats", "client", "start after end refused", st == 400, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/reports/agent-stats?campaign=1001&date_from=2026-10-15&date_to=2026-10-23")
+check("B3 Stats", "owner", "owner sees 1001 agent stats (October calls)", st == 200 and isinstance(b.get("agents"), list), (st, str(b)[:120]))
+st, b, _ = c.req("GET", "/api/reports/timesheet?date_from=2026-12-01&date_to=2026-12-14"); check("B3 Timesheet", "client", "time sheet loads", st == 200 and "rows" in b, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/reports/timesheet?campaign=1001"); check("B3 Timesheet", "client", "time sheet for other client's campaign refused", st == 403, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/reports/timesheet?date_from=2026-11-25&date_to=2026-12-14")
+check("B3 Timesheet", "owner", "owner time sheet shows the 1 Dec sign-in", st == 200 and any(r["date"] == "2026-12-01" for r in b.get("rows", [])), (st, str(b)[:160]))
+
+sql("delete from vicidial_users where user in ('zz_copy1','zz_copy2','zz_copy3')")
+o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": 20})
+cpw = "Copy" + uuid.uuid4().hex[:10]
+st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "zz_copy1", "password": cpw, "full_name": "ZZ Copy One"})
+row = sql("select concat(user_level,'/',user_group) from vicidial_users where user='zz_copy1'")
+check("B3 Copy", "client", "copy own agent: same group and level", st == 200 and row == "1/ZZCLIENT", (st, detail(b), row))
+check("B3 Copy", "client", "copied agent must set own password", psql("select count(*) from force_pw_change where panel_user='zz_copy1'") == "1", "no flag")
+st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "zz_copy1", "password": cpw, "full_name": "Dup"}); check("B3 Copy", "client", "taken username refused", st == 409, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "a b", "password": cpw, "full_name": "Bad"}); check("B3 Copy", "client", "bad username refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "zz_copy2", "password": "zz_copy2", "full_name": "Weak"}); check("B3 Copy", "client", "weak password refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/1001/copy", {"user": "zz_copy2", "password": cpw, "full_name": "Steal"}); check("B3 Copy", "client", "copy other client's agent refused", st == 403 and sql("select count(*) from vicidial_users where user='zz_copy2'") == "0", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/zz_client/copy", {"user": "zz_copy2", "password": cpw, "full_name": "Manager"}); check("B3 Copy", "client", "copy a manager (self) refused", st == 403, (st, detail(b)))
+o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": int(sql("select count(*) from vicidial_users where user_group='ZZCLIENT' and active='Y' and user_level<9"))})
+st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "zz_copy3", "password": cpw, "full_name": "Over"}); check("B3 Copy", "client", "agent limit applies to copies", st == 409 and sql("select count(*) from vicidial_users where user='zz_copy3'") == "0", (st, detail(b)))
+o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": 3})
+sql("delete from vicidial_users where user in ('zz_copy1','zz_copy2','zz_copy3')"); psql("delete from force_pw_change where panel_user like 'zz_copy%'")
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

@@ -194,11 +194,11 @@ INSERT INTO vicidial_users
    modify_leads, modify_users, api_allowed_functions, api_only_user)
 VALUES
   ('panel_api', '$API_PASS', 'Panel API', 8, 'Y', 'ADMIN', '1', '1', '1',
-   ' add_lead add_user update_user ', '1')
+   ' add_lead add_user update_user copy_user ', '1')
 ON DUPLICATE KEY UPDATE
   pass='$API_PASS', user_level=8, active='Y', vdc_agent_api_access='1',
   modify_leads='1', modify_users='1',
-  api_allowed_functions=' add_lead add_user update_user ', api_only_user='1';"
+  api_allowed_functions=' add_lead add_user update_user copy_user ', api_only_user='1';"
 
 # --- 6) Python deps + frontend build ---
 echo "==> Installing Python deps"

@@ -35,6 +35,13 @@ export function Users({ auth, onLogout }) {
     setForm({ user: "", password: "", full_name: "", user_level: 1, user_group: "", email: "", mobile: "" });
   });
   const [ask, setAsk] = useState(null);
+  const [copyFrom, setCopyFrom] = useState(null);
+  const [copyForm, setCopyForm] = useState({ user: "", full_name: "", password: "" });
+  const doCopy = () => act(async () => {
+    const r = await api(`/api/users/${encodeURIComponent(copyFrom.user)}/copy`, { method: "POST", body: copyForm });
+    setMsg(`Agent ${r.user} created with the same settings as ${copyFrom.user}. They must choose their own password at the first sign-in.`);
+    setCopyFrom(null); setCopyForm({ user: "", full_name: "", password: "" });
+  });
   const doToggle = (u) => act(async () => {
     await api(`/api/users/${encodeURIComponent(u.user)}/${u.active === "Y" ? "disable" : "enable"}`, { method: "POST" });
     setMsg(u.active === "Y" ? `${u.user} is disabled.` : `${u.user} is enabled again.`);
@@ -65,6 +72,20 @@ export function Users({ auth, onLogout }) {
     <div>
       <h1 className="page-title">Users</h1>
       <ChangeNote />
+      {copyFrom && (
+        <div className="card" style={{ marginBottom: 14 }}>
+          <h2 className="sub">New agent with the same settings as {copyFrom.full_name || copyFrom.user}</h2>
+          <div className="filters">
+            <div><label>New username</label><input maxLength={20} value={copyForm.user} onChange={(e) => setCopyForm({ ...copyForm, user: e.target.value })} /></div>
+            <div><label>Full name</label><input value={copyForm.full_name} onChange={(e) => setCopyForm({ ...copyForm, full_name: e.target.value })} /></div>
+            <div><label>First password</label><input type="password" autoComplete="new-password" value={copyForm.password} onChange={(e) => setCopyForm({ ...copyForm, password: e.target.value })} /></div>
+          </div>
+          <div className="modal-actions">
+            <button className="btn-ghost" onClick={() => setCopyFrom(null)}>Cancel</button>
+            <button className="btn-primary inline" disabled={busy || !copyForm.user || !copyForm.full_name || !copyForm.password} onClick={doCopy}>Create agent</button>
+          </div>
+        </div>
+      )}
       {ask && <ConfirmModal title={ask.title} message={ask.message} confirmLabel={ask.label}
         onCancel={() => setAsk(null)} onConfirm={() => { const a = ask; setAsk(null); a.run(); }} />}
       {err && <div className="error">{err}</div>}
@@ -118,6 +139,7 @@ export function Users({ auth, onLogout }) {
                     {u.user === auth.user ? <span className="muted">This is you</span> : (<>
                     <button className="btn-ghost" disabled={busy} onClick={() => toggleActive(u)}>{u.active === "Y" ? "Disable" : "Enable"}</button>
                     <button className="btn-ghost" disabled={busy} onClick={() => resetPw(u)}>Reset pw</button>
+                    {(isOwner || u.user_level < 7) && <button className="btn-ghost" disabled={busy} onClick={() => setCopyFrom(u)} title="New agent with the same settings">Copy</button>}
                     </>)}
                     {isOwner && <button className="btn-ghost" disabled={busy} onClick={() => assign(u)}>Assign</button>}
                   </td>
