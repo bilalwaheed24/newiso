@@ -2576,6 +2576,157 @@ def campaign_card(campaign_id: str, ctx: dict = Depends(require_ctx)):
             "calls_today": chart[-1]["calls"], "chart": chart, "lists": lists}
 
 
+# ---------------------------------------------------------------------------
+# B3a: calling hours (read-only) and pause reasons
+# ---------------------------------------------------------------------------
+_DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
+
+def _hhmm(v):
+    v = int(v or 0)
+    return f"{v // 100:02d}:{v % 100:02d}"
+
+
+def _camp_change_allowed(ctx, campaign_id):
+    """Client may change settings of a campaign only if it is theirs and not locked."""
+    if not campaign_id or not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+    if ctx["role"] != "owner" and all_campaign_settings().get(campaign_id, {}).get("locked"):
+        raise HTTPException(status_code=403, detail="This campaign is locked by the owner.")
+
+
+@app.get("/api/campaigns/{campaign_id}/calling-hours")
+def calling_hours(campaign_id: str, ctx: dict = Depends(require_ctx)):
+    if not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT local_call_time FROM vicidial_campaigns WHERE campaign_id=%s", (campaign_id,))
+            c = cur.fetchone()
+            if not c:
+                raise HTTPException(status_code=404, detail="This campaign was not found.")
+            cur.execute("SELECT * FROM vicidial_call_times WHERE call_time_id=%s", (c["local_call_time"],))
+            ct = cur.fetchone()
+    finally:
+        conn.close()
+    if not ct:
+        return {"call_time_id": c["local_call_time"], "name": c["local_call_time"], "days": [],
+                "note": "Calling hours are not set up for this campaign. Ask your account manager."}
+    days = []
+    for d in _DAYS:
+        start, stop = int(ct.get(f"ct_{d}_start") or 0), int(ct.get(f"ct_{d}_stop") or 0)
+        if start == 0 and stop == 0:                   # VICIdial: 0/0 = use the default hours
+            start, stop = int(ct["ct_default_start"] or 0), int(ct["ct_default_stop"] or 0)
+        if start >= stop:
+            text = "No calls"
+        elif start == 0 and stop >= 2400:
+            text = "All day"
+        else:
+            text = f"{_hhmm(start)} - {_hhmm(stop)}"
+        days.append({"day": d.capitalize(), "start": _hhmm(start), "stop": _hhmm(min(stop, 2400)), "text": text})
+    return {"call_time_id": ct["call_time_id"], "name": ct.get("call_time_name") or ct["call_time_id"],
+            "days": days,
+            "note": "Times are in each customer's own local time. Only the owner can change them."}
+
+
+class PauseIn(BaseModel):
+    campaign_id: str
+    pause_code: str = ""
+    pause_code_name: str = ""
+    billable: str = "NO"
+
+
+_BILLABLE = {"NO", "YES", "HALF"}
+
+
+def _pause_rows(where, params):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT campaign_id, pause_code, pause_code_name, billable FROM vicidial_pause_codes "
+                        "WHERE " + where + " ORDER BY campaign_id, pause_code", params)
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+@app.get("/api/pause-codes")
+def pause_codes(ctx: dict = Depends(require_ctx), campaign: str = ""):
+    if campaign:
+        if not can_see_campaign(ctx, campaign):
+            raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+        return _pause_rows("campaign_id=%s", [campaign])
+    cf, cp = campaign_sql(ctx)
+    return _pause_rows("1=1" + cf, cp)
+
+
+def _pause_validate(body: PauseIn, need_code=True):
+    code = re.sub(r"[^A-Z0-9]", "", (body.pause_code or "").upper())
+    name = (body.pause_code_name or "").strip()
+    if need_code and not (1 <= len(code) <= 6):
+        raise HTTPException(status_code=400, detail="The short code must be 1-6 letters or digits.")
+    if not (1 <= len(name) <= 30):
+        raise HTTPException(status_code=400, detail="The reason name must be 1-30 characters.")
+    bill = (body.billable or "NO").upper()
+    if bill not in _BILLABLE:
+        raise HTTPException(status_code=400, detail="Paid time must be No, Yes or Half.")
+    return code, name, bill
+
+
+@app.post("/api/pause-codes")
+def pause_add(body: PauseIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _camp_change_allowed(ctx, body.campaign_id)
+    code, name, bill = _pause_validate(body)
+    if _pause_rows("campaign_id=%s AND pause_code=%s", [body.campaign_id, code]):
+        raise HTTPException(status_code=409, detail="This campaign already has a pause reason with that code.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO vicidial_pause_codes (pause_code, pause_code_name, billable, campaign_id) "
+                        "VALUES (%s,%s,%s,%s)", (code, name, bill, body.campaign_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "pause_codes", "add", f"{body.campaign_id}/{code}", new=f"{name} ({bill})", request=request)
+    return {"ok": True, "campaign_id": body.campaign_id, "pause_code": code, "pause_code_name": name, "billable": bill}
+
+
+@app.put("/api/pause-codes/{campaign_id}/{code}")
+def pause_edit(campaign_id: str, code: str, body: PauseIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _camp_change_allowed(ctx, campaign_id)
+    old = _pause_rows("campaign_id=%s AND pause_code=%s", [campaign_id, code])
+    if not old:
+        raise HTTPException(status_code=404, detail="This pause reason was not found.")
+    _c, name, bill = _pause_validate(body, need_code=False)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE vicidial_pause_codes SET pause_code_name=%s, billable=%s "
+                        "WHERE campaign_id=%s AND pause_code=%s", (name, bill, campaign_id, code))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "pause_codes", "edit", f"{campaign_id}/{code}",
+               old=f"{old[0]['pause_code_name']} ({old[0]['billable']})", new=f"{name} ({bill})", request=request)
+    return {"ok": True}
+
+
+@app.delete("/api/pause-codes/{campaign_id}/{code}")
+def pause_delete(campaign_id: str, code: str, request: Request, ctx: dict = Depends(require_ctx)):
+    _camp_change_allowed(ctx, campaign_id)
+    old = _pause_rows("campaign_id=%s AND pause_code=%s", [campaign_id, code])
+    if not old:
+        raise HTTPException(status_code=404, detail="This pause reason was not found.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM vicidial_pause_codes WHERE campaign_id=%s AND pause_code=%s", (campaign_id, code))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "pause_codes", "delete", f"{campaign_id}/{code}", old=old[0]["pause_code_name"], request=request)
+    return {"ok": True}
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)

@@ -166,3 +166,7 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 -- GRANT SELECT, UPDATE (active) ON asterisk.vicidial_lists TO 'panel'@'localhost';
 -- GRANT UPDATE (first_name, last_name, phone_number, status) ON asterisk.vicidial_list TO 'panel'@'localhost';
 -- GRANT SELECT ON asterisk.vicidial_campaign_statuses TO 'panel'@'localhost';
+
+-- B3a (2026-12-14): pause reasons + calling hours
+-- GRANT SELECT, INSERT, UPDATE, DELETE ON asterisk.vicidial_pause_codes TO 'panel'@'localhost';
+-- GRANT SELECT ON asterisk.vicidial_call_times TO 'panel'@'localhost';

@@ -6,6 +6,7 @@ import { Dnc } from "./screens/Dnc";
 import { Leads } from "./screens/Leads";
 import { Login, ForcePassword } from "./screens/Login";
 import { Owner } from "./screens/Owner";
+import { PauseCodes } from "./screens/PauseCodes";
 import { Realtime } from "./screens/Realtime";
 import { RemoteAgents } from "./screens/RemoteAgents";
 import { Reports } from "./screens/Reports";
@@ -20,6 +21,7 @@ function Shell({ auth, onLogout }) {
     { key: "calls", label: "Calls" },
     { key: "leads", label: "Leads" },
     { key: "dnc", label: "DNC" },
+    { key: "pause", label: "Pause reasons" },
     { key: "remote", label: "Remote agents" },
     { key: "reports", label: "Reports" },
     { key: "users", label: "Users" },
@@ -52,6 +54,7 @@ function Shell({ auth, onLogout }) {
         {view === "calls" && <Calls onLogout={onLogout} />}
         {view === "leads" && <Leads onLogout={onLogout} />}
         {view === "dnc" && <Dnc auth={auth} onLogout={onLogout} />}
+        {view === "pause" && <PauseCodes onLogout={onLogout} />}
         {view === "remote" && <RemoteAgents onLogout={onLogout} />}
         {view === "reports" && <Reports onLogout={onLogout} />}
         {view === "users" && <Users auth={auth} onLogout={onLogout} />}

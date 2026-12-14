@@ -159,7 +159,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT ON $DB_NAME.vicidial_closer_log TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.recording_log TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_statuses TO 'panel'@'$H';
-    GRANT SELECT ON $DB_NAME.vicidial_pause_codes TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE, DELETE ON $DB_NAME.vicidial_pause_codes TO 'panel'@'$H';
+    GRANT SELECT ON $DB_NAME.vicidial_call_times TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_remote_agents TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_agent_log TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_user_log TO 'panel'@'$H';

@@ -3,6 +3,26 @@ import { api } from "../api";
 import { ConfirmModal, Switch, ListSwitch, ChangeNote } from "../components/common";
 
 // ---- B2: campaign card (last call, calls today, 7-day chart, lists) ----
+function CallingHours({ campaignId, onLogout }) {
+  const [ch, setCh] = useState(null);
+  useEffect(() => {
+    api(`/api/campaigns/${encodeURIComponent(campaignId)}/calling-hours`).then(setCh)
+      .catch((e) => { if (e.status === 401) onLogout(); });
+  }, [campaignId, onLogout]);
+  if (!ch) return null;
+  return (
+    <div className="calling-hours">
+      <h3 className="sub">Calling hours</h3>
+      {ch.days.length > 0 && (
+        <div className="hours-grid">
+          {ch.days.map((d) => <div key={d.day}><span className="muted">{d.day.slice(0, 3)}</span> {d.text}</div>)}
+        </div>
+      )}
+      <div className="muted help">{ch.note}</div>
+    </div>
+  );
+}
+
 export function CampaignCard({ campaignId, onLogout }) {
   const [card, setCard] = useState(null);
   const [err, setErr] = useState("");
@@ -33,6 +53,7 @@ export function CampaignCard({ campaignId, onLogout }) {
           </div>
         </div>
       </div>
+      <CallingHours campaignId={campaignId} onLogout={onLogout} />
       <h3 className="sub">Lists in this campaign</h3>
       {card.lists.length === 0
         ? <div className="muted">No lists yet. Add one with your account manager, then upload leads on the Leads screen.</div>
