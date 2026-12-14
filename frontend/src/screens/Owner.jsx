@@ -1,0 +1,195 @@
+import React, { useState, useEffect, useCallback } from "react";
+import { api } from "../api";
+import { DownloadBtn } from "../components/common";
+
+export function Owner({ onLogout }) {
+  const [camps, setCamps] = useState(null);
+  const [agentLimits, setAgentLimits] = useState(null);
+  const [stuck, setStuck] = useState("");
+  const [sl, setSl] = useState("");
+  const [log, setLog] = useState(null);
+  const [logPage, setLogPage] = useState(1);
+  const [area, setArea] = useState("");
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const loadCamps = useCallback(async () => {
+    try { setCamps(await api("/api/owner/campaign-settings")); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  const loadLimits = useCallback(async () => {
+    try { setAgentLimits(await api("/api/owner/agent-limits")); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  const loadStuck = useCallback(async () => {
+    try { const s = await api("/api/owner/settings"); setStuck(String(s.stuck_minutes)); setSl(String(s.service_level_seconds)); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  const loadLog = useCallback(async (pg, ar) => {
+    try {
+      const q = new URLSearchParams({ page: pg, page_size: 50, ...(ar ? { area: ar } : {}) });
+      setLog(await api(`/api/owner/change-log?${q.toString()}`)); setLogPage(pg);
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  useEffect(() => { loadCamps(); loadLimits(); loadStuck(); loadLog(1, ""); },
+    [loadCamps, loadLimits, loadStuck, loadLog]);
+
+  const save = (c, patch) => {
+    setBusy(true); setErr("");
+    api("/api/owner/campaign-settings", { method: "PUT", body: { campaign_id: c.campaign_id, locked: c.locked, dial_min: c.dial_min, dial_max: c.dial_max, ...patch } })
+      .then(loadCamps).catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setBusy(false));
+  };
+  const toggleLock = (c) => save(c, { locked: !c.locked });
+  const setLimits = (c) => {
+    const mn = window.prompt(`Min dial level for ${c.campaign_name} (blank = disable client changes):`, c.dial_min ?? "");
+    if (mn === null) return;
+    if (mn === "") return save(c, { dial_min: null, dial_max: null });
+    const mx = window.prompt(`Max dial level for ${c.campaign_name}:`, c.dial_max ?? "");
+    if (mx === null) return;
+    save(c, { dial_min: Number(mn), dial_max: Number(mx) });
+  };
+
+  const setAgentLimit = (g) => {
+    const v = window.prompt(
+      `Max agents for client group ${g.user_group} (0 or more; currently ${g.max_agents ?? "unlimited"}):`,
+      g.max_agents ?? "");
+    if (v === null || v === "") return;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0) { setErr("Max agents must be a whole number ≥ 0"); return; }
+    setBusy(true); setErr(""); setMsg("");
+    api("/api/owner/agent-limits", { method: "PUT",
+      body: { user_group: g.user_group, max_agents: n } })
+      .then(() => { setMsg(`Limit updated for ${g.user_group}.`); return loadLimits(); })
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setBusy(false));
+  };
+  const saveStuck = () => {
+    const n = Number(stuck); const sls = Number(sl);
+    if (!(n >= 1 && n <= 120)) { setErr("Stuck minutes must be 1-120"); return; }
+    if (!(sls >= 1 && sls <= 600)) { setErr("Service level seconds must be 1-600"); return; }
+    setBusy(true); setErr(""); setMsg("");
+    api("/api/owner/settings", { method: "PUT", body: { stuck_minutes: n, service_level_seconds: sls } })
+      .then(() => { setMsg("Real-time settings saved."); return loadStuck(); })
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setBusy(false));
+  };
+
+  const totalPages = log ? Math.max(1, Math.ceil(log.total / log.page_size)) : 1;
+
+  return (
+    <div>
+      <h1 className="page-title">Owner area</h1>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+
+      <div className="card">
+        <h2 className="sub">Campaign controls</h2>
+        <div className="muted" style={{ marginBottom: 8 }}>Lock a campaign so clients can't toggle it, and set the dial-level range clients may use.</div>
+        <div className="table-scroll">
+          <table className="mini">
+            <thead><tr><th>Campaign</th><th>Dial lvl</th><th>Locked</th><th>Client dial range</th><th></th></tr></thead>
+            <tbody>
+              {camps && camps.map((c) => (
+                <tr key={c.campaign_id}>
+                  <td>{c.campaign_name} <span className="muted">({c.campaign_id})</span></td>
+                  <td className="num">{c.auto_dial_level}</td>
+                  <td>{c.locked ? "🔒 yes" : "no"}</td>
+                  <td>{c.dial_min != null ? `${c.dial_min} – ${c.dial_max}` : <span className="muted">disabled</span>}</td>
+                  <td className="actions">
+                    <button className="btn-ghost" disabled={busy} onClick={() => toggleLock(c)}>{c.locked ? "Unlock" : "Lock"}</button>
+                    <button className="btn-ghost" disabled={busy} onClick={() => setLimits(c)}>Dial range</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <h2 className="sub">Agent limits per client</h2>
+        <div className="muted" style={{ marginBottom: 8 }}>Cap how many active agents each client group may have. Adding an agent above the cap is refused.</div>
+        <div className="table-scroll">
+          <table className="mini">
+            <thead><tr><th>Client group</th><th className="num">Current</th><th className="num">Max</th><th></th></tr></thead>
+            <tbody>
+              {agentLimits && agentLimits.map((g) => (
+                <tr key={g.user_group}>
+                  <td>{g.user_group} <span className="muted">{g.group_name}</span></td>
+                  <td className="num">{g.current_agents}</td>
+                  <td className="num">{g.max_agents ?? "∞"}</td>
+                  <td><button className="btn-ghost" disabled={busy} onClick={() => setAgentLimit(g)}>Set limit</button></td>
+                </tr>
+              ))}
+              {agentLimits && agentLimits.length === 0 && <tr><td colSpan={4} className="muted">No client groups.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <h2 className="sub">Real-time settings</h2>
+        <div className="muted" style={{ marginBottom: 8 }}>On Real-time, an agent paused or stuck on a dead call longer than this is flagged red.</div>
+        <div className="filters">
+          <div>
+            <label>Stuck limit (minutes)</label>
+            <input type="number" min="1" max="120" value={stuck}
+                   onChange={(e) => setStuck(e.target.value)} style={{ width: 120 }} />
+          </div>
+          <div>
+            <label>Inbound service level (seconds)</label>
+            <input type="number" min="1" max="600" value={sl}
+                   onChange={(e) => setSl(e.target.value)} style={{ width: 120 }} />
+          </div>
+        </div>
+        <button className="btn-primary inline" disabled={busy} onClick={saveStuck}>Save</button>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div className="row-between">
+          <h2 className="sub">Change log</h2>
+          <select value={area} onChange={(e) => { setArea(e.target.value); loadLog(1, e.target.value); }} style={{ width: 180 }}>
+            <option value="">All areas</option>
+            <option value="campaigns">Campaigns</option>
+            <option value="users">Users</option>
+            <option value="owner">Owner</option>
+            <option value="reports">Reports</option>
+            <option value="leads">Leads</option>
+            <option value="dnc">DNC</option>
+            <option value="security">Security</option>
+          </select>
+          <DownloadBtn filename="change_log.csv" rows={(log && log.rows) || []}
+            columns={[{ key: "changed_at", label: "When" }, { key: "panel_user", label: "Who" },
+              { key: "area", label: "Area" }, { key: "action", label: "Action" },
+              { key: "target", label: "Target" }, { key: "old_value", label: "Old" },
+              { key: "new_value", label: "New" }, { key: "client_ip", label: "IP" }]} />
+        </div>
+        <div className="table-scroll">
+          <table className="mini">
+            <thead><tr><th>When</th><th>Who</th><th>Area</th><th>Action</th><th>Target</th><th>Old → New</th><th>IP</th></tr></thead>
+            <tbody>
+              {log && log.rows.map((r, i) => (
+                <tr key={i}>
+                  <td>{r.changed_at}</td><td>{r.panel_user}</td><td>{r.area}</td>
+                  <td>{r.action}</td><td>{r.target}</td>
+                  <td className="muted">{r.old_value != null ? r.old_value : "—"} → {r.new_value != null ? r.new_value : "—"}</td>
+                  <td className="muted">{r.client_ip}</td>
+                </tr>
+              ))}
+              {log && log.rows.length === 0 && <tr><td colSpan={7} className="muted">No changes logged.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        {log && log.total > 0 && (
+          <div className="pager">
+            <button className="btn-ghost" disabled={logPage <= 1} onClick={() => loadLog(logPage - 1, area)}>‹ Prev</button>
+            <span className="muted">Page {logPage} / {totalPages} · {log.total} entries</span>
+            <button className="btn-ghost" disabled={logPage >= totalPages} onClick={() => loadLog(logPage + 1, area)}>Next ›</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,169 @@
+import React, { useState, useEffect, useCallback } from "react";
+import { api } from "../api";
+import { ConfirmModal, Switch, ListSwitch, ChangeNote } from "../components/common";
+
+// ---- B2: campaign card (last call, calls today, 7-day chart, lists) ----
+export function CampaignCard({ campaignId, onLogout }) {
+  const [card, setCard] = useState(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    api(`/api/campaigns/${encodeURIComponent(campaignId)}/card`).then(setCard)
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
+  }, [campaignId, onLogout]);
+  if (err) return <div className="error">{err}</div>;
+  if (!card) return <div className="muted">Loading…</div>;
+  const max = Math.max(1, ...card.chart.map((d) => d.calls));
+  const setListActive = (id, next) =>
+    setCard((c) => ({ ...c, lists: c.lists.map((l) => (l.list_id === id ? { ...l, active: next } : l)) }));
+  return (
+    <div className="camp-card">
+      <div className="camp-stats">
+        <div><div className="muted">Last call</div><b>{card.last_call || "No calls yet"}</b></div>
+        <div><div className="muted">Calls today</div><b>{card.calls_today}</b></div>
+        <div>
+          <div className="muted">Calls in the last 7 days</div>
+          <div className="week-chart">
+            {card.chart.map((d) => (
+              <div key={d.date} className="week-col" title={`${d.date}: ${d.calls} calls`}>
+                <span className="week-n">{d.calls}</span>
+                <span className="week-bar" style={{ height: `${Math.max(2, (d.calls / max) * 40)}px` }} />
+                <span className="week-d">{d.date.slice(5)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+      <h3 className="sub">Lists in this campaign</h3>
+      {card.lists.length === 0
+        ? <div className="muted">No lists yet. Add one with your account manager, then upload leads on the Leads screen.</div>
+        : (
+          <table className="mini">
+            <thead><tr><th>List</th><th className="num">Leads</th><th className="num">Not called yet</th><th style={{ textAlign: "right" }}>On / Off</th></tr></thead>
+            <tbody>
+              {card.lists.map((l) => (
+                <tr key={l.list_id}>
+                  <td>{l.list_id} · {l.list_name}</td>
+                  <td className="num">{l.total_leads}</td>
+                  <td className="num">{l.new_leads}</td>
+                  <td style={{ textAlign: "right" }}>
+                    <ListSwitch list={l} onLogout={onLogout} onError={setErr} onChanged={setListActive} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+    </div>
+  );
+}
+
+export function Campaigns({ auth, onLogout }) {
+  const isOwner = auth.role === "owner";
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState("");
+  const [savingId, setSavingId] = useState(null);
+  const [confirm, setConfirm] = useState(null);
+  const [onlyActive, setOnlyActive] = useState(false);
+  const [open, setOpen] = useState(null);
+
+  const load = useCallback(async () => {
+    setErr("");
+    try { setRows(await api("/api/campaigns")); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  }, [onLogout]);
+  useEffect(() => { load(); }, [load]);
+
+  const applyToggle = async (c, next) => {
+    setSavingId(c.campaign_id); setErr("");
+    try {
+      await api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/toggle`,
+        { method: "POST", body: { active: next } });
+      setRows((rs) => rs.map((r) => r.campaign_id === c.campaign_id ? { ...r, active: next } : r));
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setSavingId(null); }
+  };
+  const onSwitch = (c) => {
+    const next = c.active === "Y" ? "N" : "Y";
+    if (next === "N") setConfirm(c); else applyToggle(c, "Y");
+  };
+
+  const dialEditable = (c) => isOwner || (!c.locked && c.dial_min != null && c.dial_max != null);
+  const changeDial = (c) => {
+    const lo = isOwner ? 1.0 : Number(c.dial_min);
+    const hi = isOwner ? 10.0 : Number(c.dial_max);
+    const v = window.prompt(`Dial level for ${c.campaign_name} (${lo} - ${hi}):`, c.auto_dial_level);
+    if (v === null || v === "") return;
+    const n = Number(v);
+    if (Number.isNaN(n) || n < lo || n > hi) {
+      setErr(`Dial level must be between ${lo} and ${hi} for ${c.campaign_name}.`);
+      return;
+    }
+    setSavingId(c.campaign_id); setErr("");
+    api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/dial-level`, { method: "POST", body: { level: Number(v) } })
+      .then((r) => setRows((rs) => rs.map((x) => x.campaign_id === c.campaign_id ? { ...x, auto_dial_level: r.auto_dial_level } : x)))
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setSavingId(null));
+  };
+
+  return (
+    <div>
+      <h1 className="page-title">Campaigns</h1>
+      <ChangeNote />
+      <div className="card">
+        {rows === null && <div className="muted">Loading…</div>}
+        {err && <div className="error">{err}</div>}
+        {rows && rows.length === 0 && <div className="muted">No campaigns yet. Ask your account manager to set one up for you.</div>}
+        {rows && rows.length > 0 && (
+          <label className="check-row"><input type="checkbox" checked={onlyActive} onChange={(e) => setOnlyActive(e.target.checked)} /> Show only active campaigns</label>
+        )}
+        {rows && rows.length > 0 && (
+          <table>
+            <thead><tr>
+              <th>Campaign</th><th>ID</th><th>Status</th>
+              <th className="num">Hopper</th><th className="num">Dial level</th>
+              <th style={{ textAlign: "right" }}>On / Off</th><th></th>
+            </tr></thead>
+            <tbody>
+              {rows.filter((c) => !onlyActive || c.active === "Y").map((c) => (
+                <React.Fragment key={c.campaign_id}>
+                <tr>
+                  <td>{c.campaign_name} {c.locked && <span title="Locked by owner">🔒</span>}</td>
+                  <td className="muted">{c.campaign_id}</td>
+                  <td><span className={`badge ${c.active === "Y" ? "on" : "off"}`}>
+                    {c.active === "Y" ? "Active" : "Inactive"}</span></td>
+                  <td className="num">{c.hopper_count}</td>
+                  <td className="num">
+                    {dialEditable(c)
+                      ? <button className="btn-ghost link" disabled={savingId === c.campaign_id} onClick={() => changeDial(c)}>{c.auto_dial_level} ✎</button>
+                      : <span>{c.auto_dial_level}</span>}
+                  </td>
+                  <td style={{ textAlign: "right" }}>
+                    <Switch on={c.active === "Y"} busy={savingId === c.campaign_id}
+                      disabled={c.locked && !isOwner}
+                      onChange={() => onSwitch(c)}
+                      label={`Turn campaign ${c.campaign_name} ${c.active === "Y" ? "off" : "on"}`} />
+                  </td>
+                  <td><button className="btn-ghost" onClick={() => setOpen(open === c.campaign_id ? null : c.campaign_id)}>
+                    {open === c.campaign_id ? "Hide" : "Details"}</button></td>
+                </tr>
+                {open === c.campaign_id && (
+                  <tr><td colSpan={7}><CampaignCard campaignId={c.campaign_id} onLogout={onLogout} /></td></tr>
+                )}
+                </React.Fragment>
+              ))}
+              {onlyActive && rows.every((c) => c.active !== "Y") && (
+                <tr><td colSpan={7} className="muted">No campaign is on right now.</td></tr>
+              )}
+            </tbody>
+          </table>
+        )}
+      </div>
+      {confirm && (
+        <ConfirmModal title="Are you sure?"
+          message={`This stops dialing for ${confirm.campaign_name} (${confirm.campaign_id}). You can turn it back on anytime.`}
+          confirmLabel="Turn off" onCancel={() => setConfirm(null)}
+          onConfirm={() => { const c = confirm; setConfirm(null); applyToggle(c, "N"); }} />
+      )}
+    </div>
+  );
+}
