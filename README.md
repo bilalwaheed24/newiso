@@ -109,6 +109,12 @@ set their own password on first login.
   change log with who/what/old/new/when and the client IP).
 - DB migrations are additive (new tables/columns); rolling back code does not require dropping them.
 
+## Server notes (server1)
+- VICIdial's stock admin.php "housecleaning" tries to delete `vicidial/project_auth_entries.txt` on every admin page
+  load. Since the web root is no longer world-writable (2026-12-14) this logs
+  `unlink(project_auth_entries.txt): Permission denied` in the Apache error log. It is harmless (the file itself is
+  still writable) and intentionally left as is. Details: `ops/server1/README.md`.
+
 ## Safety notes
 - This panel keeps campaigns inactive on test/staging VMs. Never point `.env` at production.
 - Large (>5000-row) lead imports are gated by `BATCH_IMPORTS_ENABLED` and stay OFF until the batch

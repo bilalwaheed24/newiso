@@ -198,3 +198,19 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 .rt-alert.yellow { background: rgba(234,179,8,.15); color: #a16207; }
 .strip-hours { margin-top: 4px; }
 .btn-ghost.link { padding: 0 2px; text-decoration: underline; }
+
+/* B2: campaign card */
+.check-row { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 14px; }
+.check-row input { width: auto; }
+.camp-card { padding: 8px 4px 4px; }
+.camp-stats { display: flex; flex-wrap: wrap; gap: 28px; margin-bottom: 12px; }
+.week-chart { display: flex; align-items: flex-end; gap: 6px; height: 72px; margin-top: 4px; }
+.week-col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-width: 30px; }
+.week-bar { width: 18px; background: var(--accent); border-radius: 2px; }
+.week-n { font-size: 11px; color: var(--muted, #666); }
+.week-d { font-size: 11px; color: var(--muted, #666); margin-top: 2px; }
+.lead-edit { padding: 6px 0; }
+
+/* modal opened from inside a table cell: keep normal text flow */
+.modal { text-align: left; white-space: normal; }
+.edit-card { margin-top: 12px; }

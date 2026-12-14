@@ -19,7 +19,7 @@ import hashlib
 import tempfile
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pymysql
 from dotenv import load_dotenv
@@ -2393,6 +2393,187 @@ def remote_agents(ctx: dict = Depends(require_ctx)):
             "chart": [{"date": d, "calls": cs.get(d, 0)} for d in days],
         })
     return {"count": len(out), "days": days, "agents": out}
+
+
+# ---------------------------------------------------------------------------
+# B2: list on/off, lead edit, campaign card
+# ---------------------------------------------------------------------------
+class ListActiveIn(BaseModel):
+    active: str  # "Y" or "N"
+
+
+@app.post("/api/lists/{list_id}/active")
+def set_list_active(list_id: str, body: ListActiveIn, request: Request,
+                    ctx: dict = Depends(require_ctx)):
+    list_id = re.sub(r"\D", "", list_id)
+    lst = get_list(list_id)
+    if not lst:
+        raise HTTPException(status_code=404, detail="This list was not found.")
+    if not can_see_campaign(ctx, lst["campaign_id"]):
+        raise HTTPException(status_code=403, detail="This list is not part of your account.")
+    new = (body.active or "").upper()
+    if new not in ("Y", "N"):
+        raise HTTPException(status_code=400, detail="Choose on or off.")
+    if ctx["role"] != "owner" and all_campaign_settings().get(lst["campaign_id"], {}).get("locked"):
+        raise HTTPException(status_code=403,
+                            detail="This campaign is locked by the owner, so its lists cannot be changed.")
+    old = lst["active"]
+    if old != new:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE vicidial_lists SET active=%s WHERE list_id=%s", (new, list_id))
+        finally:
+            conn.close()
+        log_change(ctx["user"], "lists", "toggle", f"list={list_id}", old=old, new=new, request=request)
+    return {"list_id": int(list_id), "active": new, "old": old, "changed": old != new}
+
+
+LEAD_EDIT_LIMITS = {"first_name": 30, "last_name": 30}
+
+
+def lead_row(lead_id: int):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT lead_id, list_id, phone_number, first_name, last_name, status "
+                        "FROM vicidial_list WHERE lead_id=%s", (lead_id,))
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def lead_statuses(campaign_id: str):
+    """Statuses a lead may be set to: system + this campaign's selectable statuses."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status, status_name FROM vicidial_statuses WHERE selectable='Y' "
+                        "UNION SELECT status, status_name FROM vicidial_campaign_statuses "
+                        "WHERE campaign_id=%s AND selectable='Y' ORDER BY status", (campaign_id,))
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    # NEW is not selectable in VICIdial but is the normal "call again" state
+    if not any(r["status"] == "NEW" for r in rows):
+        rows.insert(0, {"status": "NEW", "status_name": "New lead (call again)"})
+    return rows
+
+
+def _lead_for_ctx(lead_id: int, ctx: dict):
+    lead = lead_row(lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="This lead was not found.")
+    lst = get_list(str(lead["list_id"]))
+    if not lst or not can_see_campaign(ctx, lst["campaign_id"]):
+        raise HTTPException(status_code=403, detail="This lead is not part of your account.")
+    return lead, lst
+
+
+@app.get("/api/leads/{lead_id}")
+def lead_get(lead_id: int, ctx: dict = Depends(require_ctx)):
+    lead, lst = _lead_for_ctx(lead_id, ctx)
+    return {**lead, "campaign_id": lst["campaign_id"], "statuses": lead_statuses(lst["campaign_id"])}
+
+
+class LeadEditIn(BaseModel):
+    first_name: str | None = None
+    last_name: str | None = None
+    phone_number: str | None = None
+    status: str | None = None
+
+
+@app.put("/api/leads/{lead_id}")
+def lead_edit(lead_id: int, body: LeadEditIn, request: Request, ctx: dict = Depends(require_ctx)):
+    """Edit name, phone or status with the same checks as adding a lead."""
+    lead, lst = _lead_for_ctx(lead_id, ctx)
+    changes = {}
+    for k, lim in LEAD_EDIT_LIMITS.items():
+        v = getattr(body, k)
+        if v is not None:
+            v = v.strip()
+            if len(v) > lim:
+                raise HTTPException(status_code=400, detail=f"{k.replace('_', ' ').capitalize()} can be at most {lim} letters.")
+            if v != (lead.get(k) or ""):
+                changes[k] = v
+    if body.phone_number is not None:
+        phone = clean_phone(body.phone_number)
+        if not phone:
+            raise HTTPException(status_code=400, detail="Enter a valid phone number (7-15 digits).")
+        if phone != lead["phone_number"]:
+            conn = get_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1 FROM vicidial_list WHERE list_id=%s AND phone_number=%s "
+                                "AND lead_id<>%s LIMIT 1", (lead["list_id"], phone, lead_id))
+                    dup = cur.fetchone()
+            finally:
+                conn.close()
+            if dup:
+                raise HTTPException(status_code=409, detail="This phone number is already in this list.")
+            _ui, use_camp = campaign_dnc_flags(lst["campaign_id"])
+            if dnc_matches(phone, lst["campaign_id"], str(use_camp).upper().startswith("Y")):
+                raise HTTPException(status_code=400, detail="This number is on the Do Not Call list.")
+            changes["phone_number"] = phone
+    if body.status is not None:
+        st = body.status.strip().upper()
+        if st != lead["status"]:
+            if st not in {r["status"] for r in lead_statuses(lst["campaign_id"])}:
+                raise HTTPException(status_code=400, detail="Choose a status from the list.")
+            changes["status"] = st
+    if not changes:
+        return {"ok": True, "changed": False, "lead": lead}
+    cols = ", ".join(f"{k}=%s" for k in changes)   # keys come only from the fixed set above
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"UPDATE vicidial_list SET {cols} WHERE lead_id=%s", (*changes.values(), lead_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "leads", "edit", f"lead={lead_id}",
+               old=", ".join(f"{k}={lead.get(k)}" for k in changes),
+               new=", ".join(f"{k}={v}" for k, v in changes.items()), request=request)
+    return {"ok": True, "changed": True, "lead": {**lead, **changes}}
+
+
+@app.get("/api/campaigns/{campaign_id}/card")
+def campaign_card(campaign_id: str, ctx: dict = Depends(require_ctx)):
+    if not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT campaign_id, campaign_name, active FROM vicidial_campaigns "
+                        "WHERE campaign_id=%s", (campaign_id,))
+            camp = cur.fetchone()
+            if not camp:
+                raise HTTPException(status_code=404, detail="This campaign was not found.")
+            last = None
+            for t in ("vicidial_log", "vicidial_closer_log"):
+                cur.execute(f"SELECT call_date FROM {t} WHERE campaign_id=%s "
+                            "ORDER BY call_date DESC LIMIT 1", (campaign_id,))
+                r = cur.fetchone()
+                if r and r["call_date"] and (last is None or r["call_date"] > last):
+                    last = r["call_date"]
+            per_day = {}
+            for t in ("vicidial_log", "vicidial_closer_log"):
+                cur.execute(f"SELECT DATE(call_date) AS d, COUNT(*) AS c FROM {t} "
+                            "WHERE campaign_id=%s AND call_date >= CURDATE() - INTERVAL 6 DAY "
+                            "GROUP BY DATE(call_date)", (campaign_id,))
+                for r in cur.fetchall():
+                    per_day[str(r["d"])] = per_day.get(str(r["d"]), 0) + int(r["c"])
+    finally:
+        conn.close()
+    today = datetime.now().date()
+    days = [(today - timedelta(days=i)) for i in range(6, -1, -1)]
+    chart = [{"date": str(d), "calls": per_day.get(str(d), 0)} for d in days]
+    lists = [{"list_id": l["list_id"], "list_name": l["list_name"], "active": l["active"],
+              "total_leads": l["total_leads"], "new_leads": l["new_leads"]}
+             for l in visible_lists(ctx) if l["campaign_id"] == campaign_id]
+    return {"campaign_id": camp["campaign_id"], "campaign_name": camp["campaign_name"],
+            "active": camp["active"],
+            "last_call": last.isoformat(sep=" ") if last else None,
+            "calls_today": chart[-1]["calls"], "chart": chart, "lists": lists}
 
 
 # serve the built React frontend (registered last so /api/* wins)

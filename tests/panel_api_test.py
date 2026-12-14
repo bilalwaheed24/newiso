@@ -67,6 +67,11 @@ def detail(b):
     return b.get("detail") if isinstance(b, dict) else b
 
 
+# ------------------------------------------------------------------ the web page itself
+pg = S("anon"); st, b, ct = pg.req("GET", "/")
+check("UI", "anyone", "the panel page (/) is served", st == 200 and "text/html" in ct, (st, ct))
+st, b, ct = pg.req("GET", "/campaigns"); check("UI", "anyone", "deep link /campaigns serves the app", st == 200 and "text/html" in ct, (st, ct))
+
 # ------------------------------------------------------------------ owner
 o = S("zz_test_admin")
 st, b, _ = o.login(); check("Login", "owner", "login works, role=owner", st == 200 and b.get("role") == "owner", (st, detail(b)))
@@ -205,6 +210,57 @@ st, b, _ = c.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "m
 st, b, _ = c.req("GET", "/api/reports/agents"); check("Reports", "client", "agent report loads", st == 200, (st, detail(b)))
 st, b, ct = c.req("GET", "/api/reports/export?campaign=1001"); check("Reports", "client", "export for another client's campaign refused/empty", st in (403, 404) or "1001" not in str(b)[200:], (st, ct))
 st, b, _ = c.req("GET", "/api/remote_agents"); check("Remote agents", "client", "remote agents loads (own only)", st == 200 and "1001" not in json.dumps(b), (st, str(b)[:80]))
+
+
+# ------------------------------------------------------------------ B2: lists on/off, lead edit, campaign card
+sql("update vicidial_lists set active='N' where list_id=99901")
+for who, sess in (("owner", o), ("client", c)):
+    st, b, _ = sess.req("POST", "/api/lists/99901/active", {"active": "Y"})
+    check("B2 Lists", who, "turn own list on (read back)", st == 200 and sql("select active from vicidial_lists where list_id=99901") == "Y", (st, detail(b)))
+    st, b, _ = sess.req("POST", "/api/lists/99901/active", {"active": "N"})
+    check("B2 Lists", who, "turn own list off (read back)", st == 200 and sql("select active from vicidial_lists where list_id=99901") == "N", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists/998/active", {"active": "Y"})
+check("B2 Lists", "client", "other client's list 998 refused", st == 403 and sql("select active from vicidial_lists where list_id=998") == "N", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists/99901/active", {"active": "maybe"}); check("B2 Lists", "client", "bad value refused", st == 400, (st, detail(b)))
+o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": True, "dial_min": 1, "dial_max": 2})
+st, b, _ = c.req("POST", "/api/lists/99901/active", {"active": "Y"}); check("B2 Lists", "client", "list of a locked campaign refused", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/lists/99901/active", {"active": "Y"}); check("B2 Lists", "owner", "owner can still change list of locked campaign", st == 200, (st, detail(b)))
+o.req("POST", "/api/lists/99901/active", {"active": "N"})
+o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": False, "dial_min": 1, "dial_max": 2})
+st, b, _ = o.req("GET", "/api/owner/change-log"); check("B2 Lists", "owner", "list changes are in the change log", "list=99901" in json.dumps(b), str(b)[:80])
+
+lead = sql("select lead_id from vicidial_list where list_id=99901 and phone_number='5550100005'")
+orig = sql(f"select concat_ws('|',phone_number,first_name,last_name,status) from vicidial_list where lead_id={lead}")
+st, b, _ = c.req("GET", f"/api/leads/{lead}")
+stat_opts = [x["status"] for x in b.get("statuses", [])] if st == 200 else []
+check("B2 Lead edit", "client", "open own lead with status choices", st == 200 and len(stat_opts) > 1, (st, stat_opts[:6]))
+if other_lead:
+    st, b, _ = c.req("GET", f"/api/leads/{other_lead}"); check("B2 Lead edit", "client", "open other client's lead refused", st == 403, (st, detail(b)))
+    st, b, _ = c.req("PUT", f"/api/leads/{other_lead}", {"first_name": "Hack"}); check("B2 Lead edit", "client", "edit other client's lead refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("PUT", f"/api/leads/{lead}", {"first_name": "Edited", "last_name": "Name"})
+check("B2 Lead edit", "client", "change name (read back)", st == 200 and sql(f"select concat(first_name,' ',last_name) from vicidial_list where lead_id={lead}") == "Edited Name", (st, detail(b)))
+st, b, _ = c.req("PUT", f"/api/leads/{lead}", {"phone_number": "12ab"}); check("B2 Lead edit", "client", "bad phone refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("PUT", f"/api/leads/{lead}", {"phone_number": "5550100002"}); check("B2 Lead edit", "client", "duplicate phone in same list refused", st == 409, (st, detail(b)))
+o.req("POST", "/api/dnc", {"scope": "global", "phone": "5550100777"})
+st, b, _ = c.req("PUT", f"/api/leads/{lead}", {"phone_number": "5550100777"}); check("B2 Lead edit", "client", "DNC phone refused", st == 400 and "Do Not Call" in str(detail(b)), (st, detail(b)))
+o.req("POST", "/api/dnc/remove", {"scope": "global", "phone": "5550100777"})
+st, b, _ = c.req("PUT", f"/api/leads/{lead}", {"status": "ZZZZZ"}); check("B2 Lead edit", "client", "unknown status refused", st == 400, (st, detail(b)))
+newst = next((x for x in stat_opts if x not in ("NEW", orig.split("|")[3])), None)
+st, b, _ = c.req("PUT", f"/api/leads/{lead}", {"status": newst}); check("B2 Lead edit", "client", f"status from the list ({newst}) saved", st == 200 and sql(f"select status from vicidial_list where lead_id={lead}") == newst, (st, detail(b)))
+st, b, _ = c.req("PUT", f"/api/leads/{lead}", {"phone_number": "(555) 010-0555"}); check("B2 Lead edit", "client", "new valid phone saved as digits", st == 200 and sql(f"select phone_number from vicidial_list where lead_id={lead}") == "5550100555", (st, detail(b)))
+st, b, _ = c.req("PUT", f"/api/leads/{lead}", {"first_name": "x" * 31}); check("B2 Lead edit", "client", "too-long name refused", st == 400, (st, detail(b)))
+st, b, _ = o.req("PUT", f"/api/leads/{lead}", {"last_name": "ByOwner"}); check("B2 Lead edit", "owner", "owner can edit the lead", st == 200, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/change-log"); check("B2 Lead edit", "owner", "lead edits are in the change log", f"lead={lead}" in json.dumps(b), str(b)[:80])
+p_, f_, l_, s_ = orig.split("|")
+sql(f"update vicidial_list set phone_number='{p_}', first_name='{f_}', last_name='{l_}', status='{s_}' where lead_id={lead}")
+
+st, b, _ = c.req("GET", "/api/campaigns/ZZTEST/card")
+ok = st == 200 and len(b.get("chart", [])) == 7 and any(str(l["list_id"]) == "99901" and l["total_leads"] >= 20 for l in b.get("lists", [])) and "calls_today" in b and "last_call" in b
+check("B2 Card", "client", "own campaign card: 7-day chart, lists with counts, last call, calls today", ok, (st, str(b)[:160]))
+st, b, _ = c.req("GET", "/api/campaigns/1001/card"); check("B2 Card", "client", "other client's campaign card refused", st == 403, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/campaigns/1001/card")
+check("B2 Card", "owner", "owner sees 1001 card (last call 2026-10-22)", st == 200 and str(b.get("last_call", "")).startswith("2026-10-22"), (st, b.get("last_call") if isinstance(b, dict) else b))
+st, b, _ = o.req("GET", "/api/campaigns/NOPE/card"); check("B2 Card", "owner", "unknown campaign gives 404", st == 404, (st, detail(b)))
 
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()

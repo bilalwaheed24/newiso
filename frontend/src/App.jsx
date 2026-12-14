@@ -131,12 +131,139 @@ function Switch({ on, disabled, busy, onChange, label }) {
   );
 }
 
+// ---- B2: list on/off switch (asks before turning a list off) ----
+function ListSwitch({ list, onChanged, onLogout, onError }) {
+  const [busy, setBusy] = useState(false);
+  const [ask, setAsk] = useState(false);
+  const apply = async (next) => {
+    setBusy(true);
+    try {
+      await api(`/api/lists/${list.list_id}/active`, { method: "POST", body: { active: next } });
+      onChanged && onChanged(list.list_id, next);
+    } catch (e) { if (e.status === 401) return onLogout(); onError && onError(e.message); }
+    finally { setBusy(false); }
+  };
+  const on = list.active === "Y";
+  return (
+    <>
+      <Switch on={on} busy={busy} onChange={() => (on ? setAsk(true) : apply("Y"))}
+        label={`Turn list ${list.list_name} ${on ? "off" : "on"}`} />
+      {ask && (
+        <ConfirmModal title="Turn this list off?"
+          message={`Leads in "${list.list_name}" will not be called while the list is off. You can turn it back on anytime.`}
+          confirmLabel="Turn list off" onCancel={() => setAsk(false)}
+          onConfirm={() => { setAsk(false); apply("N"); }} />
+      )}
+    </>
+  );
+}
+
+// ---- B2: campaign card (last call, calls today, 7-day chart, lists) ----
+function CampaignCard({ campaignId, onLogout }) {
+  const [card, setCard] = useState(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    api(`/api/campaigns/${encodeURIComponent(campaignId)}/card`).then(setCard)
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
+  }, [campaignId, onLogout]);
+  if (err) return <div className="error">{err}</div>;
+  if (!card) return <div className="muted">Loading…</div>;
+  const max = Math.max(1, ...card.chart.map((d) => d.calls));
+  const setListActive = (id, next) =>
+    setCard((c) => ({ ...c, lists: c.lists.map((l) => (l.list_id === id ? { ...l, active: next } : l)) }));
+  return (
+    <div className="camp-card">
+      <div className="camp-stats">
+        <div><div className="muted">Last call</div><b>{card.last_call || "No calls yet"}</b></div>
+        <div><div className="muted">Calls today</div><b>{card.calls_today}</b></div>
+        <div>
+          <div className="muted">Calls in the last 7 days</div>
+          <div className="week-chart">
+            {card.chart.map((d) => (
+              <div key={d.date} className="week-col" title={`${d.date}: ${d.calls} calls`}>
+                <span className="week-n">{d.calls}</span>
+                <span className="week-bar" style={{ height: `${Math.max(2, (d.calls / max) * 40)}px` }} />
+                <span className="week-d">{d.date.slice(5)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+      <h3 className="sub">Lists in this campaign</h3>
+      {card.lists.length === 0
+        ? <div className="muted">No lists yet. Add one with your account manager, then upload leads on the Leads screen.</div>
+        : (
+          <table className="mini">
+            <thead><tr><th>List</th><th className="num">Leads</th><th className="num">Not called yet</th><th style={{ textAlign: "right" }}>On / Off</th></tr></thead>
+            <tbody>
+              {card.lists.map((l) => (
+                <tr key={l.list_id}>
+                  <td>{l.list_id} · {l.list_name}</td>
+                  <td className="num">{l.total_leads}</td>
+                  <td className="num">{l.new_leads}</td>
+                  <td style={{ textAlign: "right" }}>
+                    <ListSwitch list={l} onLogout={onLogout} onError={setErr} onChanged={setListActive} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+    </div>
+  );
+}
+
+// ---- B2: edit one lead (name, phone, status) ----
+function LeadEdit({ lead, onSaved, onCancel, onLogout }) {
+  const [form, setForm] = useState(null);
+  const [statuses, setStatuses] = useState([]);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api(`/api/leads/${lead.lead_id}`).then((d) => {
+      setStatuses(d.statuses || []);
+      setForm({ first_name: d.first_name || "", last_name: d.last_name || "", phone_number: d.phone_number || "", status: d.status || "" });
+    }).catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
+  }, [lead.lead_id, onLogout]);
+  const save = async () => {
+    setBusy(true); setErr("");
+    try {
+      const r = await api(`/api/leads/${lead.lead_id}`, { method: "PUT", body: form });
+      onSaved(r.lead);
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  if (!form) return err ? <div className="error">{err}</div> : <div className="muted">Loading…</div>;
+  return (
+    <div className="lead-edit">
+      <div className="filters">
+        <div><label>First name</label><input maxLength={30} value={form.first_name} onChange={(e) => setForm({ ...form, first_name: e.target.value })} /></div>
+        <div><label>Last name</label><input maxLength={30} value={form.last_name} onChange={(e) => setForm({ ...form, last_name: e.target.value })} /></div>
+        <div><label>Phone number</label><input value={form.phone_number} onChange={(e) => setForm({ ...form, phone_number: e.target.value })} /></div>
+        <div><label>Status</label>
+          <select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
+            {!statuses.some((x) => x.status === form.status) && <option value={form.status}>{form.status} (current)</option>}
+            {statuses.map((x) => <option key={x.status} value={x.status}>{x.status} · {x.status_name}</option>)}
+          </select>
+        </div>
+      </div>
+      {err && <div className="error">{err}</div>}
+      <div className="modal-actions">
+        <button className="btn-ghost" onClick={onCancel}>Cancel</button>
+        <button className="btn-primary inline" disabled={busy} onClick={save}>{busy ? "Saving…" : "Save changes"}</button>
+      </div>
+    </div>
+  );
+}
+
 function Campaigns({ auth, onLogout }) {
   const isOwner = auth.role === "owner";
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState("");
   const [savingId, setSavingId] = useState(null);
   const [confirm, setConfirm] = useState(null);
+  const [onlyActive, setOnlyActive] = useState(false);
+  const [open, setOpen] = useState(null);
 
   const load = useCallback(async () => {
     setErr("");
@@ -184,17 +311,21 @@ function Campaigns({ auth, onLogout }) {
       <div className="card">
         {rows === null && <div className="muted">Loading…</div>}
         {err && <div className="error">{err}</div>}
-        {rows && rows.length === 0 && <div className="muted">No campaigns found.</div>}
+        {rows && rows.length === 0 && <div className="muted">No campaigns yet. Ask your account manager to set one up for you.</div>}
+        {rows && rows.length > 0 && (
+          <label className="check-row"><input type="checkbox" checked={onlyActive} onChange={(e) => setOnlyActive(e.target.checked)} /> Show only active campaigns</label>
+        )}
         {rows && rows.length > 0 && (
           <table>
             <thead><tr>
               <th>Campaign</th><th>ID</th><th>Status</th>
               <th className="num">Hopper</th><th className="num">Dial level</th>
-              <th style={{ textAlign: "right" }}>On / Off</th>
+              <th style={{ textAlign: "right" }}>On / Off</th><th></th>
             </tr></thead>
             <tbody>
-              {rows.map((c) => (
-                <tr key={c.campaign_id}>
+              {rows.filter((c) => !onlyActive || c.active === "Y").map((c) => (
+                <React.Fragment key={c.campaign_id}>
+                <tr>
                   <td>{c.campaign_name} {c.locked && <span title="Locked by owner">🔒</span>}</td>
                   <td className="muted">{c.campaign_id}</td>
                   <td><span className={`badge ${c.active === "Y" ? "on" : "off"}`}>
@@ -211,8 +342,17 @@ function Campaigns({ auth, onLogout }) {
                       onChange={() => onSwitch(c)}
                       label={`Turn campaign ${c.campaign_name} ${c.active === "Y" ? "off" : "on"}`} />
                   </td>
+                  <td><button className="btn-ghost" onClick={() => setOpen(open === c.campaign_id ? null : c.campaign_id)}>
+                    {open === c.campaign_id ? "Hide" : "Details"}</button></td>
                 </tr>
+                {open === c.campaign_id && (
+                  <tr><td colSpan={7}><CampaignCard campaignId={c.campaign_id} onLogout={onLogout} /></td></tr>
+                )}
+                </React.Fragment>
               ))}
+              {onlyActive && rows.every((c) => c.active !== "Y") && (
+                <tr><td colSpan={7} className="muted">No campaign is on right now.</td></tr>
+              )}
             </tbody>
           </table>
         )}
@@ -231,6 +371,7 @@ function LeadSearch({ onLogout }) {
   const [q, setQ] = useState("");
   const [data, setData] = useState(null);
   const [expanded, setExpanded] = useState(null);
+  const [editing, setEditing] = useState(null);
   const [history, setHistory] = useState({});
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
@@ -267,6 +408,13 @@ function LeadSearch({ onLogout }) {
         {busy ? "Searching…" : "Search"}
       </button>
       {err && <div className="error">{err}</div>}
+      {data && editing && data.rows.some((x) => x.lead_id === editing) && (
+        <div className="card edit-card">
+          <h3 className="sub">Edit lead {editing}</h3>
+          <LeadEdit key={editing} lead={data.rows.find((x) => x.lead_id === editing)} onLogout={onLogout} onCancel={() => setEditing(null)}
+            onSaved={(nl) => { setEditing(null); setData((d) => ({ ...d, rows: d.rows.map((x) => (x.lead_id === nl.lead_id ? { ...x, ...nl } : x)) })); }} />
+        </div>
+      )}
       {data && (
         <div className="table-scroll" style={{ marginTop: 12 }}>
           <table className="mini">
@@ -285,9 +433,11 @@ function LeadSearch({ onLogout }) {
                     <td>{r.status} <span className="muted">{r.status_name}</span></td>
                     <td className="num">{r.called_count}</td>
                     <td className="muted">{r.last_local_call_time || "—"}</td>
-                    <td><button className="btn-ghost" onClick={() => toggle(r)}>
-                      {expanded === r.lead_id ? "Hide" : "History"}</button></td>
+                    <td style={{ whiteSpace: "nowrap" }}><button className="btn-ghost" onClick={() => toggle(r)}>
+                      {expanded === r.lead_id ? "Hide" : "History"}</button>
+                      <button className="btn-ghost" onClick={() => setEditing(editing === r.lead_id ? null : r.lead_id)}>Edit</button></td>
                   </tr>
+
                   {expanded === r.lead_id && (
                     <tr><td colSpan={8}>
                       {!history[r.lead_id] ? <span className="muted">Loading…</span>
@@ -442,7 +592,7 @@ function Leads({ onLogout }) {
           <div className="table-scroll">
             <table className="mini">
               <thead><tr>
-                <th>List</th><th>Campaign</th><th>Active</th>
+                <th>List</th><th>Campaign</th><th>On / Off</th>
                 <th className="num">Total</th><th className="num">New</th><th>Last call</th>
               </tr></thead>
               <tbody>
@@ -454,8 +604,8 @@ function Leads({ onLogout }) {
                       {l.campaign_missing
                         ? <span title={l.warning}>⚠ {l.campaign_id} (missing)</span>
                         : <span>{l.campaign_name} ({l.campaign_id})</span>}</td>
-                    <td><span className={`badge ${l.active === "Y" ? "on" : "off"}`}>
-                      {l.active === "Y" ? "active" : "inactive"}</span></td>
+                    <td><ListSwitch list={l} onLogout={onLogout} onError={setErr}
+                      onChanged={(id, next) => setLists((ls) => ls.map((x) => (x.list_id === id ? { ...x, active: next } : x)))} /></td>
                     <td className="num">{l.total_leads}</td>
                     <td className="num">{l.new_leads}</td>
                     <td className="muted">{l.last_call_date || "—"}</td>

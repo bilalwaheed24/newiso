@@ -161,3 +161,8 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 --   LOGIN_LOCK_SECS=900    # lock duration (seconds)
 -- Session timeout is TOKEN_TTL = 8h (signed cookie exp). 403 denials + failed
 -- logins are recorded in change_log under area="security" (no secrets logged).
+
+-- B2 (2026-12-14): list on/off, lead edit, campaign statuses for the lead status picker
+-- GRANT SELECT, UPDATE (active) ON asterisk.vicidial_lists TO 'panel'@'localhost';
+-- GRANT UPDATE (first_name, last_name, phone_number, status) ON asterisk.vicidial_list TO 'panel'@'localhost';
+-- GRANT SELECT ON asterisk.vicidial_campaign_statuses TO 'panel'@'localhost';
