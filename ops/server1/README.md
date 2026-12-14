@@ -16,3 +16,4 @@ Live change log with backups: /root/before-changes/<date>/CHANGELOG.md on the se
 | logs/cleanup_logs.sh | /root/cleanup_logs.sh (A5: keep 30 days, no truncation) |
 | logs/logrotate-apache2 | /etc/logrotate.d/apache2 (A5: daily, 30 days) |
 | logs/logrotate-zz-idrak-asterisk | /etc/logrotate.d/zz-idrak-asterisk (A5) |
+| patches/agc-no-password-echo.diff | agc/functions.php + 28 agc/*.php: failed login no longer echoes password or SQL (S1/S2) |
