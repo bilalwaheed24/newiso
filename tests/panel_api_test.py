@@ -628,6 +628,12 @@ st, b, _ = c.req("POST", f"/api/remote_agents/{other}/lines", {"lines": 2}); che
 st, b, _ = o.req("GET", "/api/owner/change-log"); check("N3 Bots", "owner", "bot changes are in the change log", "bot=zz_bot1" in json.dumps(b), "")
 n3_cleanup()
 
+
+# ------------------------------------------------------------------ B4: getting started
+st, b, _ = c.req("GET", "/api/getting-started")
+check("B4 Start", "client", "getting started: 3 steps with done flags from real data", st == 200 and [x["key"] for x in b["steps"]] == ["leads", "agents", "campaign"] and b["steps"][1]["done"] is True, (st, str(b)[:160]))
+check("B4 Start", "client", "leads step not done while the only list is off", b["steps"][0]["done"] is False, b["steps"][0])
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

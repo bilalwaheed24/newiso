@@ -162,7 +162,7 @@ export function Realtime({ auth, onLogout }) {
       {/* campaign health strip */}
       <div className="card" style={{ marginTop: 14 }}>
         <h2 className="sub">Campaign health</h2>
-        {data && data.campaigns.length === 0 && <div className="muted">No campaigns.</div>}
+        {data && data.campaigns.length === 0 && <div className="muted">No campaigns yet.</div>}
         {data && data.campaigns.map((c) => (
           <div className="strip-row" key={c.campaign_id}>
             <div className="strip-main">
@@ -238,7 +238,7 @@ export function Realtime({ auth, onLogout }) {
                   <td className="num">{ag.inbound_today}</td>
                 </tr>
               ))}
-              {agents.length === 0 && <tr><td colSpan={6} className="muted">No agents logged in.</td></tr>}
+              {agents.length === 0 && <tr><td colSpan={6} className="muted">No agents are signed in right now.</td></tr>}
             </tbody>
           </table>
         </div>

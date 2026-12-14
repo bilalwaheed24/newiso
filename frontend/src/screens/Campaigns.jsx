@@ -202,6 +202,8 @@ function CampaignSummary({ campaignId, onLogout }) {
 export function CampaignCard({ campaignId, onLogout }) {
   const [card, setCard] = useState(null);
   const [err, setErr] = useState("");
+  const cardRef = React.useRef(null);
+  useEffect(() => { const sc = cardRef.current && cardRef.current.closest(".table-scroll"); if (sc) sc.scrollLeft = 0; }, [card]);
   useEffect(() => {
     api(`/api/campaigns/${encodeURIComponent(campaignId)}/card`).then(setCard)
       .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
@@ -212,7 +214,7 @@ export function CampaignCard({ campaignId, onLogout }) {
   const setListActive = (id, next) =>
     setCard((c) => ({ ...c, lists: c.lists.map((l) => (l.list_id === id ? { ...l, active: next } : l)) }));
   return (
-    <div className="camp-card">
+    <div className="camp-card" ref={cardRef}>
       <CampaignSettings campaignId={campaignId} onLogout={onLogout} />
       <div className="camp-stats">
         <div><div className="muted">Last call</div><b>{card.last_call || "No calls yet"}</b></div>
@@ -235,7 +237,7 @@ export function CampaignCard({ campaignId, onLogout }) {
       <RedialRules campaignId={campaignId} onLogout={onLogout} />
       <h3 className="sub">Lists in this campaign</h3>
       {card.lists.length === 0
-        ? <div className="muted">No lists yet. Add one with your account manager, then upload leads on the Leads screen.</div>
+        ? <div className="muted">No lists yet. Create one on the Leads screen, upload a CSV, then turn the list on.</div>
         : (
           <table className="mini">
             <thead><tr><th>List</th><th className="num">Leads</th><th className="num">Not called yet</th><th style={{ textAlign: "right" }}>On / Off</th></tr></thead>
@@ -305,7 +307,28 @@ function NewCampaign({ onLogout, onCreated, isOwner }) {
   );
 }
 
-export function Campaigns({ auth, onLogout }) {
+function GettingStarted({ onLogout, onGo }) {
+  const [d, setD] = useState(null);
+  const [hidden, setHidden] = useState(() => { try { return localStorage.getItem("gs_hidden") === "1"; } catch { return false; } });
+  useEffect(() => { if (!hidden) api("/api/getting-started").then(setD).catch((e) => { if (e.status === 401) onLogout(); }); }, [hidden, onLogout]);
+  if (hidden || !d || d.all_done) return null;
+  const hide = () => { try { localStorage.setItem("gs_hidden", "1"); } catch { /* ignore */ } setHidden(true); };
+  return (
+    <div className="card getting-started">
+      <div className="row-between"><h2 className="sub">Getting started</h2><button className="btn-ghost" onClick={hide}>Hide</button></div>
+      <ol>
+        {d.steps.map((st) => (
+          <li key={st.key} className={st.done ? "done" : ""}>
+            <span className="gs-mark">{st.done ? "✓" : "○"}</span> <b>{st.title}</b> <span className="muted">{st.text}</span>
+            {!st.done && onGo && st.go !== "campaigns" && <button className="btn-ghost" onClick={() => onGo(st.go)}>Go</button>}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+export function Campaigns({ auth, onLogout, onGo }) {
   const isOwner = auth.role === "owner";
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState("");
@@ -357,6 +380,7 @@ export function Campaigns({ auth, onLogout }) {
     <div>
       <h1 className="page-title">Campaigns</h1>
       <ChangeNote />
+      <GettingStarted onLogout={onLogout} onGo={onGo} />
       <div className="card">
         {rows === null && <div className="muted">Loading…</div>}
         {err && <div className="error">{err}</div>}
@@ -365,6 +389,7 @@ export function Campaigns({ auth, onLogout }) {
           <label className="check-row"><input type="checkbox" checked={onlyActive} onChange={(e) => setOnlyActive(e.target.checked)} /> Show only active campaigns</label>
         )}
         {rows && rows.length > 0 && (
+          <div className="table-scroll">
           <table>
             <thead><tr>
               <th>Campaign</th><th>ID</th><th>Status</th>
@@ -404,6 +429,7 @@ export function Campaigns({ auth, onLogout }) {
               )}
             </tbody>
           </table>
+          </div>
         )}
       </div>
       <NewCampaign onLogout={onLogout} onCreated={load} isOwner={isOwner} />

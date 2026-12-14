@@ -145,7 +145,7 @@ export function Users({ auth, onLogout }) {
                   </td>
                 </tr>
               ))}
-              {users && users.length === 0 && <tr><td colSpan={9} className="muted">No users.</td></tr>}
+              {users && users.length === 0 && <tr><td colSpan={9} className="muted">No agents yet. Add your first agent above.</td></tr>}
             </tbody>
           </table>
         </div>

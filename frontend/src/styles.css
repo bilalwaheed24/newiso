@@ -244,3 +244,23 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 /* N1 */
 .camp-summary { margin: 6px 0 14px; }
 .kv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 0 18px; }
+
+/* B4 getting started */
+.getting-started { margin-bottom: 14px; border-left: 4px solid var(--accent); }
+.getting-started ol { list-style: none; padding: 0; margin: 4px 0 0; }
+.getting-started li { margin: 6px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.getting-started li.done { opacity: .7; }
+.gs-mark { width: 18px; display: inline-block; text-align: center; }
+/* B4 phone: tables scroll, forms stack */
+@media (max-width: 600px) {
+  .filters { flex-direction: column; align-items: stretch; }
+  .filters > div { width: 100%; }
+  .modal-actions { flex-wrap: wrap; }
+  .kv .muted { min-width: 0; display: block; }
+  .page-title { font-size: 20px; }
+}
+/* phone: the campaign card opens inside the scrolling table; keep it at screen width */
+@media (max-width: 680px) {
+  .camp-card { position: sticky; left: 0; width: calc(100vw - 92px); box-sizing: border-box; }
+  .camp-card table.mini { display: block; overflow-x: auto; }
+}

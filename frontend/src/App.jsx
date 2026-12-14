@@ -55,7 +55,7 @@ function Shell({ auth, onLogout }) {
       </aside>
       <main className="content">
         <button className="menu-toggle" onClick={() => setMenuOpen((o) => !o)} aria-label="Menu">☰</button>
-        {view === "campaigns" && <Campaigns auth={auth} onLogout={onLogout} />}
+        {view === "campaigns" && <Campaigns auth={auth} onLogout={onLogout} onGo={go} />}
         {view === "realtime" && <Realtime auth={auth} onLogout={onLogout} />}
         {view === "inbound" && <Inbound onLogout={onLogout} />}
         {view === "calls" && <Calls onLogout={onLogout} />}

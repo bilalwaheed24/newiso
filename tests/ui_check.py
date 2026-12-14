@@ -12,7 +12,10 @@ tok = subprocess.run([f"{__import__('os').path.expanduser('~')}/server1-work/ui_
 assert tok, "no token"
 errs, out = [], []
 with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
-    ctx = p.chromium.launch_persistent_context(prof, channel="chrome", headless=True, viewport={"width": 1280, "height": 900})
+    mobile = "--mobile" in sys.argv
+    ctx = p.chromium.launch_persistent_context(prof, channel="chrome", headless=True,
+                                               viewport={"width": 390, "height": 844} if mobile else {"width": 1280, "height": 900},
+                                               is_mobile=mobile, has_touch=mobile)
     ctx.add_cookies([{"name": "panel_token", "value": tok, "domain": "localhost", "path": "/"}])
     pg = ctx.new_page()
     pg.on("pageerror", lambda e: errs.append(str(e)))
@@ -20,10 +23,19 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
     pg.goto("http://localhost:18080/", wait_until="commit", timeout=180000); pg.wait_for_selector(".sidebar nav button", timeout=180000)
     names = [b.inner_text().strip() for b in pg.query_selector_all(".sidebar nav button")]
     for n in names:
+        if mobile and "open" not in (pg.get_attribute(".sidebar", "class") or ""):
+            pg.click(".menu-toggle"); pg.wait_for_timeout(700)
         pg.click(f".sidebar nav button:text-is('{n}')"); pg.wait_for_timeout(1200)
         t = pg.query_selector(".page-title")
-        out.append(f"{n} -> {t.inner_text() if t else 'NO TITLE'}")
+        extra = ""
+        if mobile:
+            sw = pg.evaluate("document.documentElement.scrollWidth"); iw = pg.evaluate("window.innerWidth")
+            extra = f"  (page width {sw}px on a {iw}px screen{' - TOO WIDE' if sw > iw + 2 else ''})"
+            pg.screenshot(path=f"/tmp/claude-1000/s/808198392606/scratchpad/m_{n.replace(' ', '_')}.png")
+        out.append(f"{n} -> {t.inner_text() if t else 'NO TITLE'}{extra}")
     if True:  # always open a campaign card (it hides most components)
+        if mobile and "open" not in (pg.get_attribute(".sidebar", "class") or ""):
+            pg.click(".menu-toggle"); pg.wait_for_timeout(700)
         pg.click(".sidebar nav button:text-is('Campaigns')"); pg.wait_for_timeout(1000)
         b = pg.query_selector("button:text-is('Details')")
         if b: b.click(); pg.wait_for_timeout(2500)

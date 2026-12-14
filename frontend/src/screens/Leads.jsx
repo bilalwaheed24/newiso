@@ -119,7 +119,7 @@ export function LeadSearch({ onLogout }) {
                   {expanded === r.lead_id && (
                     <tr><td colSpan={8}>
                       {!history[r.lead_id] ? <span className="muted">Loading…</span>
-                        : history[r.lead_id].length === 0 ? <span className="muted">No calls yet.</span>
+                        : history[r.lead_id].length === 0 ? <span className="muted">No calls yet. Calls show here once a campaign is on and agents are working.</span>
                         : (
                           <table className="mini"><thead><tr>
                             <th>When</th><th>Type</th><th>Campaign</th><th>Outcome</th><th className="num">Sec</th><th>Agent</th>
@@ -367,7 +367,7 @@ export function Leads({ onLogout, auth }) {
                     <td><button className="btn-ghost" onClick={() => setAskReset(l)} title="Make every lead in this list callable again">Reset</button><button className="btn-ghost" onClick={() => copyList(l)} title="New list with the same settings, without leads">Copy</button><button className="btn-ghost" onClick={() => setAskArch(l)}>Archive</button></td>
                   </tr>
                 ))}
-                {lists.length === 0 && <tr><td colSpan={7} className="muted">No lists yet. Ask your account manager to add a list, then upload a CSV below.</td></tr>}
+                {lists.length === 0 && <tr><td colSpan={7} className="muted">No lists yet. Create one with New list below, then upload a CSV.</td></tr>}
               </tbody>
             </table>
           </div>

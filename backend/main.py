@@ -4495,6 +4495,42 @@ def bot_lines(ra_id: int, body: BotLinesIn, request: Request, ctx: dict = Depend
 
 
 
+# ---------------------------------------------------------------------------
+# B4: getting started (first steps for a new client)
+# ---------------------------------------------------------------------------
+@app.get("/api/getting-started")
+def getting_started(ctx: dict = Depends(require_ctx)):
+    lists = visible_lists(ctx)
+    leads = sum(l["total_leads"] for l in lists)
+    lists_on = sum(1 for l in lists if l["active"] == "Y")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if ctx["role"] == "owner":
+                cur.execute("SELECT COUNT(*) AS n FROM vicidial_users WHERE active='Y' AND user_level < %s", (CLIENT_MIN_LEVEL,))
+            else:
+                cur.execute("SELECT COUNT(*) AS n FROM vicidial_users WHERE active='Y' AND user_group=%s AND user_level < %s",
+                            (ctx["user_group"], CLIENT_MIN_LEVEL))
+            agents = int(cur.fetchone()["n"])
+    finally:
+        conn.close()
+    camps = list_campaigns(ctx)
+    on = sum(1 for c in camps if c["active"] == "Y" and not c.get("archived"))
+    steps = [
+        {"key": "leads", "title": "Add leads", "done": leads > 0 and lists_on > 0,
+         "text": (f"{leads} leads in {len(lists)} lists, {lists_on} list(s) on." if leads else "Upload a CSV file of phone numbers on the Leads screen, then turn the list on."),
+         "go": "leads"},
+        {"key": "agents", "title": "Check your agents", "done": agents > 0,
+         "text": (f"{agents} active agent(s)." if agents else "Add at least one agent on the Users screen. They choose their own password at the first sign-in."),
+         "go": "users"},
+        {"key": "campaign", "title": "Turn the campaign on", "done": on > 0,
+         "text": (f"{on} campaign(s) on." if on else "When leads and agents are ready, turn your campaign on with the switch below."),
+         "go": "campaigns"},
+    ]
+    return {"steps": steps, "all_done": all(x["done"] for x in steps)}
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)
