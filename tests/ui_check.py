@@ -23,7 +23,7 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
         pg.click(f".sidebar nav button:text-is('{n}')"); pg.wait_for_timeout(1200)
         t = pg.query_selector(".page-title")
         out.append(f"{n} -> {t.inner_text() if t else 'NO TITLE'}")
-    if "--details" in sys.argv:
+    if True:  # always open a campaign card (it hides most components)
         pg.click(".sidebar nav button:text-is('Campaigns')"); pg.wait_for_timeout(1000)
         b = pg.query_selector("button:text-is('Details')")
         if b: b.click(); pg.wait_for_timeout(2500)

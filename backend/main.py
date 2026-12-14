@@ -4259,6 +4259,67 @@ def campaign_set_script(campaign_id: str, body: ScriptAssignIn, request: Request
 
 
 
+# ---------------------------------------------------------------------------
+# N1: campaign read-only summary, hopper now, change history
+# ---------------------------------------------------------------------------
+RECORDING_WORDS = {"NEVER": "Off", "ONDEMAND": "Agents start it by hand", "ALLCALLS": "Every call is recorded",
+                   "ALLFORCE": "Every call is recorded (agents cannot stop it)"}
+
+
+@app.get("/api/campaigns/{campaign_id}/summary")
+def campaign_summary(campaign_id: str, ctx: dict = Depends(require_ctx)):
+    if not can_see_campaign(ctx, campaign_id) or (ctx["role"] != "owner" and campaign_id in archived_ids("campaign")):
+        raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT adaptive_dropped_percentage, drop_call_seconds, campaign_recording, scheduled_callbacks, "
+                        "wrapup_seconds, campaign_allow_inbound FROM vicidial_campaigns WHERE campaign_id=%s", (campaign_id,))
+            c = cur.fetchone()
+            if not c:
+                raise HTTPException(status_code=404, detail="This campaign was not found.")
+            cur.execute("SELECT COUNT(*) AS n FROM vicidial_hopper WHERE campaign_id=%s", (campaign_id,))
+            hopper = int(cur.fetchone()["n"])
+    finally:
+        conn.close()
+    wrap = int(c["wrapup_seconds"] or 0)
+    return {
+        "items": [
+            {"label": "Dropped-call limit", "value": f"{c['adaptive_dropped_percentage']}% of answered calls"},
+            {"label": "A call counts as dropped after", "value": f"{c['drop_call_seconds']} seconds without an agent"},
+            {"label": "Recording", "value": RECORDING_WORDS.get(c["campaign_recording"], c["campaign_recording"])},
+            {"label": "Callbacks", "value": "Agents can set callbacks" if c["scheduled_callbacks"] == "Y" else "Off"},
+            {"label": "Wrap-up time after each call", "value": f"{wrap} seconds" if wrap else "None (agents go straight to the next call)"},
+            {"label": "Inbound calls", "value": "Yes, this campaign also takes inbound calls" if c["campaign_allow_inbound"] == "Y" else "No"},
+        ],
+        "hopper_now": hopper,
+        "hopper_note": "Leads waiting to be dialed right now." if hopper else "No leads are waiting. Check that a list is on and has new leads, and that the campaign is on.",
+        "note": "Only the owner can change these settings.",
+    }
+
+
+@app.get("/api/campaigns/{campaign_id}/history")
+def campaign_history(campaign_id: str, ctx: dict = Depends(require_ctx), limit: int = 30):
+    if not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+    lists = [f"list={l['list_id']}" for l in visible_lists(ctx) if l["campaign_id"] == campaign_id]
+    targets = [campaign_id] + lists
+    ph = ",".join(["%s"] * len(targets))
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT changed_at, panel_user, area, action, target, old_value, new_value FROM change_log "
+                        "WHERE area NOT IN ('security','owner') AND (target IN (" + ph + ") OR target LIKE %s) "
+                        "ORDER BY id DESC LIMIT %s", (*targets, campaign_id + "/%", max(1, min(int(limit), 100))))
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    for r in rows:
+        r["changed_at"] = r["changed_at"].isoformat(sep=" ") if r["changed_at"] else None
+    return rows
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)

@@ -573,6 +573,15 @@ st, b, _ = c.req("POST", "/api/lists/99901/copy", {"list_name": "Over"}); check(
 st, b, _ = c.req("POST", "/api/lists/998/copy", {"list_name": "Steal"}); check("T4 Copy list", "client", "copy other client's list refused", st == 403, (st, detail(b)))
 t4_cleanup()
 
+
+# ------------------------------------------------------------------ N1: campaign summary, hopper, history
+st, b, _ = c.req("GET", "/api/campaigns/ZZTEST/summary")
+check("N1 Summary", "client", "read-only summary in words (drop limit, recording, callbacks, wrap-up) + hopper now", st == 200 and len(b.get("items", [])) >= 5 and "hopper_now" in b and "Recording" in json.dumps(b), (st, str(b)[:120]))
+check("N1 Summary", "client", "summary has no carrier/prefix/caller-ID values", not any(k in json.dumps(b) for k in ("dial_prefix", "campaign_cid", "carrier")), "")
+st, b, _ = c.req("GET", "/api/campaigns/1001/summary"); check("N1 Summary", "client", "other client's summary refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/campaigns/ZZTEST/history"); check("N1 History", "client", "change history for own campaign (and its lists)", st == 200 and len(b) > 0 and all(r["area"] not in ("security", "owner") for r in b), (st, str(b)[:120]))
+st, b, _ = c.req("GET", "/api/campaigns/1001/history"); check("N1 History", "client", "other client's history refused", st == 403, (st, detail(b)))
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

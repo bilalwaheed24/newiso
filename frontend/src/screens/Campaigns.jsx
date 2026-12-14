@@ -78,6 +78,7 @@ function RedialRules({ campaignId, onLogout }) {
 
 function CampaignSettings({ campaignId, onLogout }) {
   const [pg, setPg] = useState(null);
+  const [askArch, setAskArch] = useState(false);
   const [form, setForm] = useState(null);
   const [err, setErr] = useState("");
   const [msg, setMsg] = useState("");
@@ -104,7 +105,6 @@ function CampaignSettings({ campaignId, onLogout }) {
     } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
     finally { setBusy(false); }
   };
-  const [askArch, setAskArch] = useState(false);
   const archive = async () => {
     setBusy(true); setErr(""); setMsg("");
     try {
@@ -171,6 +171,34 @@ function CampaignSettings({ campaignId, onLogout }) {
   );
 }
 
+function CampaignSummary({ campaignId, onLogout }) {
+  const [sum, setSum] = useState(null);
+  const [hist, setHist] = useState(null);
+  const [showHist, setShowHist] = useState(false);
+  useEffect(() => {
+    api(`/api/campaigns/${encodeURIComponent(campaignId)}/summary`).then(setSum).catch((e) => { if (e.status === 401) onLogout(); });
+  }, [campaignId, onLogout]);
+  const loadHist = () => {
+    setShowHist((v) => !v);
+    if (!hist) api(`/api/campaigns/${encodeURIComponent(campaignId)}/history`).then(setHist).catch((e) => { if (e.status === 401) onLogout(); });
+  };
+  if (!sum) return null;
+  return (
+    <div className="camp-summary">
+      <h3 className="sub">Leads in the hopper now: {sum.hopper_now}</h3>
+      <div className="muted help">{sum.hopper_note}</div>
+      <h3 className="sub">Other settings</h3>
+      <div className="kv-grid">{sum.items.map((it) => <div key={it.label} className="kv"><span className="muted">{it.label}</span> {it.value}</div>)}</div>
+      <div className="muted help">{sum.note}</div>
+      <button className="btn-ghost" onClick={loadHist}>{showHist ? "Hide change history" : "Show change history"}</button>
+      {showHist && (!hist ? <div className="muted">Loading…</div> : hist.length === 0 ? <div className="muted">No changes made in the panel yet.</div> : (
+        <table className="mini"><thead><tr><th>When</th><th>Who</th><th>What</th><th>Before</th><th>After</th></tr></thead>
+          <tbody>{hist.map((h, i) => <tr key={i}><td className="muted">{h.changed_at}</td><td>{h.panel_user}</td><td>{h.area} {h.action} {h.target !== campaignId ? h.target : ""}</td><td className="muted">{h.old_value || "—"}</td><td>{h.new_value || "—"}</td></tr>)}</tbody>
+        </table>))}
+    </div>
+  );
+}
+
 export function CampaignCard({ campaignId, onLogout }) {
   const [card, setCard] = useState(null);
   const [err, setErr] = useState("");
@@ -203,6 +231,7 @@ export function CampaignCard({ campaignId, onLogout }) {
         </div>
       </div>
       <CallingHours campaignId={campaignId} onLogout={onLogout} />
+      <CampaignSummary campaignId={campaignId} onLogout={onLogout} />
       <RedialRules campaignId={campaignId} onLogout={onLogout} />
       <h3 className="sub">Lists in this campaign</h3>
       {card.lists.length === 0
