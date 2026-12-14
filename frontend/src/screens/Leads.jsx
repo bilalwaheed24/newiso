@@ -247,6 +247,13 @@ export function Leads({ onLogout, auth }) {
   const [lists, setLists] = useState(null);
   const [askReset, setAskReset] = useState(null);
   const [askArch, setAskArch] = useState(null);
+  const copyList = async (l) => {
+    const name = window.prompt(`Name for the copy of ${l.list_name}:`, `${l.list_name} copy`.slice(0, 30));
+    if (!name) return;
+    setErr(""); setResetMsg("");
+    try { const r = await api(`/api/lists/${l.list_id}/copy`, { method: "POST", body: { list_name: name } }); setResetMsg(`List ${r.list_id} "${r.list_name}" created. ${r.note}`); loadLists(); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  };
   const doArchive = async (l) => {
     setErr(""); setResetMsg("");
     try {
@@ -357,7 +364,7 @@ export function Leads({ onLogout, auth }) {
                     <td className="num">{l.total_leads}</td>
                     <td className="num">{l.new_leads}</td>
                     <td className="muted">{l.last_call_date || "—"}</td>
-                    <td><button className="btn-ghost" onClick={() => setAskReset(l)} title="Make every lead in this list callable again">Reset</button><button className="btn-ghost" onClick={() => setAskArch(l)}>Archive</button></td>
+                    <td><button className="btn-ghost" onClick={() => setAskReset(l)} title="Make every lead in this list callable again">Reset</button><button className="btn-ghost" onClick={() => copyList(l)} title="New list with the same settings, without leads">Copy</button><button className="btn-ghost" onClick={() => setAskArch(l)}>Archive</button></td>
                   </tr>
                 ))}
                 {lists.length === 0 && <tr><td colSpan={7} className="muted">No lists yet. Ask your account manager to add a list, then upload a CSV below.</td></tr>}

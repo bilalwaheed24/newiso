@@ -533,6 +533,46 @@ st, b, _ = o.req("GET", "/api/owner/archived"); check("T3 Archive", "owner", "ow
 st, b, _ = o.req("POST", "/api/owner/restore", {"kind": "campaign", "item_id": "ZZTEST"}); check("T3 Archive", "owner", "owner restores campaign (still off)", st == 200 and "ZZTEST" in json.dumps(c.req("GET", "/api/campaigns")[1]), (st, detail(b)))
 sql("update vicidial_campaigns set active='Y' where campaign_id='ZZTEST'")
 
+
+# ------------------------------------------------------------------ T4: copy list, scripts
+def t4_cleanup():
+    sql("update vicidial_campaigns set campaign_script='' where campaign_id='ZZTEST'")
+    sql("delete from vicidial_campaigns where campaign_id='ZZOTHC'"); sql("delete from vicidial_campaign_stats where campaign_id='ZZOTHC'")
+    sql("delete from vicidial_scripts where script_id in ('ZZSCR1','ZZSHR','ZZONLY') or script_id like 'ZZCLIE_S%' or script_id like 'OWN_S%'")
+    sql("delete from vicidial_lists where list_id between 990000 and 990009")
+    psql("delete from archived_items where kind='script' or item_id between '990000' and '990009'"); psql("delete from client_limits where user_group='ZZCLIENT'")
+t4_cleanup()
+sql("insert into vicidial_scripts (script_id,script_name,script_text,active,user_group) values ('ZZSCR1','ZZ client script','Hello',  'Y','ZZCLIENT'),('ZZSHR','ZZ shared script','Shared text','Y','---ALL---'),('ZZONLY','ZZ other only','Other','Y','---ALL---')")
+sql("update vicidial_campaigns set campaign_script='ZZSHR' where campaign_id='ZZTEST'")
+sql("insert into vicidial_campaigns (campaign_id,campaign_name,active,campaign_script,dial_method) values ('ZZOTHC','ZZ other client test','N','ZZSHR','MANUAL')")
+st, b, _ = c.req("GET", "/api/scripts"); m = {x["script_id"]: x for x in b.get("scripts", [])} if st == 200 else {}
+check("T4 Scripts", "client", "list: own script editable, shared script view-only", m.get("ZZSCR1", {}).get("editable") is True and m.get("ZZSHR", {}).get("editable") is False and m.get("ZZSHR", {}).get("shared_with_others") is True, (st, list(m)))
+check("T4 Scripts", "client", "script used only by another account is not listed", "ZZONLY" not in m, list(m))
+st, b, _ = c.req("GET", "/api/scripts/ZZONLY"); check("T4 Scripts", "client", "open other account's script refused", st == 403, (st, detail(b)))
+bad = '<script>alert(1)</script><b onclick="steal()">Hi --A--first_name--B--</b> <a href="javascript:evil()">x</a><iframe src="//x"></iframe>'
+st, b, _ = c.req("PUT", "/api/scripts/ZZSCR1", {"script_text": bad, "script_name": "ZZ client script v2"})
+saved = sql("select script_text from vicidial_scripts where script_id='ZZSCR1'")
+check("T4 Scripts", "client", "save strips script/iframe tags, on-handlers and javascript: links", st == 200 and b.get("cleaned") is True and "<script" not in saved.lower() and "onclick" not in saved.lower() and "javascript:" not in saved.lower() and "<iframe" not in saved.lower() and "--A--first_name--B--" in saved, (st, saved))
+st, b, _ = c.req("PUT", "/api/scripts/ZZSHR", {"script_text": "mine now"}); check("T4 Scripts", "client", "edit shared script refused", st == 403 and sql("select script_text from vicidial_scripts where script_id='ZZSHR'") == "Shared text", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/scripts/ZZSHR/copy", {"script_name": "ZZ my copy", "campaign_id": "ZZTEST"})
+cp = b.get("script_id") if isinstance(b, dict) else None
+check("T4 Scripts", "client", "copy shared script and use it on own campaign", st == 200 and sql(f"select user_group from vicidial_scripts where script_id='{cp}'") == "ZZCLIENT" and sql("select campaign_script from vicidial_campaigns where campaign_id='ZZTEST'") == cp, (st, detail(b)))
+check("T4 Scripts", "client", "the copy is editable", c.req("PUT", f"/api/scripts/{cp}", {"script_text": "My text --A--last_name--B--"})[0] == 200, "")
+st, b, _ = c.req("POST", "/api/scripts/ZZSHR/copy", {"script_name": "Steal", "campaign_id": "1001"}); check("T4 Scripts", "client", "copy onto other client's campaign refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/script", {"script_id": "ZZSCR1"}); check("T4 Scripts", "client", "use own script on own campaign", st == 200 and sql("select campaign_script from vicidial_campaigns where campaign_id='ZZTEST'") == "ZZSCR1", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/script", {"script_id": "ZZONLY"}); check("T4 Scripts", "client", "use other account's script refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/campaigns/1001/script", {"script_id": "ZZSCR1"}); check("T4 Scripts", "client", "set script on other client's campaign refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/archive", {"kind": "script", "item_id": cp}); check("T4 Scripts", "client", "archive own script: off and hidden", st == 200 and sql(f"select active from vicidial_scripts where script_id='{cp}'") == "N" and cp not in json.dumps(c.req("GET", "/api/scripts")[1]), (st, detail(b)))
+st, b, _ = c.req("POST", "/api/archive", {"kind": "script", "item_id": "ZZSHR"}); check("T4 Scripts", "client", "archive shared script refused", st == 403, (st, detail(b)))
+o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_lists": 2, "list_id_min": 990000, "list_id_max": 990009})
+sql("update vicidial_lists set list_description='fake 555 numbers for panel tests' where list_id=99901")
+st, b, _ = c.req("POST", "/api/lists/99901/copy", {"list_name": "ZZ copy of fake"})
+nl = b.get("list_id") if isinstance(b, dict) else None
+check("T4 Copy list", "client", "copy list: new number from range, settings copied, no leads, off", st == 200 and nl == 990000 and sql(f"select concat(campaign_id,'/',active,'/',list_description) from vicidial_lists where list_id={nl}") == "ZZTEST/N/fake 555 numbers for panel tests" and sql(f"select count(*) from vicidial_list where list_id={nl}") == "0", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists/99901/copy", {"list_name": "Over"}); check("T4 Copy list", "client", "copy above max lists refused", st == 409, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists/998/copy", {"list_name": "Steal"}); check("T4 Copy list", "client", "copy other client's list refused", st == 403, (st, detail(b)))
+t4_cleanup()
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

@@ -169,7 +169,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT ON $DB_NAME.vicidial_hopper TO 'panel'@'$H';
     GRANT SELECT, UPDATE (active) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT UPDATE (auto_dial_level, campaign_name, campaign_description, dial_statuses, lead_order) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
-    GRANT SELECT ON $DB_NAME.vicidial_scripts TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE (script_name, script_comments, script_text, active) ON $DB_NAME.vicidial_scripts TO 'panel'@'$H';
+    GRANT UPDATE (campaign_script) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE (allowed_campaigns) ON $DB_NAME.vicidial_user_groups TO 'panel'@'$H';
     GRANT INSERT ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT INSERT ON $DB_NAME.vicidial_campaign_stats TO 'panel'@'$H';

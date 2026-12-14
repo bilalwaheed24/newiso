@@ -189,3 +189,6 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 
 -- T1/T2 (2026-12-14): templates + new/copied campaigns
 -- CREATE TABLE client_panel.campaign_templates (...); GRANT INSERT ON vicidial_campaigns, vicidial_campaign_stats; SELECT, INSERT ON vicidial_campaign_statuses, vicidial_campaign_hotkeys; UPDATE (allowed_campaigns) ON vicidial_user_groups
+
+-- T4 (2026-12-14): copy list + scripts
+-- GRANT INSERT, UPDATE (script_name, script_comments, script_text, active) ON asterisk.vicidial_scripts; GRANT UPDATE (campaign_script) ON asterisk.vicidial_campaigns

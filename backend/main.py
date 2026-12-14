@@ -3396,21 +3396,8 @@ class NewListIn(BaseModel):
     list_id: int | None = None      # owner only
 
 
-@app.post("/api/lists")
-def list_create(body: NewListIn, request: Request, ctx: dict = Depends(require_ctx)):
-    _camp_change_allowed(ctx, body.campaign_id)
-    name = (body.list_name or "").strip()
-    if not (2 <= len(name) <= 30):
-        raise HTTPException(status_code=400, detail="The list name must be 2-30 characters.")
-    desc = (body.list_description or "").strip()[:255]
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM vicidial_campaigns WHERE campaign_id=%s", (body.campaign_id,))
-            if not cur.fetchone():
-                raise HTTPException(status_code=404, detail="This campaign was not found.")
-    finally:
-        conn.close()
+def _pick_list_id(ctx, body):
+    """Owner: the given number. Client: next free number in its range, within max lists."""
     if ctx["role"] == "owner":
         if not body.list_id or body.list_id < 1000:
             raise HTTPException(status_code=400, detail="Give a list number of 1000 or more.")
@@ -3434,6 +3421,25 @@ def list_create(body: NewListIn, request: Request, ctx: dict = Depends(require_c
         list_id = next((i for i in range(int(lim["list_id_min"]), int(lim["list_id_max"]) + 1) if i not in used), None)
         if list_id is None:
             raise HTTPException(status_code=409, detail="All list numbers for your account are used. Ask your account manager for more.")
+    return list_id
+
+
+@app.post("/api/lists")
+def list_create(body: NewListIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _camp_change_allowed(ctx, body.campaign_id)
+    name = (body.list_name or "").strip()
+    if not (2 <= len(name) <= 30):
+        raise HTTPException(status_code=400, detail="The list name must be 2-30 characters.")
+    desc = (body.list_description or "").strip()[:255]
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM vicidial_campaigns WHERE campaign_id=%s", (body.campaign_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="This campaign was not found.")
+    finally:
+        conn.close()
+    list_id = _pick_list_id(ctx, body)
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -3863,7 +3869,7 @@ def campaign_copy(campaign_id: str, body: NewCampaignIn, request: Request, ctx: 
 # ---------------------------------------------------------------------------
 # T3: "delete" = archive (off + hidden; owner can restore). Never a hard delete.
 # ---------------------------------------------------------------------------
-ARCHIVE_KINDS = {"campaign", "list", "pause_code", "template"}
+ARCHIVE_KINDS = {"campaign", "list", "pause_code", "template", "script"}
 
 
 def _archive_row(kind, item_id, user, data=None):
@@ -3930,6 +3936,19 @@ def archive_item(body: ArchiveIn, request: Request, ctx: dict = Depends(require_
         finally:
             conn.close()
         _archive_row(kind, iid, ctx["user"], data={k: (str(v) if v is not None else None) for k, v in full.items()})
+    elif kind == "script":
+        vis, ed = _script_access(ctx, iid)
+        if not vis:
+            raise HTTPException(status_code=403, detail="This script is not part of your account.")
+        if not ed:
+            raise HTTPException(status_code=403, detail="This script is also used by another account.")
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE vicidial_scripts SET active='N' WHERE script_id=%s", (iid,))
+        finally:
+            conn.close()
+        _archive_row(kind, iid, ctx["user"])
     elif kind == "template":
         if ctx["role"] != "owner":
             raise HTTPException(status_code=403, detail="Only the owner can archive templates.")
@@ -3989,6 +4008,254 @@ def owner_restore(body: ArchiveIn, request: Request, ctx: dict = Depends(require
         conn.close()
     log_change(ctx["user"], "archive", "restore", f"{body.kind}:{body.item_id}", new="restored (still off)", request=request)
     return {"ok": True, "note": "Restored. It stays off until it is turned on."}
+
+
+
+# ---------------------------------------------------------------------------
+# T4: copy list (settings only) and call scripts (view, edit with preview, copy, assign, archive)
+# ---------------------------------------------------------------------------
+class CopyListIn(BaseModel):
+    list_name: str
+
+
+@app.post("/api/lists/{list_id}/copy")
+def list_copy(list_id: str, body: CopyListIn, request: Request, ctx: dict = Depends(require_ctx)):
+    src = get_list(re.sub(r"\D", "", list_id))
+    if not src:
+        raise HTTPException(status_code=404, detail="This list was not found.")
+    _camp_change_allowed(ctx, src["campaign_id"])
+    name = (body.list_name or "").strip()
+    if not (2 <= len(name) <= 30):
+        raise HTTPException(status_code=400, detail="The list name must be 2-30 characters.")
+    nb = NewListIn(campaign_id=src["campaign_id"], list_name=name)
+    if ctx["role"] == "owner":
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT MAX(list_id) AS m FROM vicidial_lists")
+                nb.list_id = max(1000, int(cur.fetchone()["m"] or 0) + 1)
+        finally:
+            conn.close()
+    new_id = _pick_list_id(ctx, nb)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM vicidial_lists WHERE list_id=%s", (src["list_id"],))
+            row = dict(cur.fetchone())
+            for k in ("list_lastcalldate", "resets_today", "reset_time"):
+                row.pop(k, None)
+            row.update({"list_id": new_id, "list_name": name, "active": "N"})
+            row["list_changedate"] = datetime.now()
+            cols = list(row.keys())
+            cur.execute("INSERT INTO vicidial_lists (" + ",".join(f"`{c}`" for c in cols) + ") VALUES (" +
+                        ",".join(["%s"] * len(cols)) + ")", [row[c] for c in cols])
+    finally:
+        conn.close()
+    log_change(ctx["user"], "lists", "copy", f"list={new_id}", old=f"from={src['list_id']}", new="settings only, no leads", request=request)
+    return {"ok": True, "list_id": new_id, "list_name": name, "campaign_id": src["campaign_id"], "active": "N",
+            "copied_from": src["list_id"], "note": "Settings copied, no leads. The list is off."}
+
+
+SCRIPT_FIELDS = ["first_name", "last_name", "phone_number", "alt_phone", "address1", "city", "state",
+                 "postal_code", "email", "vendor_lead_code", "comments", "fullname"]
+
+
+def sanitize_script_html(text):
+    """Scripts are shown inside the agent screen: drop anything that can run code."""
+    t = text or ""
+    t = re.sub(r"(?is)<\s*(script|iframe|object|embed|frame|frameset|meta|link|base|form)\b.*?(>.*?<\s*/\s*\1\s*>|/?>)", "", t)
+    t = re.sub(r"(?is)<\s*/?\s*(script|iframe|object|embed|frame|frameset|meta|link|base|form)\b[^>]*>", "", t)
+    t = re.sub(r"(?is)\son\w+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", "", t)
+    t = re.sub(r"(?is)(href|src)\s*=\s*([\"']?)\s*(javascript|vbscript|data):[^\"'>\s]*\2", r"\1=\2#\2", t)
+    return t
+
+
+def _script_usage():
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT campaign_id, campaign_script FROM vicidial_campaigns WHERE campaign_script IS NOT NULL AND campaign_script<>''")
+            out = {}
+            for r in cur.fetchall():
+                out.setdefault(r["campaign_script"], set()).add(r["campaign_id"])
+            return out
+    finally:
+        conn.close()
+
+
+def _script_access(ctx, script_id, usage=None, row=None):
+    """(visible, editable) for this account."""
+    if ctx["role"] == "owner":
+        return True, True
+    usage = usage if usage is not None else _script_usage()
+    used = usage.get(script_id, set())
+    if row is None:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT user_group FROM vicidial_scripts WHERE script_id=%s", (script_id,))
+                row = cur.fetchone() or {}
+        finally:
+            conn.close()
+    mine = {c for c in used if can_see_campaign(ctx, c)}
+    own_group = row.get("user_group") == ctx["user_group"]
+    visible = bool(mine) or own_group
+    editable = visible and (used == mine) and (own_group or bool(used))
+    if script_id in archived_ids("script"):
+        return False, False
+    return visible, editable
+
+
+@app.get("/api/scripts")
+def scripts_list(ctx: dict = Depends(require_ctx)):
+    usage = _script_usage()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT script_id, script_name, script_comments, active, user_group FROM vicidial_scripts ORDER BY script_id")
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    out = []
+    arch = archived_ids("script")
+    for r in rows:
+        vis, ed = _script_access(ctx, r["script_id"], usage, r)
+        if not vis and not (ctx["role"] == "owner"):
+            continue
+        used = usage.get(r["script_id"], set())
+        out.append({"script_id": r["script_id"], "script_name": r["script_name"], "script_comments": r["script_comments"],
+                    "active": r["active"], "editable": ed, "archived": r["script_id"] in arch,
+                    "used_by": sorted(c for c in used if can_see_campaign(ctx, c)),
+                    "shared_with_others": any(not can_see_campaign(ctx, c) for c in used)})
+    return {"scripts": out, "fields": SCRIPT_FIELDS,
+            "field_help": "Insert a lead field with --A--field_name--B--, for example --A--first_name--B--."}
+
+
+@app.get("/api/scripts/{script_id}")
+def script_get(script_id: str, ctx: dict = Depends(require_ctx)):
+    vis, ed = _script_access(ctx, script_id)
+    if not vis:
+        raise HTTPException(status_code=403, detail="This script is not part of your account.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT script_id, script_name, script_comments, script_text, active FROM vicidial_scripts WHERE script_id=%s", (script_id,))
+            r = cur.fetchone()
+    finally:
+        conn.close()
+    if not r:
+        raise HTTPException(status_code=404, detail="This script was not found.")
+    return {**r, "editable": ed, "fields": SCRIPT_FIELDS}
+
+
+class ScriptIn(BaseModel):
+    script_name: str | None = None
+    script_comments: str | None = None
+    script_text: str | None = None
+
+
+@app.put("/api/scripts/{script_id}")
+def script_edit(script_id: str, body: ScriptIn, request: Request, ctx: dict = Depends(require_ctx)):
+    vis, ed = _script_access(ctx, script_id)
+    if not vis:
+        raise HTTPException(status_code=403, detail="This script is not part of your account.")
+    if not ed:
+        raise HTTPException(status_code=403, detail="This script is also used by another account. Make a copy and edit the copy.")
+    changes = {}
+    if body.script_name is not None:
+        v = body.script_name.strip()
+        if not (2 <= len(v) <= 50):
+            raise HTTPException(status_code=400, detail="The script name must be 2-50 characters.")
+        changes["script_name"] = v
+    if body.script_comments is not None:
+        changes["script_comments"] = body.script_comments.strip()[:255]
+    if body.script_text is not None:
+        if len(body.script_text) > 60000:
+            raise HTTPException(status_code=400, detail="The script text is too long.")
+        changes["script_text"] = sanitize_script_html(body.script_text)
+    if not changes:
+        return {"ok": True, "changed": False}
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE vicidial_scripts SET " + ", ".join(f"{k}=%s" for k in changes) + " WHERE script_id=%s",
+                        (*changes.values(), script_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "scripts", "edit", script_id, new=", ".join(changes.keys()), request=request)
+    return {"ok": True, "changed": True, "script_text": changes.get("script_text"),
+            "cleaned": body.script_text is not None and changes.get("script_text") != body.script_text}
+
+
+class ScriptCopyIn(BaseModel):
+    script_name: str
+    campaign_id: str | None = None
+
+
+def _next_script_id(user_group):
+    base = (re.sub(r"[^A-Z0-9]", "", (user_group or "OWN").upper())[:6] or "S") + "_S"
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            for n in range(1, 10000):
+                sid = f"{base}{n:03d}"[:20]
+                cur.execute("SELECT 1 FROM vicidial_scripts WHERE script_id=%s", (sid,))
+                if not cur.fetchone():
+                    return sid
+    finally:
+        conn.close()
+    raise HTTPException(status_code=409, detail="No free script ID is left.")
+
+
+@app.post("/api/scripts/{script_id}/copy")
+def script_copy(script_id: str, body: ScriptCopyIn, request: Request, ctx: dict = Depends(require_ctx)):
+    vis, _ed = _script_access(ctx, script_id)
+    if not vis:
+        raise HTTPException(status_code=403, detail="This script is not part of your account.")
+    name = (body.script_name or "").strip()
+    if not (2 <= len(name) <= 50):
+        raise HTTPException(status_code=400, detail="The script name must be 2-50 characters.")
+    if body.campaign_id:
+        _camp_change_allowed(ctx, body.campaign_id)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT script_text, script_comments, script_color FROM vicidial_scripts WHERE script_id=%s", (script_id,))
+            src = cur.fetchone()
+            if not src:
+                raise HTTPException(status_code=404, detail="This script was not found.")
+            sid = _next_script_id(ctx["user_group"] if ctx["role"] != "owner" else "OWN")
+            cur.execute("INSERT INTO vicidial_scripts (script_id, script_name, script_comments, script_text, active, user_group, script_color) "
+                        "VALUES (%s,%s,%s,%s,'Y',%s,%s)", (sid, name, src["script_comments"], sanitize_script_html(src["script_text"]),
+                                                          ctx["user_group"] if ctx["role"] != "owner" else "---ALL---", src["script_color"] or "white"))
+            if body.campaign_id:
+                cur.execute("UPDATE vicidial_campaigns SET campaign_script=%s WHERE campaign_id=%s", (sid, body.campaign_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "scripts", "copy", sid, old=f"from={script_id}", new=f"{name}{' -> ' + body.campaign_id if body.campaign_id else ''}", request=request)
+    return {"ok": True, "script_id": sid, "script_name": name, "assigned_to": body.campaign_id}
+
+
+class ScriptAssignIn(BaseModel):
+    script_id: str
+
+
+@app.post("/api/campaigns/{campaign_id}/script")
+def campaign_set_script(campaign_id: str, body: ScriptAssignIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _camp_change_allowed(ctx, campaign_id)
+    sid = (body.script_id or "").strip()
+    if sid:
+        vis, _ = _script_access(ctx, sid)
+        if not vis:
+            raise HTTPException(status_code=403, detail="This script is not part of your account.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE vicidial_campaigns SET campaign_script=%s WHERE campaign_id=%s", (sid, campaign_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "campaigns", "script", campaign_id, new=sid or "(none)", request=request)
+    return {"ok": True, "campaign_id": campaign_id, "script_id": sid}
 
 
 
