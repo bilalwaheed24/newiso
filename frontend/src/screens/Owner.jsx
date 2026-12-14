@@ -268,10 +268,11 @@ function ClientsCard({ onLogout, reloadKey }) {
     if (lo !== null) { hi = num(`Last list number for ${g.user_group}:`, l.list_id_max ?? (lo + 99)); if (hi === undefined) return; }
     const tp = window.prompt(`Templates ${g.user_group} may use, separated by spaces (blank = none):`, (l.allowed_templates || []).join(" "));
     if (tp === null) return;
+    const bl = num(`Most bot lines for ${g.user_group} (blank = client cannot change bots):`, l.max_bot_lines); if (bl === undefined) return;
     setErr("");
     try {
       await api(`/api/owner/clients/${encodeURIComponent(g.user_group)}/limits`, { method: "PUT",
-        body: { max_campaigns: mc, max_lists: ml, list_id_min: lo, list_id_max: hi, allowed_templates: tp.split(/\s+/).filter(Boolean) } });
+        body: { max_campaigns: mc, max_lists: ml, list_id_min: lo, list_id_max: hi, max_bot_lines: bl, allowed_templates: tp.split(/\s+/).filter(Boolean) } });
       load();
     } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
   };

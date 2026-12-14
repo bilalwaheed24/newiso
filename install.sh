@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS client_limits (
   user_group VARCHAR(40) NOT NULL PRIMARY KEY, max_campaigns INT DEFAULT NULL, max_lists INT DEFAULT NULL,
   list_id_min BIGINT DEFAULT NULL, list_id_max BIGINT DEFAULT NULL, allowed_templates VARCHAR(255) DEFAULT NULL,
   disabled TINYINT NOT NULL DEFAULT 0, updated_at DATETIME, updated_by VARCHAR(60));
+ALTER TABLE client_limits ADD COLUMN IF NOT EXISTS max_bot_lines INT DEFAULT NULL;
 CREATE TABLE IF NOT EXISTS archived_items (
   kind VARCHAR(20) NOT NULL, item_id VARCHAR(40) NOT NULL, archived_at DATETIME NOT NULL,
   archived_by VARCHAR(60) NOT NULL, data TEXT NULL, PRIMARY KEY (kind, item_id));
@@ -189,7 +190,7 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT ON $DB_NAME.vicidial_statuses TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE, DELETE ON $DB_NAME.vicidial_pause_codes TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_call_times TO 'panel'@'$H';
-    GRANT SELECT ON $DB_NAME.vicidial_remote_agents TO 'panel'@'$H';
+    GRANT SELECT, UPDATE (status, number_of_lines) ON $DB_NAME.vicidial_remote_agents TO 'panel'@'$H';
     GRANT SELECT (group_id, group_name, active, call_time_id, after_hours_action) ON $DB_NAME.vicidial_inbound_groups TO 'panel'@'$H';
     GRANT SELECT (did_pattern, did_description, did_active, did_route, group_id, record_call) ON $DB_NAME.vicidial_inbound_dids TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_agent_log TO 'panel'@'$H';

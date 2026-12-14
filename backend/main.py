@@ -2369,7 +2369,7 @@ def remote_agents(ctx: dict = Depends(require_ctx)):
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT user_start, number_of_lines, campaign_id, status, "
+                "SELECT remote_agent_id, user_start, number_of_lines, campaign_id, status, "
                 "closer_campaigns FROM vicidial_remote_agents WHERE 1=1" + cf +
                 " ORDER BY user_start", cp)
             agents = cur.fetchall()
@@ -2396,6 +2396,7 @@ def remote_agents(ctx: dict = Depends(require_ctx)):
     for a in agents:
         cs = series.get(a["campaign_id"], {})
         out.append({
+            "id": a["remote_agent_id"],
             "user": a["user_start"],
             "lines": a["number_of_lines"],
             "status": a["status"],
@@ -2404,7 +2405,10 @@ def remote_agents(ctx: dict = Depends(require_ctx)):
             "in_groups": a.get("closer_campaigns") or "",
             "chart": [{"date": d, "calls": cs.get(d, 0)} for d in days],
         })
-    return {"count": len(out), "days": days, "agents": out}
+    lim = None if ctx["role"] == "owner" else client_limits(ctx["user_group"]).get("max_bot_lines")
+    return {"count": len(out), "days": days, "agents": out, "max_bot_lines": lim,
+            "can_change": ctx["role"] == "owner" or lim is not None,
+            "note": None if ctx["role"] == "owner" or lim is not None else "The owner has not allowed bot changes for your account yet."}
 
 
 # ---------------------------------------------------------------------------
@@ -3264,12 +3268,12 @@ def client_limits(user_group):
     finally:
         conn.close()
     lim = {"max_campaigns": None, "max_lists": None, "list_id_min": None, "list_id_max": None,
-           "allowed_templates": [], "disabled": False}
+           "allowed_templates": [], "disabled": False, "max_bot_lines": None}
     if r:
         lim.update({"max_campaigns": r["max_campaigns"], "max_lists": r["max_lists"],
                     "list_id_min": r["list_id_min"], "list_id_max": r["list_id_max"],
                     "allowed_templates": (r["allowed_templates"] or "").split(),
-                    "disabled": bool(r["disabled"])})
+                    "disabled": bool(r["disabled"]), "max_bot_lines": r.get("max_bot_lines")})
     lim["max_agents"] = get_group_limit(user_group)
     return lim
 
@@ -3341,6 +3345,7 @@ def owner_clients(ctx: dict = Depends(require_ctx)):
 
 
 class ClientLimitsIn(BaseModel):
+    max_bot_lines: int | None = None
     max_campaigns: int | None = None
     max_lists: int | None = None
     list_id_min: int | None = None
@@ -3352,7 +3357,7 @@ class ClientLimitsIn(BaseModel):
 def owner_set_client_limits(user_group: str, body: ClientLimitsIn, request: Request, ctx: dict = Depends(require_ctx)):
     if ctx["role"] != "owner":
         raise HTTPException(status_code=403, detail="Only the owner can change this.")
-    for k in ("max_campaigns", "max_lists"):
+    for k in ("max_campaigns", "max_lists", "max_bot_lines"):
         v = getattr(body, k)
         if v is not None and not (0 <= v <= 1000):
             raise HTTPException(status_code=400, detail=f"{k.replace('_', ' ')} must be 0-1000.")
@@ -3377,11 +3382,12 @@ def owner_set_client_limits(user_group: str, body: ClientLimitsIn, request: Requ
     try:
         with conn.cursor() as cur:
             cur.execute("INSERT INTO client_limits (user_group, max_campaigns, max_lists, list_id_min, list_id_max, "
-                        "allowed_templates, updated_at, updated_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                        "allowed_templates, max_bot_lines, updated_at, updated_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                         "ON DUPLICATE KEY UPDATE max_campaigns=VALUES(max_campaigns), max_lists=VALUES(max_lists), "
                         "list_id_min=VALUES(list_id_min), list_id_max=VALUES(list_id_max), "
-                        "allowed_templates=VALUES(allowed_templates), updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
-                        (user_group, body.max_campaigns, body.max_lists, lo, hi, tpl or None, datetime.now(), ctx["user"]))
+                        "allowed_templates=VALUES(allowed_templates), max_bot_lines=VALUES(max_bot_lines), "
+                        "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
+                        (user_group, body.max_campaigns, body.max_lists, lo, hi, tpl or None, body.max_bot_lines, datetime.now(), ctx["user"]))
     finally:
         conn.close()
     log_change(ctx["user"], "owner", "client_limits", user_group,
@@ -4407,6 +4413,85 @@ def inbound_overview(ctx: dict = Depends(require_ctx)):
                 "recorded": {"Y": "Yes", "N": "No", "Y_QUEUESTOP": "Yes, until answered"}.get(d["record_call"], d["record_call"])}
                for d in dids]
     return {"queues": queues, "numbers": numbers, "note": "Only the owner can change queues and numbers."}
+
+
+
+# ---------------------------------------------------------------------------
+# N3: client turns its bots (remote agents) on/off and sets lines within the owner limit
+# ---------------------------------------------------------------------------
+def _remote_agent(ra_id):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT remote_agent_id, user_start, number_of_lines, campaign_id, status FROM vicidial_remote_agents "
+                        "WHERE remote_agent_id=%s", (ra_id,))
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def _active_bot_lines(ctx, exclude_id=None):
+    cf, cp = campaign_sql(ctx, "campaign_id")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COALESCE(SUM(number_of_lines),0) AS n FROM vicidial_remote_agents WHERE status='ACTIVE' "
+                        "AND remote_agent_id<>%s" + cf, [exclude_id or 0, *cp])
+            return int(cur.fetchone()["n"])
+    finally:
+        conn.close()
+
+
+def _bot_guard(ctx, ra_id):
+    ra = _remote_agent(ra_id)
+    if not ra or not can_see_campaign(ctx, ra["campaign_id"] or ""):
+        raise HTTPException(status_code=403, detail="This bot is not part of your account.")
+    _camp_change_allowed(ctx, ra["campaign_id"])
+    lim = None if ctx["role"] == "owner" else client_limits(ctx["user_group"]).get("max_bot_lines")
+    if ctx["role"] != "owner" and lim is None:
+        raise HTTPException(status_code=403, detail="The owner has not allowed bot changes for your account yet.")
+    return ra, lim
+
+
+def _set_bot(ra_id, **cols):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE vicidial_remote_agents SET " + ", ".join(f"{k}=%s" for k in cols) +
+                        " WHERE remote_agent_id=%s", (*cols.values(), ra_id))
+    finally:
+        conn.close()
+
+
+class BotStatusIn(BaseModel):
+    active: bool
+
+
+@app.post("/api/remote_agents/{ra_id}/status")
+def bot_status(ra_id: int, body: BotStatusIn, request: Request, ctx: dict = Depends(require_ctx)):
+    ra, lim = _bot_guard(ctx, ra_id)
+    new = "ACTIVE" if body.active else "INACTIVE"
+    if new == "ACTIVE" and lim is not None and _active_bot_lines(ctx, ra_id) + int(ra["number_of_lines"] or 0) > lim:
+        raise HTTPException(status_code=409, detail=f"Turning this bot on would use more than your {lim} bot lines. Lower its lines or turn another bot off first.")
+    _set_bot(ra_id, status=new)
+    log_change(ctx["user"], "remote_agents", "status", f"bot={ra['user_start']}", old=ra["status"], new=new, request=request)
+    return {"ok": True, "id": ra_id, "status": new, "note": "Changes go live within 30 seconds."}
+
+
+class BotLinesIn(BaseModel):
+    lines: int
+
+
+@app.post("/api/remote_agents/{ra_id}/lines")
+def bot_lines(ra_id: int, body: BotLinesIn, request: Request, ctx: dict = Depends(require_ctx)):
+    ra, lim = _bot_guard(ctx, ra_id)
+    if not (1 <= body.lines <= 100):
+        raise HTTPException(status_code=400, detail="Lines must be 1-100.")
+    if lim is not None and ra["status"] == "ACTIVE" and _active_bot_lines(ctx, ra_id) + body.lines > lim:
+        raise HTTPException(status_code=409, detail=f"That is more than your {lim} bot lines in total.")
+    _set_bot(ra_id, number_of_lines=body.lines)
+    log_change(ctx["user"], "remote_agents", "lines", f"bot={ra['user_start']}", old=ra["number_of_lines"], new=body.lines, request=request)
+    return {"ok": True, "id": ra_id, "lines": body.lines, "note": "Changes go live within 30 seconds."}
 
 
 

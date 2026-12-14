@@ -601,6 +601,33 @@ check("N2 Inbound", "client", "no server or carrier fields", not any(k in json.d
 st, b, _ = o.req("GET", "/api/inbound"); check("N2 Inbound", "owner", "owner sees all queues", st == 200 and {"ZZINQ", "localtransfer"} <= {x["group_id"] for x in b["queues"]}, (st, [x["group_id"] for x in b.get("queues", [])]))
 n2_cleanup()
 
+
+# ------------------------------------------------------------------ N3: bots on/off and lines within the owner limit
+def n3_cleanup():
+    sql("delete from vicidial_remote_agents where user_start in ('zz_bot1','zz_bot_other')")
+    o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {})
+    psql("delete from client_limits where user_group='ZZCLIENT'")
+n3_cleanup()
+sql("insert into vicidial_remote_agents (user_start,number_of_lines,server_ip,conf_exten,status,campaign_id) values ('zz_bot1',2,'95.217.114.112','0000','INACTIVE','ZZTEST'),('zz_bot_other',1,'95.217.114.112','0000','INACTIVE','1001')")
+bot = int(sql("select remote_agent_id from vicidial_remote_agents where user_start='zz_bot1'"))
+other = int(sql("select remote_agent_id from vicidial_remote_agents where user_start='zz_bot_other'"))
+st, b, _ = c.req("GET", "/api/remote_agents")
+check("N3 Bots", "client", "sees only own bot, no extension or server", st == 200 and [a["user"] for a in b["agents"]] == ["zz_bot1"] and "0000" not in json.dumps(b) and "server_ip" not in json.dumps(b), (st, str(b)[:120]))
+check("N3 Bots", "client", "without owner limit: read-only with a note", b.get("can_change") is False and b.get("note"), "")
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/status", {"active": True}); check("N3 Bots", "client", "without owner limit: change refused", st == 403, (st, detail(b)))
+o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_bot_lines": 3})
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/lines", {"lines": 5}); check("N3 Bots", "client", "lines can be set while off", st == 200 and sql(f"select number_of_lines from vicidial_remote_agents where remote_agent_id={bot}") == "5", (st, detail(b)))
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/status", {"active": True}); check("N3 Bots", "client", "turning on above the line limit (5 > 3) refused", st == 409 and sql(f"select status from vicidial_remote_agents where remote_agent_id={bot}") == "INACTIVE", (st, detail(b)))
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/lines", {"lines": 3}); check("N3 Bots", "client", "lines 3", st == 200, (st, detail(b)))
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/status", {"active": True}); check("N3 Bots", "client", "turn bot on within the limit", st == 200 and sql(f"select status from vicidial_remote_agents where remote_agent_id={bot}") == "ACTIVE", (st, detail(b)))
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/lines", {"lines": 4}); check("N3 Bots", "client", "raising lines of an active bot above the limit refused", st == 409, (st, detail(b)))
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/status", {"active": False}); check("N3 Bots", "client", "turn bot off", st == 200 and sql(f"select status from vicidial_remote_agents where remote_agent_id={bot}") == "INACTIVE", (st, detail(b)))
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/lines", {"lines": 0}); check("N3 Bots", "client", "0 lines refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("POST", f"/api/remote_agents/{other}/status", {"active": True}); check("N3 Bots", "client", "other client's bot refused", st == 403 and sql(f"select status from vicidial_remote_agents where remote_agent_id={other}") == "INACTIVE", (st, detail(b)))
+st, b, _ = c.req("POST", f"/api/remote_agents/{other}/lines", {"lines": 2}); check("N3 Bots", "client", "lines of other client's bot refused", st == 403, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/change-log"); check("N3 Bots", "owner", "bot changes are in the change log", "bot=zz_bot1" in json.dumps(b), "")
+n3_cleanup()
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

@@ -196,3 +196,6 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 -- N2 (2026-12-14): inbound queues + numbers (column grants only; no carrier/server columns)
 -- GRANT SELECT (group_id, group_name, active, call_time_id, after_hours_action) ON asterisk.vicidial_inbound_groups
 -- GRANT SELECT (did_pattern, did_description, did_active, did_route, group_id, record_call) ON asterisk.vicidial_inbound_dids
+
+-- N3 (2026-12-14): bots on/off + lines
+-- ALTER TABLE client_panel.client_limits ADD COLUMN max_bot_lines INT; GRANT UPDATE (status, number_of_lines) ON asterisk.vicidial_remote_agents
