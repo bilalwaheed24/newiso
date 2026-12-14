@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api } from "../api";
-import { ConfirmModal, DownloadBtn } from "../components/common";
+import { ConfirmModal, DownloadBtn, Switch } from "../components/common";
 
 export function Owner({ onLogout }) {
   const [clientsKey, setClientsKey] = useState(0);
@@ -119,6 +119,7 @@ export function Owner({ onLogout }) {
       <ClientsCard onLogout={onLogout} reloadKey={clientsKey} />
       <NewClientForm onLogout={onLogout} onCreated={() => setClientsKey((k) => k + 1)} />
       <TemplatesCard onLogout={onLogout} />
+      <CarriersCard onLogout={onLogout} />
       <ArchivedCard onLogout={onLogout} />
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
@@ -390,13 +391,13 @@ function TemplatesCard({ onLogout }) {
       <div className="muted" style={{ marginBottom: 8 }}>A template is a frozen copy of a campaign with all its dialing internals (carrier, dial prefix, caller ID, server, dial method). Clients only see the template name and can start campaigns from the templates you allow them.</div>
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
-      <table className="mini">
+      <div className="table-scroll"><table className="mini">
         <thead><tr><th>Template</th><th>Name</th><th>Made from</th><th>Made</th></tr></thead>
         <tbody>
           {(rows || []).map((t) => <tr key={t.template_id}><td>{t.template_id} <span className="muted">(campaign T{t.template_id})</span></td><td>{t.name}</td><td className="muted">{t.source_campaign_id}</td><td className="muted">{t.created_at} {t.created_by}</td></tr>)}
           {rows && rows.length === 0 && <tr><td colSpan={4} className="muted">No templates yet.</td></tr>}
         </tbody>
-      </table>
+      </table></div>
       <div className="filters" style={{ marginTop: 10 }}>
         <div><label>Template ID</label><input maxLength={7} value={f.template_id} onChange={(e) => setF({ ...f, template_id: e.target.value.toUpperCase() })} placeholder="OUTB" /></div>
         <div><label>Name clients see</label><input maxLength={40} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Outbound sales" /></div>
@@ -423,21 +424,209 @@ function ArchivedCard({ onLogout }) {
     try { const x = await api("/api/owner/restore", { method: "POST", body: { kind: r.kind, item_id: r.item_id } }); setMsg(`${r.kind} ${r.item_id}: ${x.note}`); load(); }
     catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
   };
-  const label = { campaign: "Campaign", list: "List", pause_code: "Pause reason", template: "Template" };
+  const label = { campaign: "Campaign", list: "List", pause_code: "Pause reason", template: "Template", carrier: "Carrier", script: "Script" };
   return (
     <div className="card" style={{ marginTop: 14 }}>
       <h2 className="sub">Archived</h2>
       <div className="muted" style={{ marginBottom: 8 }}>Clients never delete; they archive. Archived items are off and hidden but stay in reports. Restore brings them back, still off.</div>
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
-      <table className="mini">
+      <div className="table-scroll"><table className="mini">
         <thead><tr><th>What</th><th>ID</th><th>Archived</th><th>By</th><th></th></tr></thead>
         <tbody>
           {(rows || []).map((r) => <tr key={r.kind + r.item_id}><td>{label[r.kind] || r.kind}</td><td>{r.item_id}</td><td className="muted">{r.archived_at}</td><td className="muted">{r.archived_by}</td>
             <td><button className="btn-ghost" onClick={() => restore(r)}>Restore</button></td></tr>)}
           {rows && rows.length === 0 && <tr><td colSpan={5} className="muted">Nothing archived.</td></tr>}
         </tbody>
-      </table>
+      </table></div>
+    </div>
+  );
+}
+
+// ---- C1: carriers (owner only) ----
+const EMPTY_CARRIER = { carrier_id: "", carrier_name: "", carrier_description: "", host: "", port: 5060, auth: "ip",
+  username: "", secret: "", codecs: ["ulaw"], dtmf: "rfc2833", prefix: "", strip: "", add_digits: "", server_ip: "0.0.0.0" };
+
+function CarriersCard({ onLogout }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const [form, setForm] = useState(null);      // {mode: "new"|"edit", f}
+  const [health, setHealth] = useState(null);
+  const [view, setView] = useState(null);
+  const [ask, setAsk] = useState(null);        // {kind, c}
+  const fail = (e) => { if (e.status === 401) return onLogout(); setErr(e.message); };
+  const load = useCallback(() => { api("/api/owner/carriers").then(setData).catch(fail); }, [onLogout]); // eslint-disable-line
+  useEffect(() => { load(); }, [load]);
+
+  const setActive = async (c, on) => {
+    setErr(""); setMsg("");
+    try { const r = await api(`/api/owner/carriers/${encodeURIComponent(c.carrier_id)}/active`, { method: "POST", body: { active: on } });
+      setMsg(`${c.carrier_id} is ${on ? "on" : "off"}. ${r.note}`); load(); } catch (e) { fail(e); }
+  };
+  const archive = async (c) => {
+    setErr(""); setMsg("");
+    try { await api("/api/archive", { method: "POST", body: { kind: "carrier", item_id: c.carrier_id } }); setMsg(`${c.carrier_id} archived (off).`); load(); }
+    catch (e) { fail(e); }
+  };
+  const copy = async (c) => {
+    const id = window.prompt(`New carrier ID for the copy of ${c.carrier_id}:`, ""); if (!id) return;
+    const name = window.prompt("Name of the copy:", `${c.carrier_name || c.carrier_id} copy`); if (!name) return;
+    const prefix = window.prompt("Dial prefix for the copy (must not overlap other carriers):", ""); if (!prefix) return;
+    setErr(""); setMsg("");
+    try { await api(`/api/owner/carriers/${encodeURIComponent(c.carrier_id)}/copy`, { method: "POST", body: { carrier_id: id, carrier_name: name, prefix } });
+      setMsg(`Copy ${id} saved and OFF.`); load(); } catch (e) { fail(e); }
+  };
+  const openHealth = async (c) => {
+    setErr(""); setHealth({ carrier_id: c.carrier_id, loading: true });
+    try { setHealth(await api(`/api/owner/carriers/${encodeURIComponent(c.carrier_id)}/health`)); } catch (e) { setHealth(null); fail(e); }
+  };
+  const setApply = async (on) => {
+    setErr(""); setMsg("");
+    try { await api("/api/owner/carrier-apply", { method: "PUT", body: { on } }); load(); } catch (e) { fail(e); }
+  };
+  const edit = (c) => setForm({ mode: "edit", f: { ...EMPTY_CARRIER, ...c.form, secret: "", strip: c.form.strip,
+    carrier_id: c.carrier_id, carrier_name: c.carrier_name, carrier_description: c.carrier_description, server_ip: c.server_ip } });
+  const rows = (data?.carriers || []).filter((c) => !c.archived);
+  const mark = (ok) => (ok === true ? "✓" : ok === false ? "✗" : "–");
+
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">Carriers</h2>
+      <div className="muted" style={{ marginBottom: 8 }}>Clients never see carriers. Carriers made in VICIdial admin (such as the bot trunks) are shown read-only.
+        New and copied carriers start off.</div>
+      {data && (
+        <div className="check-row" style={{ marginBottom: 8 }}>
+          <input type="checkbox" checked={data.apply_on} onChange={(e) => (e.target.checked ? setAsk({ kind: "apply" }) : setApply(false))} />
+          {" "}Apply carrier changes right away <span className="muted">({data.apply_on ? "on: VICIdial rebuilds the Asterisk config after each change" : "off: changes go live at the next Asterisk config rebuild"})</span>
+        </div>
+      )}
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      {ask?.kind === "apply" && <ConfirmModal title="Apply carrier changes right away?"
+        message="After every carrier change, VICIdial rebuilds the whole Asterisk SIP config and reloads it. That also re-writes the bot trunks. Turn this on only after the bot team agrees."
+        confirmLabel="Turn on" onCancel={() => setAsk(null)} onConfirm={() => { setAsk(null); setApply(true); }} />}
+      {ask?.kind === "off" && <ConfirmModal title={`Turn off carrier ${ask.c.carrier_id}?`}
+        message="Calls that use its dial prefix will fail once Asterisk picks up the change."
+        confirmLabel="Turn off" onCancel={() => setAsk(null)} onConfirm={() => { const c = ask.c; setAsk(null); setActive(c, false); }} />}
+      {ask?.kind === "archive" && <ConfirmModal title={`Archive carrier ${ask.c.carrier_id}?`}
+        message="It is turned off and hidden. You can restore it from Archived (it stays off)."
+        confirmLabel="Archive" onCancel={() => setAsk(null)} onConfirm={() => { const c = ask.c; setAsk(null); archive(c); }} />}
+      <div className="table-scroll">
+        <table className="mini">
+          <thead><tr><th>Carrier</th><th>Trunks</th><th>Address</th><th>Prefix</th><th>On</th><th>In Asterisk</th><th></th></tr></thead>
+          <tbody>
+            {rows.map((c) => (
+              <tr key={c.carrier_id}>
+                <td>{c.carrier_name || c.carrier_id} <span className="muted">({c.carrier_id})</span>
+                  {!c.managed && <span className="badge off" style={{ marginLeft: 6 }}>read-only</span>}</td>
+                <td className="muted">{c.peers.join(" ")}</td>
+                <td className="muted">{c.hosts.join(" ")}</td>
+                <td>{c.prefixes.join(" ")}</td>
+                <td>{c.managed
+                  ? <Switch on={c.active} label={`Carrier ${c.carrier_id}`} onChange={() => (c.active ? setAsk({ kind: "off", c }) : setActive(c, true))} />
+                  : (c.active ? "on" : "off")}</td>
+                <td className="muted">{c.in_asterisk === null ? "?" : c.in_asterisk ? "loaded" : (c.active ? "waiting for rebuild" : "no")}</td>
+                <td className="actions">
+                  <button className="btn-ghost" onClick={() => openHealth(c)}>Health</button>
+                  <button className="btn-ghost" onClick={() => setView(view === c.carrier_id ? null : c.carrier_id)}>View</button>
+                  {c.managed && <button className="btn-ghost" onClick={() => edit(c)}>Edit</button>}
+                  {c.managed && <button className="btn-ghost" onClick={() => copy(c)}>Copy</button>}
+                  {c.managed && !c.active && <button className="btn-ghost" onClick={() => setAsk({ kind: "archive", c })}>Archive</button>}
+                </td>
+              </tr>
+            ))}
+            {data && rows.length === 0 && <tr><td colSpan={7} className="muted">No carriers yet.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      {view && (() => { const c = rows.find((x) => x.carrier_id === view); return c && (
+        <div style={{ marginTop: 10 }}>
+          <div className="muted">Trunk settings for {c.carrier_id} (passwords hidden)</div>
+          <pre className="code-box">{c.account_entry}{c.registration ? "\n\n" + c.registration : ""}</pre>
+          <div className="muted">Dial rule</div>
+          <pre className="code-box">{c.dialplan_entry}</pre>
+        </div>); })()}
+      {health && (
+        <div style={{ marginTop: 10 }}>
+          <h3 className="sub">Health check: {health.carrier_id}</h3>
+          {health.loading ? <div className="muted">Checking…</div> : (<>
+            <ul className="plain-list">{health.checks.map((k, i) => <li key={i}><b>{mark(k.ok)}</b> {k.text}</li>)}</ul>
+            <div className="table-scroll"><table className="mini">
+              <thead><tr><th>Period</th><th className="num">Calls</th><th className="num">Answered</th><th className="num">Answer %</th><th className="num">Could not connect</th></tr></thead>
+              <tbody>{[["last_hour", "Last hour"], ["last_24h", "Last 24 hours"], ["last_7d", "Last 7 days"]].map(([k, l]) => (
+                <tr key={k}><td>{l}</td><td className="num">{health.calls[k].calls}</td><td className="num">{health.calls[k].answered}</td>
+                  <td className="num">{health.calls[k].answer_pct ?? "—"}</td><td className="num">{health.calls[k].failed}</td></tr>))}</tbody>
+            </table></div>
+            {health.top_reasons_24h.length > 0 && <div className="muted" style={{ marginTop: 6 }}>Top hang-up reasons (24h): {health.top_reasons_24h.map((x) => `${x.code} ${x.reason} (${x.calls})`).join(", ")}</div>}
+            <div className="muted" style={{ marginTop: 6 }}>Last call: {health.last_call || "never"}. {health.note}</div>
+          </>)}
+          <button className="btn-ghost" onClick={() => setHealth(null)}>Close</button>
+        </div>
+      )}
+      {form
+        ? <CarrierForm mode={form.mode} initial={form.f} onLogout={onLogout} onCancel={() => setForm(null)}
+            onSaved={(note) => { setForm(null); setMsg(note); load(); }} />
+        : <button className="btn-primary inline" style={{ marginTop: 10 }} onClick={() => { setMsg(""); setForm({ mode: "new", f: EMPTY_CARRIER }); }}>Add carrier</button>}
+    </div>
+  );
+}
+
+function CarrierForm({ mode, initial, onLogout, onCancel, onSaved }) {
+  const [f, setF] = useState(initial);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+  const toggleCodec = (c) => setF((x) => ({ ...x, codecs: x.codecs.includes(c) ? x.codecs.filter((y) => y !== c) : [...x.codecs, c] }));
+  const strip = f.strip === "" ? f.prefix.length : Number(f.strip);
+  const example = f.prefix ? `${f.prefix}5551234567` : "";
+  const sent = example ? `${f.add_digits}${example.slice(strip)}` : "";
+  const save = async () => {
+    setBusy(true); setErr("");
+    const body = { ...f, port: Number(f.port), strip: f.strip === "" ? null : Number(f.strip) };
+    try {
+      const r = mode === "new"
+        ? await api("/api/owner/carriers", { method: "POST", body })
+        : await api(`/api/owner/carriers/${encodeURIComponent(f.carrier_id)}`, { method: "PUT", body });
+      onSaved(r.note);
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="card" style={{ marginTop: 10 }}>
+      <h3 className="sub">{mode === "new" ? "Add carrier" : `Edit carrier ${f.carrier_id}`}</h3>
+      <div className="muted" style={{ marginBottom: 6 }}>Step 1: who is the carrier</div>
+      <div className="filters">
+        {mode === "new" && <div><label>Carrier ID (also the trunk name)</label><input maxLength={15} value={f.carrier_id} onChange={set("carrier_id")} placeholder="AcmeTel1" /></div>}
+        <div style={{ flex: 1 }}><label>Name</label><input maxLength={50} value={f.carrier_name} onChange={set("carrier_name")} /></div>
+        <div style={{ flex: 1 }}><label>Notes</label><input maxLength={255} value={f.carrier_description} onChange={set("carrier_description")} /></div>
+      </div>
+      <div className="muted" style={{ marginBottom: 6 }}>Step 2: where to send calls</div>
+      <div className="filters">
+        <div style={{ flex: 1 }}><label>Carrier address (IP or host name)</label><input value={f.host} onChange={set("host")} placeholder="203.0.113.10" /></div>
+        <div><label>Port</label><input type="number" min="1" max="65535" value={f.port} onChange={set("port")} /></div>
+        <div><label>Sign-in</label>
+          <select value={f.auth} onChange={set("auth")}><option value="ip">By IP (carrier allows our server IP)</option><option value="register">Username and password</option></select></div>
+      </div>
+      {f.auth === "register" && (
+        <div className="filters">
+          <div><label>Username</label><input maxLength={64} value={f.username} onChange={set("username")} autoComplete="off" /></div>
+          <div><label>Password{mode === "edit" && f.has_secret ? " (blank = keep)" : ""}</label><input type="password" autoComplete="new-password" value={f.secret} onChange={set("secret")} /></div>
+        </div>)}
+      <div className="filters">
+        <div><label>Codecs</label><div>{["ulaw", "alaw", "g729", "gsm"].map((c) => <label key={c} className="check-row" style={{ marginRight: 10 }}><input type="checkbox" checked={f.codecs.includes(c)} onChange={() => toggleCodec(c)} /> {c}</label>)}</div></div>
+        <div><label>DTMF</label><select value={f.dtmf} onChange={set("dtmf")}><option>rfc2833</option><option>inband</option><option>info</option></select></div>
+      </div>
+      <div className="muted" style={{ marginBottom: 6 }}>Step 3: which calls use it</div>
+      <div className="filters">
+        <div><label>Dial prefix (campaigns dial this + number)</label><input maxLength={6} value={f.prefix} onChange={(e) => setF({ ...f, prefix: e.target.value.replace(/\D/g, "") })} placeholder="81" /></div>
+        <div><label>Digits to remove</label><input type="number" min="0" max={f.prefix.length || 6} value={f.strip} onChange={set("strip")} placeholder={String(f.prefix.length)} /></div>
+        <div><label>Digits to add (tech prefix)</label><input maxLength={10} value={f.add_digits} onChange={set("add_digits")} placeholder="optional" /></div>
+      </div>
+      {example && <div className="muted" style={{ marginBottom: 8 }}>Example: the dialer dials <b>{example}</b>, the carrier receives <b>{sent}</b>.</div>}
+      {err && <div className="error">{err}</div>}
+      <button className="btn-primary inline" disabled={busy || !f.carrier_name || !f.host || !f.prefix || (mode === "new" && !f.carrier_id)} onClick={save}>{mode === "new" ? "Save carrier (off)" : "Save changes"}</button>
+      <button className="btn-ghost" onClick={onCancel}>Cancel</button>
     </div>
   );
 }

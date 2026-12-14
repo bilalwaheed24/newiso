@@ -1,6 +1,6 @@
 #!/usr/bin/env python3.11
 """B1: test every client-panel API screen as owner and as client.
-Runs on the panel server against http://127.0.0.1:8080 with the zz_* test accounts.
+Runs on server1 against http://127.0.0.1:8080 with the zz_* test accounts.
 Passwords are read from /root/idrak-test/logins.txt and never printed.
 Everything it creates is removed at the end (leads, DNC rows, users, settings)."""
 import json, sys, uuid, subprocess, urllib.request, urllib.error, http.cookiejar
@@ -627,6 +627,61 @@ st, b, _ = c.req("POST", f"/api/remote_agents/{other}/status", {"active": True})
 st, b, _ = c.req("POST", f"/api/remote_agents/{other}/lines", {"lines": 2}); check("N3 Bots", "client", "lines of other client's bot refused", st == 403, (st, detail(b)))
 st, b, _ = o.req("GET", "/api/owner/change-log"); check("N3 Bots", "owner", "bot changes are in the change log", "bot=zz_bot1" in json.dumps(b), "")
 n3_cleanup()
+
+
+# ------------------------------------------------------------------ C1: owner carriers (bot trunks read-only, nothing reloaded)
+def c1_cleanup():
+    sql("delete from vicidial_server_carriers where carrier_id like 'zz_c%'")
+    psql("delete from carrier_meta where carrier_id like 'zz_c%'")
+    psql("delete from archived_items where kind='carrier' and item_id like 'zz_c%'")
+c1_cleanup()
+import secrets as _sec
+TSECRET = "Zz" + _sec.token_hex(8)
+bot_rows_before = sql("select md5(group_concat(concat_ws('|',carrier_id,active,account_entry,dialplan_entry,registration_string) order by carrier_id)) from vicidial_server_carriers where carrier_id in ('idrak99','idrakmanual')")
+rebuild_before = sql("select group_concat(rebuild_conf_files) from servers")
+psql("update panel_settings set svalue='0' where skey='carrier_apply'")
+C1 = {"carrier_name": "ZZ test carrier", "host": "192.0.2.10", "port": 5060, "auth": "ip", "codecs": ["ulaw"], "dtmf": "rfc2833", "prefix": "856942"}
+st, b, _ = c.req("GET", "/api/owner/carriers"); check("C1 Carriers", "client", "client cannot see carriers", st == 403, st)
+st, b, _ = c.req("POST", "/api/owner/carriers", dict(C1, carrier_id="zz_cx")); check("C1 Carriers", "client", "client cannot add a carrier", st == 403, st)
+st, b, _ = o.req("GET", "/api/owner/carriers")
+bots = {x["carrier_id"]: x for x in b.get("carriers", [])}
+check("C1 Carriers", "owner", "lists the bot trunk carriers as read-only", st == 200 and bots.get("idrak99", {}).get("managed") is False and bots.get("idrakmanual", {}).get("managed") is False, (st, list(bots)))
+check("C1 Carriers", "owner", "apply-right-away is off", b.get("apply_on") is False, b.get("apply_on"))
+st, b, _ = o.req("POST", "/api/owner/carriers", dict(C1, carrier_id="zz_c1", host="bad host!")); check("C1 Carriers", "owner", "bad host refused", st == 400, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers", dict(C1, carrier_id="zz_c1", prefix="9")); check("C1 Carriers", "owner", "prefix overlapping a bot carrier (99) refused", st == 409 and "idrak99" in detail(b), (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers", dict(C1, carrier_id="idrak99")); check("C1 Carriers", "owner", "existing carrier ID refused", st in (400, 409), (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers", dict(C1, carrier_id="Idrak_23")); check("C1 Carriers", "owner", "trunk name already in Asterisk refused", st == 409, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers", dict(C1, carrier_id="zz_c2", auth="register", username="zzuser")); check("C1 Carriers", "owner", "username sign-in without password refused", st == 400, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers", dict(C1, carrier_id="zz_c1"))
+check("C1 Carriers", "owner", "add carrier: saved and OFF", st == 200 and sql("select active from vicidial_server_carriers where carrier_id='zz_c1'") == "N", (st, detail(b)))
+ae = sql("select account_entry from vicidial_server_carriers where carrier_id='zz_c1'"); dp = sql("select dialplan_entry from vicidial_server_carriers where carrier_id='zz_c1'")
+check("C1 Carriers", "owner", "trunk entry and dial rule built from the form", "[zz_c1]" in ae and "host=192.0.2.10" in ae and "_856942X." in dp and "${EXTEN:6}@zz_c1" in dp, (ae[:80], dp[:120]))
+st, b, _ = o.req("POST", "/api/owner/carriers", dict(C1, carrier_id="zz_c2", prefix="856944", auth="register", username="zzuser", secret=TSECRET, add_digits="1122#", strip=6))
+check("C1 Carriers", "owner", "add carrier with username/password", st == 200, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/carriers")
+check("C1 Carriers", "owner", "password never returned (masked)", st == 200 and TSECRET not in json.dumps(b) and "secret=***" in json.dumps(b), "")
+st, b, _ = o.req("PUT", "/api/owner/carriers/zz_c2", dict(C1, prefix="856944", auth="register", username="zzuser", secret="", carrier_name="ZZ renamed"))
+check("C1 Carriers", "owner", "edit with blank password keeps the password", st == 200 and TSECRET in sql("select account_entry from vicidial_server_carriers where carrier_id='zz_c2'") and sql("select carrier_name from vicidial_server_carriers where carrier_id='zz_c2'") == "ZZ renamed", (st, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/change-log?area=carriers"); check("C1 Carriers", "owner", "changes logged, password not in the log", "zz_c2" in json.dumps(b) and TSECRET not in json.dumps(b), "")
+st, b, _ = o.req("PUT", "/api/owner/carriers/idrak99", dict(C1, prefix="856949")); check("C1 Carriers", "owner", "bot carrier cannot be edited", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers/idrakmanual/active", {"active": False}); check("C1 Carriers", "owner", "bot carrier cannot be turned off", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/archive", {"kind": "carrier", "item_id": "idrak99"}); check("C1 Carriers", "owner", "bot carrier cannot be archived", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers/zz_c1/copy", {"carrier_id": "zz_c3", "carrier_name": "ZZ copy", "prefix": "856942"}); check("C1 Carriers", "owner", "copy with the same prefix refused", st == 409, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers/zz_c1/copy", {"carrier_id": "zz_c3", "carrier_name": "ZZ copy", "prefix": "856943"})
+check("C1 Carriers", "owner", "copy carrier: new ID, new prefix, OFF", st == 200 and sql("select active from vicidial_server_carriers where carrier_id='zz_c3'") == "N" and "_856943X." in sql("select dialplan_entry from vicidial_server_carriers where carrier_id='zz_c3'") and "[zz_c3]" in sql("select account_entry from vicidial_server_carriers where carrier_id='zz_c3'"), (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers/zz_c1/active", {"active": True})
+check("C1 Carriers", "owner", "turn on: saved, note says Asterisk not reloaded", st == 200 and sql("select active from vicidial_server_carriers where carrier_id='zz_c1'") == "Y" and "not reloaded" in b.get("note", ""), (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers/zz_c1/active", {"active": False}); check("C1 Carriers", "owner", "turn off", st == 200 and sql("select active from vicidial_server_carriers where carrier_id='zz_c1'") == "N", (st, detail(b)))
+check("C1 Carriers", "owner", "no Asterisk config rebuild was requested", sql("select group_concat(rebuild_conf_files) from servers") == rebuild_before, rebuild_before)
+st, b, _ = o.req("GET", "/api/owner/carriers/zz_c1/health"); check("C1 Carriers", "owner", "health check of new carrier", st == 200 and len(b["checks"]) >= 4 and b["calls"]["last_7d"]["calls"] == 0, (st, str(b)[:160]))
+st, b, _ = o.req("GET", "/api/owner/carriers/idrak99/health"); check("C1 Carriers", "owner", "health check of bot carrier (read-only)", st == 200 and "last_7d" in b["calls"], (st, str(b)[:160]))
+st, b, _ = c.req("GET", "/api/owner/carriers/idrak99/health"); check("C1 Carriers", "client", "client cannot run a health check", st == 403, st)
+st, b, _ = o.req("POST", "/api/archive", {"kind": "carrier", "item_id": "zz_c1"}); check("C1 Carriers", "owner", "archive carrier", st == 200, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/carriers/zz_c1/active", {"active": True}); check("C1 Carriers", "owner", "archived carrier cannot be turned on", st == 409, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/restore", {"kind": "carrier", "item_id": "zz_c1"}); check("C1 Carriers", "owner", "restore carrier: stays off", st == 200 and sql("select active from vicidial_server_carriers where carrier_id='zz_c1'") == "N", (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/owner/carrier-apply", {"on": True}); check("C1 Carriers", "client", "client cannot change apply setting", st == 403, st)
+check("C1 Carriers", "owner", "bot trunk carriers unchanged", sql("select md5(group_concat(concat_ws('|',carrier_id,active,account_entry,dialplan_entry,registration_string) order by carrier_id)) from vicidial_server_carriers where carrier_id in ('idrak99','idrakmanual')") == bot_rows_before, "")
+c1_cleanup()
 
 
 # ------------------------------------------------------------------ B4: getting started

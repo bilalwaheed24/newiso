@@ -88,7 +88,7 @@ sudo ./uninstall.sh --remove-app    # also delete /opt/client-panel
 ```
 Never touches the VICIdial `asterisk` database, campaigns, leads or Asterisk config.
 
-## What clients can do (v0.7)
+## What clients can do (v0.8)
 Every screen shows only the client's own data; every rule below is checked on the server.
 
 | Screen | Client can | Limits / guard rails |
@@ -119,6 +119,24 @@ Carriers, dial prefixes, caller IDs, servers, remote-agent extensions and routin
 
 Users below level 7 (agents) can sign in to the panel only to set their own password.
 
+## Carriers (owner only)
+Owner area → **Carriers**:
+- **Add carrier**: a guided form (carrier ID = trunk name, address and port, sign-in by IP or username/password,
+  codecs, DTMF, dial prefix, digits to remove, digits to add). The panel writes the VICIdial carrier row (trunk entry
+  and dial rule) and shows an example of the number the carrier will receive. New carriers always start **off**.
+- Checks before saving: ID and trunk name not already used in Asterisk, dial prefix does not overlap any other
+  carrier, password rules. Passwords are never shown again, never logged and kept only in the VICIdial row.
+- **Edit**, **Copy** (new ID and new prefix, starts off), **on/off** (asks before off), **Archive** (off + hidden;
+  restore from Archived, still off).
+- **Health**: read-only checks (trunk entries, address, dial rule, prefix overlap, whether the trunk is loaded in
+  `sip-vicidial.conf`) plus calls, answered and could-not-connect for the last hour / 24 h / 7 days from
+  `vicidial_carrier_log`. Trunk registration status is not checked (that needs Asterisk/AMI, which the panel never touches).
+- Carriers made in VICIdial admin (on server1: `idrak99` and `idrakmanual`, the bot trunks) are **read-only** in the panel.
+- **Apply carrier changes right away** is off by default (`panel_settings.carrier_apply=0`). Off: the panel saves the
+  change but never asks Asterisk to reload; it goes live at the next config rebuild VICIdial does for any other reason.
+  On: after each change the panel sets `servers.rebuild_conf_files='Y'`, so VICIdial rebuilds and reloads the SIP
+  config within about a minute (this also re-writes the bot trunks). Turn it on only after the bot team agrees.
+
 ### Roles
 - **Owner** = user_level ≥ 9: sees everything, manages clients, limits, templates, locks, global DNC, archive.
 - **Client manager** = user_level 7–8, scoped to the group's allowed campaigns (`CLIENT_MIN_LEVEL`, default 7).
@@ -126,9 +144,10 @@ Users below level 7 (agents) can sign in to the panel only to set their own pass
 
 ## Tests
 - `tests/panel_api_test.py` (run on the panel server as root, uses the `zz_*` test accounts and fake data,
-  cleans up after itself): owner, client, agent and other-client checks for every screen (282 checks in v0.7).
+  cleans up after itself): owner, client, agent and other-client checks for every screen (313 checks in v0.8).
 - `tests/ui_check.py <user> [--mobile]` (laptop, through an SSH tunnel to port 8080): opens every screen in a
-  throw-away Chrome profile, reports JS errors; `--mobile` checks the 390 px phone layout.
+  throw-away Chrome profile, reports JS errors; `--mobile` checks the 390 px phone layout; `--carriers` (owner)
+  also opens a carrier health check, the trunk view and the Add carrier form without saving anything.
 
 ## Roll back
 - Code: `cd /opt/client-panel && git log --oneline` then `git checkout <previous-commit>` (or

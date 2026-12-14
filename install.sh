@@ -159,6 +159,12 @@ CREATE TABLE IF NOT EXISTS client_disable_log (
 CREATE TABLE IF NOT EXISTS campaign_templates (
   template_id VARCHAR(8) NOT NULL PRIMARY KEY, name VARCHAR(40) NOT NULL, source_campaign_id VARCHAR(8) NOT NULL,
   notes VARCHAR(255), created_at DATETIME, created_by VARCHAR(60));
+CREATE TABLE IF NOT EXISTS carrier_meta (
+  carrier_id VARCHAR(15) NOT NULL PRIMARY KEY, host VARCHAR(253) NOT NULL, port INT NOT NULL DEFAULT 5060,
+  auth VARCHAR(10) NOT NULL DEFAULT 'ip', username VARCHAR(64) NOT NULL DEFAULT '', codecs VARCHAR(40) NOT NULL DEFAULT 'ulaw',
+  dtmf VARCHAR(10) NOT NULL DEFAULT 'rfc2833', prefix VARCHAR(6) NOT NULL, strip TINYINT NOT NULL DEFAULT 0,
+  add_digits VARCHAR(10) NOT NULL DEFAULT '', created_at DATETIME, created_by VARCHAR(60), updated_at DATETIME, updated_by VARCHAR(60));
+INSERT IGNORE INTO panel_settings (skey,svalue,updated_at) VALUES ('carrier_apply','0',NOW());
 SQL
 
 # --- 4) Panel MySQL user (least privilege) ---
@@ -210,7 +216,12 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.client_limits TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.archived_items TO 'panel'@'$H';
     GRANT SELECT, INSERT, DELETE ON $PANEL_DB.client_disable_log TO 'panel'@'$H';
-    GRANT SELECT, INSERT ON $PANEL_DB.campaign_templates TO 'panel'@'$H';"
+    GRANT SELECT, INSERT ON $PANEL_DB.campaign_templates TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.carrier_meta TO 'panel'@'$H';
+    GRANT SELECT, INSERT ON $DB_NAME.vicidial_server_carriers TO 'panel'@'$H';
+    GRANT UPDATE (carrier_name, carrier_description, registration_string, account_entry, dialplan_entry, server_ip, active) ON $DB_NAME.vicidial_server_carriers TO 'panel'@'$H';
+    GRANT SELECT (call_date, channel, dialstatus, sip_hangup_cause, sip_hangup_reason) ON $DB_NAME.vicidial_carrier_log TO 'panel'@'$H';
+    GRANT SELECT (server_ip, active_asterisk_server), UPDATE (rebuild_conf_files) ON $DB_NAME.servers TO 'panel'@'$H';"
 done
 mysql -e "FLUSH PRIVILEGES;"
 

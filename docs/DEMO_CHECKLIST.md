@@ -1,4 +1,4 @@
-# Client portal demo checklist (v0.7)
+# Client portal demo checklist (v0.8)
 
 About 15 minutes. Use the test client so nothing real is touched: owner `zz_test_admin`,
 client manager `zz_client` (campaign ZZTEST: manual, dial prefix 0000, fake 555 numbers, no real calls).
@@ -21,7 +21,9 @@ client manager `zz_client` (campaign ZZTEST: manual, dial prefix 0000, fake 555 
 3. **Campaign templates**: save a template from a campaign, allow it for a client; as the client, start a
    campaign from it (starts off; refused above the campaign limit).
 4. **Archived**: archive a list as the client, restore it as the owner.
-5. **Change log**: every change above with who, what, before/after and the client IP.
+5. **Carriers**: open **Health** and **View** on a bot carrier (read-only, password hidden); **Add carrier** and show
+   the example number (do not save on a live server unless the bot team agreed).
+6. **Change log**: every change above with who, what, before/after and the client IP.
 
 ## Say this
 - Every limit is checked on the server, not only in the screen.

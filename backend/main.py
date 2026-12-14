@@ -3875,7 +3875,7 @@ def campaign_copy(campaign_id: str, body: NewCampaignIn, request: Request, ctx: 
 # ---------------------------------------------------------------------------
 # T3: "delete" = archive (off + hidden; owner can restore). Never a hard delete.
 # ---------------------------------------------------------------------------
-ARCHIVE_KINDS = {"campaign", "list", "pause_code", "template", "script"}
+ARCHIVE_KINDS = {"campaign", "list", "pause_code", "template", "script", "carrier"}
 
 
 def _archive_row(kind, item_id, user, data=None):
@@ -3961,6 +3961,18 @@ def archive_item(body: ArchiveIn, request: Request, ctx: dict = Depends(require_
         if not any(t["template_id"] == iid for t in templates_all()):
             raise HTTPException(status_code=404, detail="This template was not found.")
         _archive_row(kind, iid, ctx["user"])
+    elif kind == "carrier":
+        _owner_only(ctx)
+        row, _meta = _managed(iid)
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE vicidial_server_carriers SET active='N' WHERE carrier_id=%s", (iid,))
+        finally:
+            conn.close()
+        _archive_row(kind, iid, ctx["user"])
+        if row["active"] == "Y":
+            _carrier_apply(row["server_ip"], ctx["user"], request, iid)
     log_change(ctx["user"], "archive", kind, iid, new="archived", request=request)
     return {"ok": True, "kind": kind, "item_id": iid, "archived": True}
 
@@ -4529,6 +4541,460 @@ def getting_started(ctx: dict = Depends(require_ctx)):
     ]
     return {"steps": steps, "all_done": all(x["done"] for x in steps)}
 
+
+
+# ---------------------------------------------------------------------------
+# C1: owner carriers (guided add, edit, copy, on/off, archive, health check).
+# Owner only: carriers never appear in any client API.
+# Safety:
+#  - Only carriers made in the panel (row in carrier_meta) can be changed here.
+#    Carriers made in VICIdial admin (for example the bot trunks) are read-only.
+#  - New and copied carriers always start OFF.
+#  - The panel never reloads Asterisk by itself. It only asks VICIdial to rebuild
+#    the Asterisk config (servers.rebuild_conf_files='Y') when the owner has
+#    turned on the "carrier_apply" setting. With it off, changes are saved and
+#    Asterisk picks them up at the next config rebuild VICIdial does anyway.
+#  - Secrets are never returned, logged or stored outside the VICIdial row.
+# ---------------------------------------------------------------------------
+CARRIER_CODECS = ("ulaw", "alaw", "g729", "gsm")
+CARRIER_DTMF = ("rfc2833", "inband", "info")
+SIP_CONF = os.environ.get("SIP_CONF", "/etc/asterisk/sip-vicidial.conf")
+_SECRET_RE = re.compile(r"^(\s*(?:secret|md5secret|password|remotesecret)\s*=).*$", re.I | re.M)
+
+
+def _owner_only(ctx):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can manage carriers.")
+
+
+def _carrier_rows(where="1=1", args=()):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT carrier_id, carrier_name, carrier_description, registration_string, account_entry, "
+                        "protocol, dialplan_entry, server_ip, active, user_group FROM vicidial_server_carriers "
+                        f"WHERE {where} ORDER BY carrier_id", args)
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def _carrier_meta_all():
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM carrier_meta")
+            return {r["carrier_id"]: r for r in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def _peers(account_entry):
+    return re.findall(r"^\s*\[([^\]\s]+)\]", (account_entry or "").replace("\\n", "\n"), re.M)
+
+
+def _hosts(account_entry):
+    return re.findall(r"^\s*host\s*=\s*(\S+)", (account_entry or "").replace("\\n", "\n"), re.M | re.I)
+
+
+def _prefixes(dialplan_entry):
+    """Literal leading digits of every exten pattern, e.g. _99X. -> 99."""
+    out = []
+    for pat in re.findall(r"exten\s*=>\s*(_?[0-9A-Za-z#*.\[\]-]+)\s*,", dialplan_entry or "", re.I):
+        lit = re.match(r"_?([0-9#*]*)", pat).group(1)
+        if lit and lit not in out:
+            out.append(lit)
+    return out
+
+
+def _secret_of(account_entry):
+    m = re.search(r"^\s*secret\s*=\s*(.*)$", account_entry or "", re.M | re.I)
+    return m.group(1).strip() if m else ""
+
+
+def _mask(text):
+    text = _SECRET_RE.sub(r"\1***", text or "")
+    return re.sub(r"(register\s*=>\s*[^:@\s]+):[^@\s]+@", r"\1:***@", text, flags=re.I)
+
+
+def _sip_conf_peers():
+    try:
+        with open(SIP_CONF, encoding="utf-8", errors="replace") as f:
+            return set(re.findall(r"^\s*\[([^\]\s]+)\]", f.read(), re.M))
+    except OSError:
+        return None
+
+
+class CarrierIn(BaseModel):
+    carrier_id: str | None = None      # create/copy only
+    carrier_name: str
+    carrier_description: str = ""
+    host: str
+    port: int = 5060
+    auth: str = "ip"                   # ip | register
+    username: str = ""
+    secret: str = ""                   # blank on edit = keep
+    codecs: list[str] = ["ulaw"]
+    dtmf: str = "rfc2833"
+    prefix: str
+    strip: int | None = None           # digits removed before dialing; default = len(prefix)
+    add_digits: str = ""               # tech prefix sent to the carrier, e.g. 1122#
+    server_ip: str = "0.0.0.0"
+
+
+def _check_carrier(body: CarrierIn, carrier_id, creating, old_secret=""):
+    errs = []
+    if creating and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,14}", carrier_id or ""):
+        errs.append("Carrier ID: 2-15 letters, digits or _, starting with a letter.")
+    name = (body.carrier_name or "").strip()
+    if not (2 <= len(name) <= 50):
+        errs.append("Carrier name: 2-50 characters.")
+    host = (body.host or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", host):
+        errs.append("Host: an IP address or host name.")
+    if not (1 <= int(body.port or 0) <= 65535):
+        errs.append("Port: 1-65535.")
+    if body.auth not in ("ip", "register"):
+        errs.append("Sign-in: choose 'by IP' or 'username and password'.")
+    secret = body.secret or ""
+    if body.auth == "register":
+        if not re.fullmatch(r"[A-Za-z0-9_.@+-]{1,64}", body.username or ""):
+            errs.append("Username: 1-64 letters, digits or _ . @ + -.")
+        if secret and not re.fullmatch(r"[^\s;\[\]\\:@]{8,64}", secret):
+            errs.append("Password: 8-64 characters, no spaces and none of ; [ ] \\ : @.")
+        if not secret and not old_secret:
+            errs.append("Password is needed for 'username and password' sign-in.")
+    codecs = [c for c in body.codecs if c in CARRIER_CODECS]
+    if not codecs or len(codecs) != len(body.codecs):
+        errs.append("Codecs: choose from " + ", ".join(CARRIER_CODECS) + ".")
+    if body.dtmf not in CARRIER_DTMF:
+        errs.append("DTMF: choose from " + ", ".join(CARRIER_DTMF) + ".")
+    prefix = (body.prefix or "").strip()
+    if not re.fullmatch(r"[0-9]{1,6}", prefix):
+        errs.append("Dial prefix: 1-6 digits.")
+    strip = len(prefix) if body.strip is None else int(body.strip)
+    if not (0 <= strip <= len(prefix)):
+        errs.append("Digits to remove: 0 up to the length of the dial prefix.")
+    if not re.fullmatch(r"[0-9#*+]{0,10}", body.add_digits or ""):
+        errs.append("Digits to add: up to 10 of 0-9 # * +.")
+    if body.server_ip != "0.0.0.0" and not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", body.server_ip or ""):
+        errs.append("Server: 0.0.0.0 (all servers) or a server IP.")
+    if len(body.carrier_description or "") > 255:
+        errs.append("Description: at most 255 characters.")
+    if errs:
+        raise HTTPException(status_code=400, detail=" ".join(errs))
+    return {"name": name, "host": host, "codecs": codecs, "prefix": prefix, "strip": strip,
+            "secret": secret or old_secret}
+
+
+def _prefix_clash(prefix, carrier_id, only_active):
+    """Another carrier already dials numbers starting with (or covering) this prefix."""
+    archived = archived_ids("carrier")
+    for r in _carrier_rows():
+        if r["carrier_id"] == carrier_id or r["carrier_id"] in archived or (only_active and r["active"] != "Y"):
+            continue
+        for p in _prefixes(r["dialplan_entry"]):
+            if p.startswith(prefix) or prefix.startswith(p):
+                return r["carrier_id"], p
+    return None
+
+
+def _peer_clash(peer, carrier_id):
+    for r in _carrier_rows():
+        if r["carrier_id"] != carrier_id and peer in _peers(r["account_entry"]):
+            return True
+    own = _sip_conf_peers() or set()
+    mine = set()
+    for r in _carrier_rows("carrier_id=%s", (carrier_id,)):
+        mine = set(_peers(r["account_entry"]))
+    return peer in (own - mine)
+
+
+def _build_carrier(carrier_id, body: CarrierIn, v):
+    lines = [f"[{carrier_id}]", "type=peer", f"host={v['host']}", f"port={int(body.port)}",
+             "context=trunkinbound", "disallow=all", "allow=" + ",".join(v["codecs"]),
+             f"dtmfmode={body.dtmf}", "insecure=port,invite", "canreinvite=no", "qualify=yes", "qualifyfreq=30"]
+    reg = ""
+    if body.auth == "register":
+        lines += [f"username={body.username}", f"defaultuser={body.username}", f"fromuser={body.username}",
+                  f"secret={v['secret']}"]
+        reg = f"register => {body.username}:{v['secret']}@{v['host']}:{int(body.port)}/{body.username}"
+    p = v["prefix"]
+    dial = f"SIP/{body.add_digits}${{EXTEN:{v['strip']}}}@{carrier_id}"
+    plan = "\n".join([f"exten => _{p}X.,1,AGI(agi://127.0.0.1:4577/call_log)",
+                      f"exten => _{p}X.,n,Dial({dial},,tTo)",
+                      f"exten => _{p}X.,n,Hangup()"])
+    return "\n".join(lines), reg, plan
+
+
+def _save_meta(carrier_id, body: CarrierIn, v, user, creating):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            vals = (body.host.strip(), int(body.port), body.auth, body.username if body.auth == "register" else "",
+                    ",".join(v["codecs"]), body.dtmf, v["prefix"], v["strip"], body.add_digits or "", datetime.now(), user)
+            if creating:
+                cur.execute("INSERT INTO carrier_meta (carrier_id, host, port, auth, username, codecs, dtmf, prefix, strip, "
+                            "add_digits, updated_at, updated_by, created_at, created_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                            (carrier_id,) + vals + (datetime.now(), user))
+            else:
+                cur.execute("UPDATE carrier_meta SET host=%s, port=%s, auth=%s, username=%s, codecs=%s, dtmf=%s, prefix=%s, "
+                            "strip=%s, add_digits=%s, updated_at=%s, updated_by=%s WHERE carrier_id=%s", vals + (carrier_id,))
+    finally:
+        conn.close()
+
+
+def _carrier_apply(server_ip, user, request, what):
+    """Ask VICIdial to rebuild the Asterisk config, only when the owner turned this on."""
+    if get_setting("carrier_apply", "0") != "1":
+        return False
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if server_ip and server_ip != "0.0.0.0":
+                cur.execute("UPDATE servers SET rebuild_conf_files='Y' WHERE server_ip=%s", (server_ip,))
+            else:
+                cur.execute("UPDATE servers SET rebuild_conf_files='Y' WHERE active_asterisk_server='Y'")
+    finally:
+        conn.close()
+    log_change(user, "carriers", "apply", what, new="asked VICIdial to rebuild Asterisk config", request=request)
+    return True
+
+
+def _managed(carrier_id):
+    rows = _carrier_rows("carrier_id=%s", (carrier_id,))
+    if not rows:
+        raise HTTPException(status_code=404, detail="This carrier was not found.")
+    meta = _carrier_meta_all().get(carrier_id)
+    if not meta:
+        raise HTTPException(status_code=403, detail="This carrier was made in VICIdial admin, so the panel only shows it. "
+                                                    "Change it in VICIdial admin (bot trunks: only after the bot team agrees).")
+    return rows[0], meta
+
+
+def _apply_note(applied):
+    return ("Saved. VICIdial will rebuild the Asterisk config within about a minute." if applied else
+            "Saved. Asterisk is not reloaded by the panel: the change goes live at the next Asterisk config rebuild "
+            "(or turn on 'Apply carrier changes right away').")
+
+
+@app.get("/api/owner/carriers")
+def owner_carriers(ctx: dict = Depends(require_ctx)):
+    _owner_only(ctx)
+    meta = _carrier_meta_all()
+    loaded = _sip_conf_peers()
+    archived = archived_ids("carrier")
+    out = []
+    for r in _carrier_rows():
+        peers = _peers(r["account_entry"])
+        m = meta.get(r["carrier_id"])
+        if loaded is None:
+            live = None
+        else:
+            live = bool(peers) and all(p in loaded for p in peers)
+        item = {"carrier_id": r["carrier_id"], "carrier_name": r["carrier_name"] or "",
+                "carrier_description": r["carrier_description"] or "", "protocol": r["protocol"],
+                "server_ip": r["server_ip"], "active": r["active"] == "Y", "peers": peers,
+                "hosts": _hosts(r["account_entry"]), "prefixes": _prefixes(r["dialplan_entry"]),
+                "managed": bool(m), "archived": r["carrier_id"] in archived,
+                "in_asterisk": live,
+                "account_entry": _mask((r["account_entry"] or "").replace("\\n", "\n")),
+                "registration": _mask(r["registration_string"] or ""),
+                "dialplan_entry": (r["dialplan_entry"] or "").replace("\\n", "\n")}
+        if m:
+            item["form"] = {"host": m["host"], "port": m["port"], "auth": m["auth"], "username": m["username"],
+                            "codecs": (m["codecs"] or "ulaw").split(","), "dtmf": m["dtmf"], "prefix": m["prefix"],
+                            "strip": m["strip"], "add_digits": m["add_digits"], "has_secret": bool(_secret_of(r["account_entry"]))}
+        out.append(item)
+    return {"carriers": out, "apply_on": get_setting("carrier_apply", "0") == "1"}
+
+
+@app.post("/api/owner/carriers")
+def owner_carrier_create(body: CarrierIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _owner_only(ctx)
+    cid = (body.carrier_id or "").strip()
+    v = _check_carrier(body, cid, True)
+    if _carrier_rows("carrier_id=%s", (cid,)):
+        raise HTTPException(status_code=409, detail="That carrier ID is already used.")
+    if _peer_clash(cid, cid):
+        raise HTTPException(status_code=409, detail="A phone or trunk with that name already exists in Asterisk; pick another carrier ID.")
+    clash = _prefix_clash(v["prefix"], cid, only_active=False)
+    if clash:
+        raise HTTPException(status_code=409, detail=f"Carrier {clash[0]} already dials numbers starting with {clash[1]}; "
+                                                    "choose a dial prefix that does not overlap.")
+    account, reg, plan = _build_carrier(cid, body, v)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO vicidial_server_carriers (carrier_id, carrier_name, registration_string, template_id, "
+                        "account_entry, protocol, globals_string, dialplan_entry, server_ip, active, carrier_description, user_group) "
+                        "VALUES (%s,%s,%s,'--NONE--',%s,'SIP','',%s,%s,'N',%s,'---ALL---')",
+                        (cid, v["name"], reg, account, plan, body.server_ip, (body.carrier_description or "").strip()))
+    finally:
+        conn.close()
+    _save_meta(cid, body, v, ctx["user"], True)
+    log_change(ctx["user"], "carriers", "create", cid,
+               new=f"host={v['host']}:{body.port} prefix={v['prefix']} auth={body.auth} off", request=request)
+    return {"ok": True, "carrier_id": cid, "active": False,
+            "note": "Carrier saved and OFF. Run the health check, then turn it on when ready."}
+
+
+@app.put("/api/owner/carriers/{carrier_id}")
+def owner_carrier_edit(carrier_id: str, body: CarrierIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _owner_only(ctx)
+    row, meta = _managed(carrier_id)
+    v = _check_carrier(body, carrier_id, False, old_secret=_secret_of(row["account_entry"]) if body.auth == "register" else "")
+    clash = _prefix_clash(v["prefix"], carrier_id, only_active=False)
+    if clash:
+        raise HTTPException(status_code=409, detail=f"Carrier {clash[0]} already dials numbers starting with {clash[1]}; "
+                                                    "choose a dial prefix that does not overlap.")
+    account, reg, plan = _build_carrier(carrier_id, body, v)
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE vicidial_server_carriers SET carrier_name=%s, carrier_description=%s, registration_string=%s, "
+                        "account_entry=%s, dialplan_entry=%s, server_ip=%s WHERE carrier_id=%s",
+                        (v["name"], (body.carrier_description or "").strip(), reg, account, plan, body.server_ip, carrier_id))
+    finally:
+        conn.close()
+    _save_meta(carrier_id, body, v, ctx["user"], False)
+    changed = [k for k, old, new in (("host", meta["host"], v["host"]), ("port", meta["port"], int(body.port)),
+                                      ("auth", meta["auth"], body.auth), ("prefix", meta["prefix"], v["prefix"]),
+                                      ("codecs", meta["codecs"], ",".join(v["codecs"])), ("dtmf", meta["dtmf"], body.dtmf))
+               if str(old) != str(new)] + (["password"] if body.secret else [])
+    log_change(ctx["user"], "carriers", "edit", carrier_id, new="changed: " + (", ".join(changed) or "name/description"),
+               request=request)
+    applied = _carrier_apply(row["server_ip"], ctx["user"], request, carrier_id) if row["active"] == "Y" else False
+    return {"ok": True, "note": _apply_note(applied) if row["active"] == "Y" else "Saved. The carrier is off."}
+
+
+class CarrierCopyIn(BaseModel):
+    carrier_id: str
+    carrier_name: str
+    prefix: str
+
+
+@app.post("/api/owner/carriers/{carrier_id}/copy")
+def owner_carrier_copy(carrier_id: str, body: CarrierCopyIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _owner_only(ctx)
+    row, meta = _managed(carrier_id)
+    src = CarrierIn(carrier_id=body.carrier_id, carrier_name=body.carrier_name, carrier_description=f"Copy of {carrier_id}",
+                    host=meta["host"], port=meta["port"], auth=meta["auth"], username=meta["username"] or "",
+                    secret=_secret_of(row["account_entry"]) if meta["auth"] == "register" else "",
+                    codecs=(meta["codecs"] or "ulaw").split(","), dtmf=meta["dtmf"], prefix=body.prefix,
+                    strip=min(meta["strip"], len(body.prefix)) if meta["strip"] != len(meta["prefix"]) else len(body.prefix),
+                    add_digits=meta["add_digits"] or "", server_ip=row["server_ip"])
+    r = owner_carrier_create(src, request, ctx)
+    log_change(ctx["user"], "carriers", "copy", body.carrier_id, old=f"from={carrier_id}", new="off", request=request)
+    return r
+
+
+class CarrierActiveIn(BaseModel):
+    active: bool
+
+
+@app.post("/api/owner/carriers/{carrier_id}/active")
+def owner_carrier_active(carrier_id: str, body: CarrierActiveIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _owner_only(ctx)
+    row, meta = _managed(carrier_id)
+    if carrier_id in archived_ids("carrier") and body.active:
+        raise HTTPException(status_code=409, detail="This carrier is archived. Restore it first.")
+    if body.active:
+        clash = _prefix_clash(meta["prefix"], carrier_id, only_active=True)
+        if clash:
+            raise HTTPException(status_code=409, detail=f"Carrier {clash[0]} is on and already dials numbers starting with "
+                                                        f"{clash[1]}; turn it off or change this carrier's prefix first.")
+    new = "Y" if body.active else "N"
+    if row["active"] == new:
+        return {"ok": True, "active": body.active, "note": "No change."}
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE vicidial_server_carriers SET active=%s WHERE carrier_id=%s", (new, carrier_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "carriers", "on" if body.active else "off", carrier_id, old=row["active"], new=new, request=request)
+    applied = _carrier_apply(row["server_ip"], ctx["user"], request, carrier_id)
+    return {"ok": True, "active": body.active, "note": _apply_note(applied)}
+
+
+@app.get("/api/owner/carriers/{carrier_id}/health")
+def owner_carrier_health(carrier_id: str, ctx: dict = Depends(require_ctx)):
+    """Read-only: config checks plus recent call results from vicidial_carrier_log. Never touches Asterisk or AMI."""
+    _owner_only(ctx)
+    rows = _carrier_rows("carrier_id=%s", (carrier_id,))
+    if not rows:
+        raise HTTPException(status_code=404, detail="This carrier was not found.")
+    r = rows[0]
+    peers = _peers(r["account_entry"])
+    loaded = _sip_conf_peers()
+    checks = []
+
+    def chk(ok, text):
+        checks.append({"ok": ok, "text": text})
+
+    chk(bool(peers), f"Trunk entries found: {', '.join(peers) or 'none'}")
+    hosts = _hosts(r["account_entry"])
+    chk(bool(hosts), f"Carrier address set: {', '.join(hosts) or 'missing'}")
+    prefixes = _prefixes(r["dialplan_entry"])
+    chk(bool(prefixes) and "Dial(" in (r["dialplan_entry"] or ""), f"Dial rule found for prefix {', '.join(prefixes) or 'none'}")
+    for p in prefixes:
+        clash = _prefix_clash(p, carrier_id, only_active=True)
+        chk(not clash, f"Prefix {p}: " + (f"overlaps with carrier {clash[0]} ({clash[1]}), which is on" if clash else "no overlap with carriers that are on"))
+    if loaded is None:
+        chk(None, "Could not read the Asterisk config file to see if the trunk is loaded.")
+    else:
+        inconf = [p for p in peers if p in loaded]
+        if r["active"] == "Y":
+            chk(len(inconf) == len(peers), "In Asterisk config: " + ("yes" if len(inconf) == len(peers) else
+                "not yet, waiting for the next config rebuild"))
+        else:
+            chk(not inconf, "Carrier is off. " + ("Still in the Asterisk config until the next rebuild." if inconf else "Not in the Asterisk config."))
+    windows = {}
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            like = [f"SIP/{p}-%" for p in peers] or ["-none-"]
+            cond = " OR ".join(["channel LIKE %s"] * len(like))
+            for label, hours in (("last_hour", 1), ("last_24h", 24), ("last_7d", 168)):
+                cur.execute(f"SELECT dialstatus, COUNT(*) AS n FROM vicidial_carrier_log WHERE call_date >= %s AND ({cond}) "
+                            "GROUP BY dialstatus", [datetime.now() - timedelta(hours=hours)] + like)
+                st = {(x["dialstatus"] or "?"): int(x["n"]) for x in cur.fetchall()}
+                total = sum(st.values())
+                windows[label] = {"calls": total, "answered": st.get("ANSWER", 0),
+                                  "answer_pct": round(100.0 * st.get("ANSWER", 0) / total, 1) if total else None,
+                                  "failed": st.get("CHANUNAVAIL", 0) + st.get("CONGESTION", 0), "by_status": st}
+            cur.execute(f"SELECT sip_hangup_cause AS code, sip_hangup_reason AS reason, COUNT(*) AS n FROM vicidial_carrier_log "
+                        f"WHERE call_date >= %s AND ({cond}) GROUP BY 1,2 ORDER BY n DESC LIMIT 5",
+                        [datetime.now() - timedelta(hours=24)] + like)
+            reasons = [{"code": x["code"], "reason": x["reason"] or "", "calls": int(x["n"])} for x in cur.fetchall()]
+            cur.execute(f"SELECT MAX(call_date) AS last FROM vicidial_carrier_log WHERE ({cond})", like)
+            last = cur.fetchone()["last"]
+    finally:
+        conn.close()
+    d = windows["last_hour"]
+    if d["calls"] >= 20 and d["failed"] / d["calls"] > 0.3:
+        chk(False, f"Last hour: {d['failed']} of {d['calls']} calls could not reach the carrier (unavailable or congestion).")
+    elif d["calls"]:
+        chk(True, f"Last hour: {d['calls']} calls, {d['answered']} answered.")
+    else:
+        chk(None, "No calls through this carrier in the last hour.")
+    return {"carrier_id": carrier_id, "active": r["active"] == "Y", "checks": checks, "calls": windows,
+            "top_reasons_24h": reasons, "last_call": last.isoformat(sep=" ") if last else None,
+            "note": "Trunk sign-in (registration) status is not checked: that needs Asterisk itself, which the panel does not touch."}
+
+
+class CarrierApplyIn(BaseModel):
+    on: bool
+
+
+@app.put("/api/owner/carrier-apply")
+def owner_carrier_apply_setting(body: CarrierApplyIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _owner_only(ctx)
+    old = get_setting("carrier_apply", "0")
+    set_setting("carrier_apply", "1" if body.on else "0", ctx["user"])
+    log_change(ctx["user"], "carriers", "apply_setting", "carrier_apply", old=old, new="1" if body.on else "0", request=request)
+    return {"ok": True, "on": body.on}
 
 
 # serve the built React frontend (registered last so /api/* wins)

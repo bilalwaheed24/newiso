@@ -199,3 +199,10 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 
 -- N3 (2026-12-14): bots on/off + lines
 -- ALTER TABLE client_panel.client_limits ADD COLUMN max_bot_lines INT; GRANT UPDATE (status, number_of_lines) ON asterisk.vicidial_remote_agents
+
+-- C1 (2026-12-15): owner carriers (guided add/edit/copy/on-off/archive/health). Owner only.
+-- CREATE TABLE client_panel.carrier_meta (...); panel_settings carrier_apply=0 (panel never asks for an Asterisk rebuild unless the owner turns this on)
+-- GRANT SELECT, INSERT, UPDATE ON client_panel.carrier_meta
+-- GRANT SELECT, INSERT, UPDATE (carrier_name, carrier_description, registration_string, account_entry, dialplan_entry, server_ip, active) ON asterisk.vicidial_server_carriers
+-- GRANT SELECT (call_date, channel, dialstatus, sip_hangup_cause, sip_hangup_reason) ON asterisk.vicidial_carrier_log
+-- GRANT SELECT (server_ip, active_asterisk_server), UPDATE (rebuild_conf_files) ON asterisk.servers

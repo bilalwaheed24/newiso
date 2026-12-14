@@ -264,3 +264,9 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
   .camp-card { position: sticky; left: 0; width: calc(100vw - 92px); box-sizing: border-box; }
   .camp-card table.mini { display: block; overflow-x: auto; }
 }
+
+/* C1 carriers */
+.code-box { max-width: 100%; box-sizing: border-box; background: var(--bg, #f6f7f9); border: 1px solid rgba(0,0,0,.1); border-radius: 6px; padding: 8px 10px;
+  font-size: 12px; max-height: 260px; overflow: auto; white-space: pre; }
+.plain-list { list-style: none; padding: 0; margin: 6px 0; }
+.plain-list li { padding: 2px 0; }

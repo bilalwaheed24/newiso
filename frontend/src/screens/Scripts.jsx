@@ -67,14 +67,14 @@ export function Scripts({ onLogout }) {
       {msg && <div className="ok-msg">{msg}</div>}
       <div className="card">
         {!data ? <div className="muted">Loading…</div> : data.scripts.length === 0 ? <div className="muted">No scripts yet. Ask your account manager for a first script, then copy and edit it here.</div> : (
-          <table className="mini">
+          <div className="table-scroll"><table className="mini">
             <thead><tr><th>Script</th><th>Used by</th><th></th></tr></thead>
             <tbody>{data.scripts.map((s) => (
               <tr key={s.script_id}><td>{s.script_name} <span className="muted">({s.script_id})</span>{s.archived && <span className="badge off"> archived</span>}</td>
                 <td className="muted">{s.used_by.join(", ") || "—"}{s.shared_with_others && " + other accounts"}</td>
                 <td><button className="btn-ghost" onClick={() => open(s)}>{s.editable ? "Open" : "View"}</button></td></tr>))}
             </tbody>
-          </table>
+          </table></div>
         )}
       </div>
       {sel && form && (
