@@ -200,7 +200,50 @@ export function AddLead({ lists, onLogout, onAdded }) {
   );
 }
 
-export function Leads({ onLogout }) {
+function NewList({ onLogout, onCreated, isOwner }) {
+  const [camps, setCamps] = useState([]);
+  const [f, setF] = useState({ campaign_id: "", list_name: "", list_description: "", list_id: "" });
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api("/api/campaigns").then((cs) => { setCamps(cs); if (cs.length) setF((x) => ({ ...x, campaign_id: cs[0].campaign_id })); })
+      .catch((e) => { if (e.status === 401) onLogout(); });
+  }, [onLogout]);
+  const create = async () => {
+    setBusy(true); setErr(""); setMsg("");
+    try {
+      const body = { campaign_id: f.campaign_id, list_name: f.list_name, list_description: f.list_description };
+      if (isOwner) body.list_id = Number(f.list_id);
+      const r = await api("/api/lists", { method: "POST", body });
+      setMsg(`List ${r.list_id} "${r.list_name}" created. It is off until you turn it on, so upload leads first.`);
+      setF((x) => ({ ...x, list_name: "", list_description: "", list_id: "" }));
+      onCreated && onCreated();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  if (camps.length === 0) return null;
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">New list</h2>
+      <p className="muted help">A list holds the leads for one campaign. {isOwner ? "" : "The list number is given automatically."}</p>
+      <div className="filters">
+        <div><label>Campaign</label>
+          <select value={f.campaign_id} onChange={(e) => setF({ ...f, campaign_id: e.target.value })}>
+            {camps.map((c) => <option key={c.campaign_id} value={c.campaign_id}>{c.campaign_name}</option>)}
+          </select></div>
+        {isOwner && <div><label>List number</label><input type="number" min="1000" value={f.list_id} onChange={(e) => setF({ ...f, list_id: e.target.value })} /></div>}
+        <div><label>List name</label><input maxLength={30} value={f.list_name} onChange={(e) => setF({ ...f, list_name: e.target.value })} placeholder="December leads" /></div>
+        <div style={{ flex: 1 }}><label>Description (optional)</label><input maxLength={255} value={f.list_description} onChange={(e) => setF({ ...f, list_description: e.target.value })} /></div>
+      </div>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      <button className="btn-primary inline" disabled={busy || !f.campaign_id || f.list_name.trim().length < 2 || (isOwner && !f.list_id)} onClick={create}>Create list</button>
+    </div>
+  );
+}
+
+export function Leads({ onLogout, auth }) {
   const [lists, setLists] = useState(null);
   const [askReset, setAskReset] = useState(null);
   const [resetMsg, setResetMsg] = useState("");
@@ -312,6 +355,8 @@ export function Leads({ onLogout }) {
           </div>
         )}
       </div>
+
+      <NewList onLogout={onLogout} onCreated={loadLists} isOwner={auth && auth.role === "owner"} />
 
       <LeadSearch onLogout={onLogout} />
 

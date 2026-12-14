@@ -179,3 +179,7 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 -- M1 (2026-12-14): campaign page
 -- ALTER TABLE client_panel.campaign_settings ADD COLUMN lock_dial_statuses TINYINT NOT NULL DEFAULT 0;
 -- GRANT UPDATE (auto_dial_level, campaign_name, campaign_description, dial_statuses, lead_order) ON asterisk.vicidial_campaigns; GRANT SELECT ON asterisk.vicidial_scripts
+
+-- M2 (2026-12-14): client limits + client creates lists
+-- CREATE TABLE client_panel.client_limits (...); CREATE TABLE client_panel.archived_items (...)
+-- GRANT INSERT ON asterisk.vicidial_lists; GRANT SELECT, INSERT, UPDATE ON client_panel.client_limits; GRANT SELECT, INSERT, DELETE ON client_panel.archived_items

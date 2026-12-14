@@ -115,6 +115,7 @@ export function Owner({ onLogout }) {
   return (
     <div>
       <h1 className="page-title">Owner area</h1>
+      <ClientsCard onLogout={onLogout} />
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
 
@@ -226,6 +227,61 @@ export function Owner({ onLogout }) {
             <button className="btn-ghost" disabled={logPage >= totalPages} onClick={() => loadLog(logPage + 1, area)}>Next ›</button>
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+function ClientsCard({ onLogout }) {
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState("");
+  const load = useCallback(() => {
+    api("/api/owner/clients").then(setRows).catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
+  }, [onLogout]);
+  useEffect(() => { load(); }, [load]);
+  const num = (label, cur) => {
+    const v = window.prompt(label, cur ?? "");
+    if (v === null) return undefined;
+    return v === "" ? null : Number(v);
+  };
+  const edit = async (g) => {
+    const l = g.limits;
+    const mc = num(`Most campaigns for ${g.user_group} (blank = no limit):`, l.max_campaigns); if (mc === undefined) return;
+    const ml = num(`Most lists for ${g.user_group} (blank = no limit):`, l.max_lists); if (ml === undefined) return;
+    const lo = num(`First list number for ${g.user_group} (blank = client cannot create lists):`, l.list_id_min); if (lo === undefined) return;
+    let hi = null;
+    if (lo !== null) { hi = num(`Last list number for ${g.user_group}:`, l.list_id_max ?? (lo + 99)); if (hi === undefined) return; }
+    const tp = window.prompt(`Templates ${g.user_group} may use, separated by spaces (blank = none):`, (l.allowed_templates || []).join(" "));
+    if (tp === null) return;
+    setErr("");
+    try {
+      await api(`/api/owner/clients/${encodeURIComponent(g.user_group)}/limits`, { method: "PUT",
+        body: { max_campaigns: mc, max_lists: ml, list_id_min: lo, list_id_max: hi, allowed_templates: tp.split(/\s+/).filter(Boolean) } });
+      load();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  };
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">Clients and their limits</h2>
+      <div className="muted" style={{ marginBottom: 8 }}>Each client is a user group. These limits are checked on the server for every change the client makes.</div>
+      {err && <div className="error">{err}</div>}
+      <div className="table-scroll">
+        <table className="mini">
+          <thead><tr><th>Client</th><th>Campaigns</th><th className="num">Agents</th><th className="num">Lists</th><th>List numbers</th><th>Templates</th><th></th></tr></thead>
+          <tbody>
+            {(rows || []).map((g) => (
+              <tr key={g.user_group}>
+                <td>{g.group_name} <span className="muted">({g.user_group})</span></td>
+                <td className="muted">{g.allowed_campaigns.join(" ")}{g.limits.max_campaigns != null && ` (max ${g.limits.max_campaigns})`}</td>
+                <td className="num">{g.agents}{g.limits.max_agents != null && ` / ${g.limits.max_agents}`}</td>
+                <td className="num">{g.lists ?? "—"}{g.limits.max_lists != null && ` / ${g.limits.max_lists}`}</td>
+                <td>{g.limits.list_id_min != null ? `${g.limits.list_id_min} – ${g.limits.list_id_max}` : <span className="muted">not set</span>}</td>
+                <td className="muted">{(g.limits.allowed_templates || []).join(" ") || "—"}</td>
+                <td><button className="btn-ghost" onClick={() => edit(g)}>Limits</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     </div>
   );

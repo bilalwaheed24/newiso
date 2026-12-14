@@ -144,6 +144,13 @@ CREATE TABLE IF NOT EXISTS list_reset_log (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, list_id BIGINT NOT NULL, reset_at DATETIME NOT NULL,
   panel_user VARCHAR(60) NOT NULL, KEY k_list_day (list_id, reset_at));
 INSERT IGNORE INTO panel_settings (skey,svalue,updated_at) VALUES ('list_resets_per_day','1',NOW());
+CREATE TABLE IF NOT EXISTS client_limits (
+  user_group VARCHAR(40) NOT NULL PRIMARY KEY, max_campaigns INT DEFAULT NULL, max_lists INT DEFAULT NULL,
+  list_id_min BIGINT DEFAULT NULL, list_id_max BIGINT DEFAULT NULL, allowed_templates VARCHAR(255) DEFAULT NULL,
+  disabled TINYINT NOT NULL DEFAULT 0, updated_at DATETIME, updated_by VARCHAR(60));
+CREATE TABLE IF NOT EXISTS archived_items (
+  kind VARCHAR(20) NOT NULL, item_id VARCHAR(40) NOT NULL, archived_at DATETIME NOT NULL,
+  archived_by VARCHAR(60) NOT NULL, PRIMARY KEY (kind, item_id));
 SQL
 
 # --- 4) Panel MySQL user (least privilege) ---
@@ -157,7 +164,7 @@ for H in localhost 127.0.0.1; do
     GRANT UPDATE (auto_dial_level, campaign_name, campaign_description, dial_statuses, lead_order) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_scripts TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_user_groups TO 'panel'@'$H';
-    GRANT SELECT, UPDATE (active) ON $DB_NAME.vicidial_lists TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE (active) ON $DB_NAME.vicidial_lists TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $DB_NAME.vicidial_list TO 'panel'@'$H';
     GRANT UPDATE (first_name, last_name, phone_number, status, called_since_last_reset) ON $DB_NAME.vicidial_list TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE, DELETE ON $DB_NAME.vicidial_lead_recycle TO 'panel'@'$H';
@@ -184,7 +191,9 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.panel_settings TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.force_pw_change TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.user_login TO 'panel'@'$H';
-    GRANT SELECT, INSERT ON $PANEL_DB.list_reset_log TO 'panel'@'$H';"
+    GRANT SELECT, INSERT ON $PANEL_DB.list_reset_log TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.client_limits TO 'panel'@'$H';
+    GRANT SELECT, INSERT, DELETE ON $PANEL_DB.archived_items TO 'panel'@'$H';"
 done
 mysql -e "FLUSH PRIVILEGES;"
 

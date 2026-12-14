@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Browser check in a separate, throw-away Chrome profile (never the user's Chrome).
+Usage: ui_check.py <user> [--shot path] [--details]
+Gets a short-lived TEST session for <user> from the server, opens the panel through the
+localhost tunnel, clicks every menu item, reports page titles and JS errors, then the
+profile (and its session) is discarded."""
+import json, subprocess, sys, tempfile
+from playwright.sync_api import sync_playwright
+user = sys.argv[1] if len(sys.argv) > 1 else "zz_client"
+shot = sys.argv[sys.argv.index("--shot") + 1] if "--shot" in sys.argv else None
+tok = subprocess.run([f"{__import__('os').path.expanduser('~')}/server1-work/ui_token.sh", user], capture_output=True, text=True).stdout.strip()
+assert tok, "no token"
+errs, out = [], []
+with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
+    ctx = p.chromium.launch_persistent_context(prof, channel="chrome", headless=True, viewport={"width": 1280, "height": 900})
+    ctx.add_cookies([{"name": "panel_token", "value": tok, "domain": "localhost", "path": "/"}])
+    pg = ctx.new_page()
+    pg.on("pageerror", lambda e: errs.append(str(e)))
+    pg.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
+    pg.goto("http://localhost:18080/", wait_until="networkidle")
+    names = [b.inner_text().strip() for b in pg.query_selector_all(".sidebar nav button")]
+    for n in names:
+        pg.click(f".sidebar nav button:text-is('{n}')"); pg.wait_for_timeout(1200)
+        t = pg.query_selector(".page-title")
+        out.append(f"{n} -> {t.inner_text() if t else 'NO TITLE'}")
+    if "--details" in sys.argv:
+        pg.click(".sidebar nav button:text-is('Campaigns')"); pg.wait_for_timeout(1000)
+        b = pg.query_selector("button:text-is('Details')")
+        if b: b.click(); pg.wait_for_timeout(2500)
+    if shot: pg.screenshot(path=shot, full_page=False)
+    ctx.clear_cookies(); ctx.close()
+print("\n".join(out)); print("errors:", json.dumps(errs))

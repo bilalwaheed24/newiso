@@ -54,7 +54,7 @@ function Shell({ auth, onLogout }) {
         {view === "campaigns" && <Campaigns auth={auth} onLogout={onLogout} />}
         {view === "realtime" && <Realtime auth={auth} onLogout={onLogout} />}
         {view === "calls" && <Calls onLogout={onLogout} />}
-        {view === "leads" && <Leads onLogout={onLogout} />}
+        {view === "leads" && <Leads auth={auth} onLogout={onLogout} />}
         {view === "dnc" && <Dnc auth={auth} onLogout={onLogout} />}
         {view === "pause" && <PauseCodes onLogout={onLogout} />}
         {view === "remote" && <RemoteAgents onLogout={onLogout} />}

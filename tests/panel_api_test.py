@@ -388,6 +388,35 @@ o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked":
 n_, d_, ds_, lo_ = orig_camp.split("|")
 sql(f"update vicidial_campaigns set campaign_name='{n_}', campaign_description='{d_}', dial_statuses='{ds_}', lead_order='{lo_}' where campaign_id='ZZTEST'")
 
+
+# ------------------------------------------------------------------ M2: client limits + client creates a list
+psql("delete from client_limits where user_group in ('ZZCLIENT','ZZOTHER')")
+sql("delete from vicidial_lists where list_id between 990000 and 990010"); 
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "No range yet"})
+check("M2 New list", "client", "without an owner list-number range: refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_lists": 50}); check("M2 Limits", "client", "client cannot set limits", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/owner/clients"); check("M2 Limits", "client", "client cannot see other clients", st == 403, (st, detail(b)))
+st, b, _ = o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_campaigns": 2, "max_lists": 3, "list_id_min": 990000, "list_id_max": 990002})
+check("M2 Limits", "owner", "owner sets ZZCLIENT limits (lists 3, numbers 990000-990002)", st == 200 and b["limits"]["list_id_min"] == 990000, (st, detail(b)))
+st, b, _ = o.req("PUT", "/api/owner/clients/ZZOTHER/limits", {"list_id_min": 990001, "list_id_max": 990005}); check("M2 Limits", "owner", "overlapping range for another client refused", st == 409, (st, detail(b)))
+st, b, _ = o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"list_id_min": 990005, "list_id_max": 990001}); check("M2 Limits", "owner", "from above to refused", st == 400, (st, detail(b)))
+o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_campaigns": 2, "max_lists": 3, "list_id_min": 990000, "list_id_max": 990002})
+st, b, _ = o.req("GET", "/api/owner/clients"); check("M2 Limits", "owner", "owner sees clients with limits and counts", st == 200 and any(g["user_group"] == "ZZCLIENT" and g["lists"] == 1 for g in b), (st, str(b)[:120]))
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "ZZ New A", "list_description": "made by test"})
+check("M2 New list", "client", "create list: first free number 990000, starts off", st == 200 and b.get("list_id") == 990000 and sql("select concat(campaign_id,'/',active) from vicidial_lists where list_id=990000") == "ZZTEST/N", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "ZZ New B"}); check("M2 New list", "client", "second list gets 990001", st == 200 and b.get("list_id") == 990001, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "ZZ New C"}); check("M2 New list", "client", "over max lists (3 incl. 99901) refused", st == 409, (st, detail(b)))
+o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_campaigns": 2, "max_lists": 10, "list_id_min": 990000, "list_id_max": 990002})
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "ZZ New C"}); check("M2 New list", "client", "third gets last number 990002", st == 200 and b.get("list_id") == 990002, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "ZZ New D"}); check("M2 New list", "client", "range used up: refused with a plain message", st == 409 and "used" in str(detail(b)), (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "1001", "list_name": "Steal"}); check("M2 New list", "client", "list in other client's campaign refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "x"}); check("M2 New list", "client", "too-short name refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "Own number", "list_id": 5}); check("M2 New list", "client", "client cannot pick its own number (range is used up, so refused)", st != 200 or b.get("list_id") != 5, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "ZZ Owner list", "list_id": 990010}); check("M2 New list", "owner", "owner creates list with a chosen number", st == 200 and b.get("list_id") == 990010, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "Dup", "list_id": 990010}); check("M2 New list", "owner", "used number refused", st == 409, (st, detail(b)))
+sql("delete from vicidial_lists where list_id between 990000 and 990010")
+psql("delete from client_limits where user_group in ('ZZCLIENT','ZZOTHER')")
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

@@ -3242,6 +3242,200 @@ def owner_lock_dial_statuses(body: LockDialStatusesIn, request: Request, ctx: di
 
 
 
+# ---------------------------------------------------------------------------
+# Client limits (owner sets per client group) and M2: client creates a list
+# ---------------------------------------------------------------------------
+def client_limits(user_group):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM client_limits WHERE user_group=%s", (user_group,))
+            r = cur.fetchone()
+    finally:
+        conn.close()
+    lim = {"max_campaigns": None, "max_lists": None, "list_id_min": None, "list_id_max": None,
+           "allowed_templates": [], "disabled": False}
+    if r:
+        lim.update({"max_campaigns": r["max_campaigns"], "max_lists": r["max_lists"],
+                    "list_id_min": r["list_id_min"], "list_id_max": r["list_id_max"],
+                    "allowed_templates": (r["allowed_templates"] or "").split(),
+                    "disabled": bool(r["disabled"])})
+    lim["max_agents"] = get_group_limit(user_group)
+    return lim
+
+
+def group_campaigns(user_group):
+    """Campaign IDs a client group may use (None = all)."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT allowed_campaigns FROM vicidial_user_groups WHERE user_group=%s", (user_group,))
+            g = cur.fetchone()
+    finally:
+        conn.close()
+    toks = ((g or {}).get("allowed_campaigns") or "").split()
+    if ALL_CAMPAIGNS_TOKEN in toks:
+        return None
+    return {t for t in toks if t and t != "-"}
+
+
+def count_client_lists(campaigns):
+    if not campaigns:
+        return 0
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            ph = ",".join(["%s"] * len(campaigns))
+            cur.execute("SELECT list_id FROM vicidial_lists WHERE campaign_id IN (" + ph + ")", list(campaigns))
+            ids = [r["list_id"] for r in cur.fetchall()]
+    finally:
+        conn.close()
+    archived = archived_ids("list")
+    return sum(1 for i in ids if str(i) not in archived)
+
+
+def archived_ids(kind):
+    try:
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            cur.execute("SELECT item_id FROM archived_items WHERE kind=%s", (kind,))
+            out = {r["item_id"] for r in cur.fetchall()}
+        conn.close()
+        return out
+    except Exception:
+        return set()
+
+
+@app.get("/api/owner/clients")
+def owner_clients(ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_group, group_name, allowed_campaigns FROM vicidial_user_groups ORDER BY user_group")
+            groups = cur.fetchall()
+    finally:
+        conn.close()
+    out = []
+    for g in groups:
+        if g["user_group"] == "ADMIN":
+            continue
+        camps = group_campaigns(g["user_group"])
+        out.append({"user_group": g["user_group"], "group_name": g["group_name"],
+                    "allowed_campaigns": sorted(camps) if camps is not None else ["(all)"],
+                    "limits": client_limits(g["user_group"]),
+                    "agents": count_agents_in_group(g["user_group"]),
+                    "lists": count_client_lists(camps) if camps is not None else None})
+    return out
+
+
+class ClientLimitsIn(BaseModel):
+    max_campaigns: int | None = None
+    max_lists: int | None = None
+    list_id_min: int | None = None
+    list_id_max: int | None = None
+    allowed_templates: list[str] | None = None
+
+
+@app.put("/api/owner/clients/{user_group}/limits")
+def owner_set_client_limits(user_group: str, body: ClientLimitsIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can change this.")
+    for k in ("max_campaigns", "max_lists"):
+        v = getattr(body, k)
+        if v is not None and not (0 <= v <= 1000):
+            raise HTTPException(status_code=400, detail=f"{k.replace('_', ' ')} must be 0-1000.")
+    lo, hi = body.list_id_min, body.list_id_max
+    if (lo is None) != (hi is None):
+        raise HTTPException(status_code=400, detail="Set both ends of the list number range, or neither.")
+    if lo is not None:
+        if not (1000 <= lo <= hi <= 9999999999):
+            raise HTTPException(status_code=400, detail="List numbers: from at least 1000, and from must not be above to.")
+        conn = get_conn(database=PANEL_DB)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT user_group FROM client_limits WHERE user_group<>%s AND list_id_min IS NOT NULL "
+                            "AND list_id_min <= %s AND list_id_max >= %s", (user_group, hi, lo))
+                clash = cur.fetchone()
+        finally:
+            conn.close()
+        if clash:
+            raise HTTPException(status_code=409, detail=f"That range overlaps the range of client {clash['user_group']}.")
+    tpl = " ".join(sorted({t for t in (body.allowed_templates or []) if re.fullmatch(r"[A-Za-z0-9_-]{1,8}", t)}))
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO client_limits (user_group, max_campaigns, max_lists, list_id_min, list_id_max, "
+                        "allowed_templates, updated_at, updated_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                        "ON DUPLICATE KEY UPDATE max_campaigns=VALUES(max_campaigns), max_lists=VALUES(max_lists), "
+                        "list_id_min=VALUES(list_id_min), list_id_max=VALUES(list_id_max), "
+                        "allowed_templates=VALUES(allowed_templates), updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
+                        (user_group, body.max_campaigns, body.max_lists, lo, hi, tpl or None, datetime.now(), ctx["user"]))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "owner", "client_limits", user_group,
+               new=f"campaigns={body.max_campaigns},lists={body.max_lists},range={lo}-{hi},templates={tpl}", request=request)
+    return {"ok": True, "user_group": user_group, "limits": client_limits(user_group)}
+
+
+class NewListIn(BaseModel):
+    campaign_id: str
+    list_name: str
+    list_description: str = ""
+    list_id: int | None = None      # owner only
+
+
+@app.post("/api/lists")
+def list_create(body: NewListIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _camp_change_allowed(ctx, body.campaign_id)
+    name = (body.list_name or "").strip()
+    if not (2 <= len(name) <= 30):
+        raise HTTPException(status_code=400, detail="The list name must be 2-30 characters.")
+    desc = (body.list_description or "").strip()[:255]
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM vicidial_campaigns WHERE campaign_id=%s", (body.campaign_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="This campaign was not found.")
+    finally:
+        conn.close()
+    if ctx["role"] == "owner":
+        if not body.list_id or body.list_id < 1000:
+            raise HTTPException(status_code=400, detail="Give a list number of 1000 or more.")
+        list_id = body.list_id
+        if get_list(str(list_id)):
+            raise HTTPException(status_code=409, detail="That list number is already used.")
+    else:
+        lim = client_limits(ctx["user_group"])
+        if lim["list_id_min"] is None:
+            raise HTTPException(status_code=403, detail="The owner has not set list numbers for your account yet. Ask your account manager.")
+        if lim["max_lists"] is not None and count_client_lists(group_campaigns(ctx["user_group"]) or set()) >= lim["max_lists"]:
+            raise HTTPException(status_code=409, detail=f"You already have the most lists allowed ({lim['max_lists']}). Archive a list you no longer use first.")
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT list_id FROM vicidial_lists WHERE list_id BETWEEN %s AND %s ORDER BY list_id",
+                            (lim["list_id_min"], lim["list_id_max"]))
+                used = {int(r["list_id"]) for r in cur.fetchall()}
+        finally:
+            conn.close()
+        list_id = next((i for i in range(int(lim["list_id_min"]), int(lim["list_id_max"]) + 1) if i not in used), None)
+        if list_id is None:
+            raise HTTPException(status_code=409, detail="All list numbers for your account are used. Ask your account manager for more.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO vicidial_lists (list_id, list_name, campaign_id, active, list_description, list_changedate) "
+                        "VALUES (%s,%s,%s,'N',%s,NOW())", (list_id, name, body.campaign_id, desc))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "lists", "create", f"list={list_id}", new=f"{name} in {body.campaign_id} (off)", request=request)
+    return {"ok": True, "list_id": list_id, "list_name": name, "campaign_id": body.campaign_id, "active": "N"}
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)
