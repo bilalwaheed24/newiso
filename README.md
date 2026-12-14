@@ -88,19 +88,47 @@ sudo ./uninstall.sh --remove-app    # also delete /opt/client-panel
 ```
 Never touches the VICIdial `asterisk` database, campaigns, leads or Asterisk config.
 
+## What clients can do (v0.7)
+Every screen shows only the client's own data; every rule below is checked on the server.
+
+| Screen | Client can | Limits / guard rails |
+|---|---|---|
+| Campaigns | turn on/off (asks first), dial level in the owner range, name, description, lead order (newest / oldest / random), who gets called again (call results as checkboxes, never Do-Not-Call results), call-again rules, see calling hours, settings summary, hopper, lists, agents today, change history; new campaign from an allowed template; copy; archive | max campaigns; owner can lock a campaign or its call results; new campaigns start off |
+| Leads | lists with counts, on/off, reset (once a day), new list (number from the owner range), copy list (settings only), archive (leads kept); CSV import with a bad-rows file; search, add, edit leads; DNC | max lists; list number range |
+| Real-time, Inbound | live agents and calls; inbound queues, opening hours, calls today and waiting; phone numbers (read-only) | read-only |
+| Calls, Reports, Agent stats | call history and recordings, outcomes, per-agent stats, time sheet, CSV downloads | own campaigns only; max 93 days per report |
+| Users | add agents (level 1, own group), disable (asks first), reset password, copy an agent | max agents; new agents choose their own password at first sign-in |
+| Pause reasons, Scripts | add/edit/archive pause reasons; edit scripts with lead fields and a preview, copy, use on a campaign, archive | scripts shared with another account are view-only; script HTML is cleaned |
+| Remote agents (bots) | on/off and lines | max bot lines in total |
+
+"Delete" in the portal always means **archive**: the item is turned off and hidden, stays in reports, and only the
+owner can restore it (Owner area → Archived). Hard delete happens only in VICIdial admin.
+
+Carriers, dial prefixes, caller IDs, servers, remote-agent extensions and routing never appear in any client API.
+
 ## Add a client
-1. In VICIdial admin, create a **user group** for the client and set its **allowed campaigns**
-   (`vicidial_user_groups.allowed_campaigns`, space-separated campaign ids, or `-ALL-CAMPAIGNS-`).
-2. Create the client's login user (user_level 1–7) in that group. Agents are user_level 1.
-3. In the panel **Owner → Agent limits per client**, set the max agents for the group.
-4. (Optional) In **Owner → Campaign controls**, lock campaigns the client may not toggle and set the
-   dial-level range they may use.
-The client then signs in and sees only their allowed campaigns everywhere. New agents are forced to
-set their own password on first login.
+1. Owner area → **New client**: client ID (becomes the VICIdial user group), name, the campaigns it may use,
+   max agents / campaigns / lists, list number range (must not overlap another client), allowed templates,
+   and the manager login (level 7; must choose a new password at the first sign-in). One step.
+2. Optional: Owner area → **Campaign templates** (a frozen copy of a campaign with all dialing internals) and
+   allow them for the client, so the client can start its own campaigns.
+3. Optional: Owner area → **Clients and their limits → Limits** (also the most bot lines);
+   **Campaign controls** for dial range, lock, call-again limits and "lock who-gets-called".
+4. **Turn off** a client from the same list: all its logins and campaigns go off; Turn on restores the logins
+   (campaigns stay off until the client turns them on).
+
+Users below level 7 (agents) can sign in to the panel only to set their own password.
 
 ### Roles
-- **Owner** = user_level ≥ 9: sees everything, manages limits, locks, global DNC, settings.
-- **Client** = user_level < 9: scoped to their group's allowed campaigns.
+- **Owner** = user_level ≥ 9: sees everything, manages clients, limits, templates, locks, global DNC, archive.
+- **Client manager** = user_level 7–8, scoped to the group's allowed campaigns (`CLIENT_MIN_LEVEL`, default 7).
+- **Agent** = below 7: password change only.
+
+## Tests
+- `tests/panel_api_test.py` (run on the panel server as root, uses the `zz_*` test accounts and fake data,
+  cleans up after itself): owner, client, agent and other-client checks for every screen (282 checks in v0.7).
+- `tests/ui_check.py <user> [--mobile]` (laptop, through an SSH tunnel to port 8080): opens every screen in a
+  throw-away Chrome profile, reports JS errors; `--mobile` checks the 390 px phone layout.
 
 ## Roll back
 - Code: `cd /opt/client-panel && git log --oneline` then `git checkout <previous-commit>` (or
