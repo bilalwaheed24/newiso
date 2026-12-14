@@ -199,6 +199,10 @@ class ToggleIn(BaseModel):
 
 
 OWNER_LEVEL = 9
+# Below this level a user is an agent: the panel only lets them set their own password.
+CLIENT_MIN_LEVEL = int(os.getenv("CLIENT_MIN_LEVEL", "7"))
+# Routes an agent, or anyone who must change their password first, may still call.
+_PW_ONLY_PATHS = {"/api/me", "/api/me/password", "/api/logout"}
 ALL_CAMPAIGNS_TOKEN = "-ALL-CAMPAIGNS-"
 
 
@@ -228,9 +232,11 @@ def get_user_ctx(username: str):
     if not row:
         return None
     lvl = int(row.get("user_level") or 0)
-    role = "owner" if lvl >= OWNER_LEVEL else "client"
+    role = "owner" if lvl >= OWNER_LEVEL else ("client" if lvl >= CLIENT_MIN_LEVEL else "agent")
     allowed = None  # None == all campaigns
-    if role != "owner":
+    if role == "agent":
+        allowed = set()  # agents see no campaign data in the panel
+    elif role != "owner":
         allowed = set()  # default deny
         conn = get_conn()
         try:
@@ -265,6 +271,13 @@ def require_ctx(request: Request) -> dict:
     ctx = get_user_ctx(user)
     if not ctx:
         raise HTTPException(status_code=401, detail="User no longer active")
+    if request.url.path not in _PW_ONLY_PATHS:
+        # enforced on the server, not only in the browser
+        if must_change_password(ctx["user"]):
+            raise HTTPException(status_code=403, detail="Please set a new password first.")
+        if ctx["role"] == "agent":
+            raise HTTPException(status_code=403,
+                                detail="This panel is for team managers. Agents can only change their password here.")
     return ctx
 
 

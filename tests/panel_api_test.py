@@ -1,0 +1,223 @@
+#!/usr/bin/env python3.11
+"""B1: test every client-panel API screen as owner and as client.
+Runs on the panel server against http://127.0.0.1:8080 with the zz_* test accounts.
+Passwords are read from /root/idrak-test/logins.txt and never printed.
+Everything it creates is removed at the end (leads, DNC rows, users, settings)."""
+import json, sys, uuid, subprocess, urllib.request, urllib.error, http.cookiejar
+
+BASE = "http://127.0.0.1:8080"
+CREDS = dict(l.strip().split("=", 1) for l in open("/root/idrak-test/logins.txt") if "=" in l)
+RESULTS = []
+
+
+def sql(q):
+    return subprocess.run(["mysql", "-N", "-B", "asterisk", "-e", q], capture_output=True, text=True).stdout.strip()
+
+
+def psql(q):
+    return subprocess.run(["mysql", "-N", "-B", "client_panel", "-e", q], capture_output=True, text=True).stdout.strip()
+
+
+class S:
+    def __init__(self, who):
+        self.who = who
+        self.op = urllib.request.build_opener()
+        self.cookie = None   # the panel cookie is Secure; we talk plain http to 127.0.0.1, so keep it by hand
+
+    def req(self, method, path, body=None, form=None, files=None):
+        data, headers = None, {}
+        if body is not None:
+            data = json.dumps(body).encode(); headers["Content-Type"] = "application/json"
+        if files is not None:
+            b = uuid.uuid4().hex; parts = []
+            for k, v in (form or {}).items():
+                parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+            for k, (fn, content) in files.items():
+                parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fn}"\r\nContent-Type: text/csv\r\n\r\n'.encode() + content + b"\r\n")
+            parts.append(f"--{b}--\r\n".encode())
+            data = b"".join(parts); headers["Content-Type"] = f"multipart/form-data; boundary={b}"
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        r = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
+        try:
+            with self.op.open(r, timeout=60) as resp:
+                for sc in resp.headers.get_all("Set-Cookie") or []:
+                    if sc.startswith("panel_token="):
+                        self.cookie = sc.split(";", 1)[0]
+                raw = resp.read(); ct = resp.headers.get("Content-Type", "")
+                return resp.status, (json.loads(raw) if "json" in ct else raw.decode(errors="replace")), ct
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw), ""
+            except Exception:
+                return e.code, raw.decode(errors="replace")[:200], ""
+
+    def login(self, user=None, pw=None):
+        user = user or self.who
+        return self.req("POST", "/api/login", {"username": user, "password": pw or CREDS[user]})
+
+
+def check(area, who, name, ok, info=""):
+    RESULTS.append((area, who, name, bool(ok), str(info)[:160]))
+    print(f"{'PASS' if ok else 'FAIL'}  [{area}] {who}: {name}" + (f"  -- {info}" if (info and not ok) else ""))
+
+
+def detail(b):
+    return b.get("detail") if isinstance(b, dict) else b
+
+
+# ------------------------------------------------------------------ owner
+o = S("zz_test_admin")
+st, b, _ = o.login(); check("Login", "owner", "login works, role=owner", st == 200 and b.get("role") == "owner", (st, detail(b)))
+st, b, _ = o.req("GET", "/api/campaigns")
+ids = [c.get("campaign_id") for c in (b if isinstance(b, list) else b.get("campaigns", []))] if st == 200 else []
+check("Campaigns", "owner", "sees all campaigns (ZZTEST and 1001)", "ZZTEST" in ids and "1001" in ids, (st, ids[:6]))
+
+orig_active = sql("select active from vicidial_campaigns where campaign_id='ZZTEST'")
+st, b, _ = o.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})
+check("Campaigns", "owner", "turn ZZTEST off", st == 200 and sql("select active from vicidial_campaigns where campaign_id='ZZTEST'") == "N", (st, detail(b)))
+st, b, _ = o.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "Y"})
+check("Campaigns", "owner", "turn ZZTEST on again", st == 200 and sql("select active from vicidial_campaigns where campaign_id='ZZTEST'") == "Y", (st, detail(b)))
+st, b, _ = o.req("POST", "/api/campaigns/ZZTEST/dial-level", {"level": 1})
+check("Campaigns", "owner", "set dial level 1 (read back)", st == 200 and sql("select auto_dial_level from vicidial_campaigns where campaign_id='ZZTEST'") in ("1", "1.0", "1.00"), (st, detail(b)))
+
+# owner area
+st, b, _ = o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": False, "dial_min": 1, "dial_max": 2})
+check("Owner", "owner", "set ZZTEST dial range 1-2, unlocked", st == 200, (st, detail(b)))
+st, b, _ = o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": 3})
+check("Owner", "owner", "set ZZCLIENT agent limit 3", st == 200, (st, detail(b)))
+st, sett, _ = o.req("GET", "/api/owner/settings"); check("Owner", "owner", "read settings (stuck minutes)", st == 200, (st, sett))
+if st == 200 and isinstance(sett, dict):
+    st2, b, _ = o.req("PUT", "/api/owner/settings", {"stuck_minutes": float(sett.get("stuck_minutes", 5)), "service_level_seconds": int(sett.get("service_level_seconds", 20))})
+    check("Owner", "owner", "save settings unchanged", st2 == 200, (st2, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/change-log"); check("Owner", "owner", "change log lists the toggles", st == 200 and "ZZTEST" in json.dumps(b), (st, str(b)[:100]))
+for p in ["/api/owner/agent-limits", "/api/owner/campaign-settings"]:
+    st, b, _ = o.req("GET", p); check("Owner", "owner", f"GET {p}", st == 200, (st, detail(b)))
+
+for p, area in [("/api/realtime", "Real-time"), ("/api/realtime?campaign=ZZTEST", "Real-time"), ("/api/call_statuses", "Calls"),
+                ("/api/calls", "Calls"), ("/api/reports/agents", "Reports"), ("/api/users", "Users"), ("/api/user_groups", "Users"),
+                ("/api/lists", "Leads"), ("/api/dnc?scope=campaign&campaign_id=ZZTEST", "Leads"), ("/api/remote_agents", "Remote agents")]:
+    st, b, _ = o.req("GET", p); check(area, "owner", f"GET {p}", st == 200, (st, detail(b)))
+st, b, ct = o.req("GET", "/api/reports/export"); check("Reports", "owner", "CSV export downloads", st == 200 and ("csv" in ct or "," in str(b)[:200]), (st, ct))
+
+# ------------------------------------------------------------------ client
+c = S("zz_client")
+st, b, _ = c.login(); check("Login", "client", "login works, role=client", st == 200 and b.get("role") == "client", (st, detail(b)))
+mustchg = b.get("must_change_password") if isinstance(b, dict) else None
+st, b, _ = c.req("GET", "/api/campaigns")
+ids = [x.get("campaign_id") for x in (b if isinstance(b, list) else b.get("campaigns", []))] if st == 200 else []
+check("Campaigns", "client", "sees only ZZTEST", ids == ["ZZTEST"], (st, ids))
+st, b, _ = c.req("POST", "/api/campaigns/1001/toggle", {"active": "Y"})
+check("Campaigns", "client", "cannot toggle another client's campaign 1001", st in (403, 404) and sql("select active from vicidial_campaigns where campaign_id='1001'") == "N", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})
+check("Campaigns", "client", "can turn own campaign off", st == 200, (st, detail(b)))
+c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "Y"})
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/dial-level", {"level": 5})
+check("Campaigns", "client", "dial level above owner max (5 > 2) refused", st in (400, 403, 422) and sql("select auto_dial_level from vicidial_campaigns where campaign_id='ZZTEST'") != "5", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/dial-level", {"level": 2})
+check("Campaigns", "client", "dial level inside range (2) accepted", st == 200, (st, detail(b)))
+o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": True, "dial_min": 1, "dial_max": 2})
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})
+check("Campaigns", "client", "locked campaign cannot be toggled", st in (403, 409, 423) and sql("select active from vicidial_campaigns where campaign_id='ZZTEST'") == "Y", (st, detail(b)))
+o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": False, "dial_min": 1, "dial_max": 2})
+
+st, b, _ = c.req("GET", "/api/realtime?campaign=1001")
+check("Real-time", "client", "asking for campaign 1001 shows nothing / refused", st in (403, 404) or "1001" not in json.dumps(b), (st, str(b)[:120]))
+st, b, _ = c.req("GET", "/api/realtime"); check("Real-time", "client", "own real-time loads", st == 200, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/calls"); check("Calls", "client", "calls list loads", st == 200, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/lists")
+lids = [str(x.get("list_id")) for x in (b if isinstance(b, list) else b.get("lists", []))] if st == 200 else []
+check("Leads", "client", "sees only list 99901", lids == ["99901"], (st, lids))
+st, b, _ = c.req("GET", "/api/leads/search?q=55501")
+check("Leads", "client", "search finds own fake leads", st == 200 and "5550100001" in json.dumps(b), (st, str(b)[:120]))
+other_lead = sql("select lead_id from vicidial_list where list_id in (998,999) limit 1")
+if other_lead:
+    st, b, _ = c.req("GET", f"/api/leads/{other_lead}/history")
+    check("Leads", "client", "history of a lead in another client's list refused", st in (403, 404), (st, detail(b)))
+own_lead = sql("select lead_id from vicidial_list where list_id=99901 limit 1")
+st, b, _ = c.req("GET", f"/api/leads/{own_lead}/history"); check("Leads", "client", "history of own lead", st == 200, (st, detail(b)))
+st, b, _ = c.req("GET", f"/api/recordings?lead_id={own_lead}"); check("Calls", "client", "recordings for own lead (empty ok)", st == 200, (st, detail(b)))
+if other_lead:
+    st, b, _ = c.req("GET", f"/api/recordings?lead_id={other_lead}"); check("Calls", "client", "recordings of other client's lead refused", st in (403, 404) or b in ([], {"recordings": []}), (st, str(b)[:80]))
+
+st, b, _ = c.req("POST", "/api/leads/add", {"list_id": "99901", "fields": {"phone_number": "5550100099", "first_name": "Added", "last_name": "One"}})
+check("Leads", "client", "add one lead to own list", st == 200 and sql("select count(*) from vicidial_list where list_id=99901 and phone_number='5550100099'") == "1", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/leads/add", {"list_id": "99901", "fields": {"phone_number": "5550100099", "first_name": "Dup"}})
+check("Leads", "client", "duplicate in same list refused", st != 200 or sql("select count(*) from vicidial_list where list_id=99901 and phone_number='5550100099'") == "1", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/leads/add", {"list_id": "998", "fields": {"phone_number": "5550100097"}})
+check("Leads", "client", "add lead to another client's list refused", st in (403, 404), (st, detail(b)))
+st, b, _ = c.req("POST", "/api/leads/add", {"list_id": "99901", "fields": {"phone_number": "12ab"}})
+check("Leads", "client", "bad phone number refused with a message", st in (400, 422), (st, detail(b)))
+
+csv = b"phone,first_name,last_name\n5550100201,Imp,One\n5550100202,Imp,Two\nnot-a-phone,Bad,Row\n5550100203,Imp,Three\n"
+st, b, _ = c.req("POST", "/api/leads/preview", files={"file": ("t.csv", csv)})
+check("Leads", "client", "CSV preview reads headers", st == 200 and b.get("total_rows") == 4, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/leads/import", form={"list_id": "99901", "mapping": json.dumps({"phone": "phone_number", "first_name": "first_name", "last_name": "last_name"}), "duplicate_check": "DUPLIST"}, files={"file": ("t.csv", csv)})
+imported = sql("select count(*) from vicidial_list where list_id=99901 and phone_number like '55501002%'")
+check("Leads", "client", "CSV import adds 3 good rows", st == 200 and imported == "3", (st, detail(b) if st != 200 else {k: v for k, v in b.items() if k != "rows"}, imported))
+tok = b.get("badrows_token") or b.get("bad_rows_token") or b.get("token") if isinstance(b, dict) else None
+if tok:
+    st2, b2, _ = c.req("GET", f"/api/leads/badrows/{tok}")
+    check("Leads", "client", "bad-rows file downloads with the bad row", st2 == 200 and "not-a-phone" in str(b2), (st2, str(b2)[:80]))
+else:
+    check("Leads", "client", "import result gives a bad-rows file", False, f"no token in response keys {list(b.keys()) if isinstance(b, dict) else b}")
+st, b, _ = c.req("POST", "/api/leads/import", form={"list_id": "998", "mapping": json.dumps({"phone": "phone_number"})}, files={"file": ("t.csv", csv)})
+check("Leads", "client", "import into another client's list refused", st in (403, 404), (st, detail(b)))
+
+st, b, _ = c.req("POST", "/api/dnc", {"scope": "campaign", "campaign_id": "ZZTEST", "phone": "5550100098"})
+check("Leads", "client", "add DNC number to own campaign", st == 200 and sql("select count(*) from vicidial_campaign_dnc where campaign_id='ZZTEST' and phone_number='5550100098'") == "1", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/leads/add", {"list_id": "99901", "fields": {"phone_number": "5550100098"}})
+check("Leads", "client", "adding a DNC number as lead is refused", st != 200, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/dnc/remove", {"scope": "campaign", "campaign_id": "ZZTEST", "phone": "5550100098"})
+check("Leads", "client", "remove DNC number", st == 200, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/dnc", {"scope": "global", "phone": "5550100096"})
+check("Leads", "client", "global DNC refused for client", st in (403, 400), (st, detail(b)))
+st, b, _ = c.req("POST", "/api/dnc", {"scope": "campaign", "campaign_id": "1001", "phone": "5550100095"})
+check("Leads", "client", "DNC on another client's campaign refused", st in (403, 404), (st, detail(b)))
+
+st, b, _ = c.req("GET", "/api/users")
+uus = [u.get("user") for u in (b if isinstance(b, list) else b.get("users", []))] if st == 200 else []
+check("Users", "client", "sees only own group's users", st == 200 and "1001" not in uus and "zz_client_agent1" in uus, (st, uus))
+st, b, _ = c.req("POST", "/api/users", {"user": "zz_client_agent2", "password": "Temp" + uuid.uuid4().hex[:10], "full_name": "ZZ Client Agent Two", "user_level": 9, "user_group": "ADMIN"})
+row = sql("select user_level, user_group from vicidial_users where user='zz_client_agent2'")
+check("Users", "client", "add user: forced to level 1 in own group (asked for L9/ADMIN)", st == 200 and row.split() == ["1", "ZZCLIENT"], (st, detail(b), row))
+check("Users", "client", "new user must change password on first login", psql("select count(*) from force_pw_change where panel_user='zz_client_agent2'") == "1", "no force_pw_change row")
+st, b, _ = c.req("POST", "/api/users/zz_client_agent2/disable"); check("Users", "client", "disable own agent", st == 200 and sql("select active from vicidial_users where user='zz_client_agent2'") == "N", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/zz_client_agent2/enable"); check("Users", "client", "enable own agent", st == 200 and sql("select active from vicidial_users where user='zz_client_agent2'") == "Y", (st, detail(b)))
+newpw = "Reset" + uuid.uuid4().hex[:10]
+st, b, _ = c.req("POST", "/api/users/zz_client_agent2/reset-password", {"password": newpw}); check("Users", "client", "reset own agent's password", st == 200, (st, detail(b)))
+a2 = S("zz_client_agent2"); st, b, _ = a2.login(pw=newpw)
+check("Users", "agent", "after reset, agent must change password", st == 200 and b.get("must_change_password") is True, (st, detail(b)))
+st, b, _ = a2.req("GET", "/api/campaigns"); check("Users", "agent", "agent blocked from screens until password changed", st in (403, 409, 428), (st, str(b)[:80]))
+pw3 = "Own" + uuid.uuid4().hex[:12]
+st, b, _ = a2.req("POST", "/api/me/password", {"new_password": pw3}); check("Users", "agent", "agent sets own password", st == 200, (st, detail(b)))
+st, b, _ = a2.req("GET", "/api/me"); check("Users", "agent", "must_change_password cleared", st == 200 and b.get("must_change_password") is False, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/1001/disable"); check("Users", "client", "cannot disable another client's user 1001", st in (403, 404) and sql("select active from vicidial_users where user='1001'") == "Y", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/1001/reset-password", {"password": "x" * 12}); check("Users", "client", "cannot reset another client's password", st in (403, 404), (st, detail(b)))
+c.req("POST", "/api/users", {"user": "zz_client_agent3", "password": "Temp" + uuid.uuid4().hex[:10], "full_name": "Three"})
+st, b, _ = c.req("POST", "/api/users", {"user": "zz_client_agent4", "password": "Temp" + uuid.uuid4().hex[:10], "full_name": "Four"})
+check("Users", "client", "agent limit (3) enforced", st == 409 and sql("select count(*) from vicidial_users where user='zz_client_agent4'") == "0", (st, detail(b)))
+
+for p in ["/api/owner/agent-limits", "/api/owner/campaign-settings", "/api/owner/settings", "/api/owner/change-log"]:
+    st, b, _ = c.req("GET", p); check("Owner", "client", f"owner area {p} refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": 99}); check("Owner", "client", "cannot raise own agent limit", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/reports/agents"); check("Reports", "client", "agent report loads", st == 200, (st, detail(b)))
+st, b, ct = c.req("GET", "/api/reports/export?campaign=1001"); check("Reports", "client", "export for another client's campaign refused/empty", st in (403, 404) or "1001" not in str(b)[200:], (st, ct))
+st, b, _ = c.req("GET", "/api/remote_agents"); check("Remote agents", "client", "remote agents loads (own only)", st == 200 and "1001" not in json.dumps(b), (st, str(b)[:80]))
+
+# agent (level 1) using the panel at all
+ag = S("zz_client_agent1"); st, b, _ = ag.login()
+st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})
+check("Roles", "agent L1", "a plain agent (level 1) cannot turn campaigns on/off", st2 in (403, 401, 409, 428), (st, st2, detail(b2)))
+c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "Y"})
+
+# ------------------------------------------------------------------ cleanup
+sql("delete from vicidial_list where list_id=99901 and phone_number in ('5550100099','5550100201','5550100202','5550100203')")
+sql("delete from vicidial_campaign_dnc where campaign_id='ZZTEST' and phone_number like '55501000%'")
+sql("delete from vicidial_users where user in ('zz_client_agent2','zz_client_agent3','zz_client_agent4')")
+psql("delete from force_pw_change where panel_user like 'zz_client_agent%'")
+sql(f"update vicidial_campaigns set active='{orig_active or 'Y'}', auto_dial_level='0' where campaign_id='ZZTEST'")
+fails = [r for r in RESULTS if not r[3]]
+print(f"\n== {len(RESULTS) - len(fails)} pass, {len(fails)} fail")
+json.dump(RESULTS, open("/root/idrak-test/b1_results.json", "w"), indent=1)

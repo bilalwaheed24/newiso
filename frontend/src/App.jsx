@@ -1203,7 +1203,7 @@ function Users({ auth, onLogout }) {
           <div><label>Full name</label><input value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} /></div>
           <div><label>Email</label><input value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></div>
           <div><label>Mobile</label><input value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value })} /></div>
-          {isOwner && <div><label>Level (1-8)</label><input type="number" min="1" max="8" value={form.user_level} onChange={(e) => setForm({ ...form, user_level: e.target.value })} /></div>}
+          {isOwner && <div><label>Level (1-7)</label><input type="number" min="1" max="7" value={form.user_level} onChange={(e) => setForm({ ...form, user_level: e.target.value })} /></div>}
           {isOwner && <div><label>User group</label>
             <select value={form.user_group} onChange={(e) => setForm({ ...form, user_group: e.target.value })}>
               <option value="">— choose —</option>
@@ -1686,7 +1686,7 @@ function Shell({ auth, onLogout }) {
           <div className="muted" style={{ marginBottom: 6 }}>
             {auth.full_name || auth.user}
             {auth.role && <span className={`role-tag ${auth.role}`}>
-              {auth.role === "owner" ? "Owner" : "Client"}</span>}
+              {auth.role === "owner" ? "Owner" : auth.role === "agent" ? "Agent" : "Client"}</span>}
           </div>
           <button className="btn-ghost" onClick={onLogout}>Sign out</button>
         </div>
@@ -1729,6 +1729,17 @@ export default function App() {
   if (auth && auth.must_change_password) {
     return <ForcePassword auth={auth} onLogout={onLogout}
       onDone={() => setAuth((a) => ({ ...a, must_change_password: false }))} />;
+  }
+  if (auth && auth.role === "agent") {
+    return (
+      <div className="login-wrap">
+        <div className="card login-card">
+          <h2>Your password is set</h2>
+          <p>This panel is for team managers. To take calls, use the agent screen your manager gave you.</p>
+          <button className="btn-ghost" onClick={onLogout}>Sign out</button>
+        </div>
+      </div>
+    );
   }
   return auth
     ? <Shell auth={auth} onLogout={onLogout} />
