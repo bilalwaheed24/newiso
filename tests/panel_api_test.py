@@ -198,6 +198,8 @@ st, b, _ = a2.req("GET", "/api/campaigns"); check("Users", "agent", "agent block
 pw3 = "Own" + uuid.uuid4().hex[:12]
 st, b, _ = a2.req("POST", "/api/me/password", {"new_password": pw3}); check("Users", "agent", "agent sets own password", st == 200, (st, detail(b)))
 st, b, _ = a2.req("GET", "/api/me"); check("Users", "agent", "must_change_password cleared", st == 200 and b.get("must_change_password") is False, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/zz_client/disable"); check("Users", "client", "cannot disable yourself", st == 400 and sql("select active from vicidial_users where user='zz_client'") == "Y", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/users/zz_client/reset-password", {"password": "Selfreset12345"}); check("Users", "client", "cannot reset your own password here", st == 400, (st, detail(b)))
 st, b, _ = c.req("POST", "/api/users/1001/disable"); check("Users", "client", "cannot disable another client's user 1001", st in (403, 404) and sql("select active from vicidial_users where user='1001'") == "Y", (st, detail(b)))
 st, b, _ = c.req("POST", "/api/users/1001/reset-password", {"password": "x" * 12}); check("Users", "client", "cannot reset another client's password", st in (403, 404), (st, detail(b)))
 c.req("POST", "/api/users", {"user": "zz_client_agent3", "password": "Temp" + uuid.uuid4().hex[:10], "full_name": "Three"})
