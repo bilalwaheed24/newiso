@@ -104,6 +104,15 @@ function CampaignSettings({ campaignId, onLogout }) {
     } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
     finally { setBusy(false); }
   };
+  const [askArch, setAskArch] = useState(false);
+  const archive = async () => {
+    setBusy(true); setErr(""); setMsg("");
+    try {
+      await api("/api/archive", { method: "POST", body: { kind: "campaign", item_id: campaignId } });
+      setMsg("Campaign archived. It is off and hidden; it stays in your reports. Reload the page.");
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
   const copy = async () => {
     const name = window.prompt(`Name for the copy of ${pg.campaign_name}:`, `${pg.campaign_name} copy`.slice(0, 40));
     if (!name) return;
@@ -147,6 +156,10 @@ function CampaignSettings({ campaignId, onLogout }) {
       {msg && <div className="ok-msg">{msg}</div>}
       {pg.can_edit && <button className="btn-primary inline" disabled={busy} onClick={save}>{busy ? "Saving…" : "Save settings"}</button>}
       <button className="btn-ghost" disabled={busy} onClick={copy} title="New campaign with the same settings, without lists or leads">Copy this campaign</button>
+      {pg.can_edit && <button className="btn-ghost" disabled={busy} onClick={() => setAskArch(true)}>Archive campaign</button>}
+      {askArch && <ConfirmModal title={`Archive ${pg.campaign_name}?`}
+        message="The campaign is turned off and hidden. Its calls stay in your reports. Only your account manager can bring it back."
+        confirmLabel="Archive" onCancel={() => setAskArch(false)} onConfirm={() => { setAskArch(false); archive(); }} />}
       <h3 className="sub" style={{ marginTop: 14 }}>Agents today</h3>
       {pg.agents_today.length === 0 ? <div className="muted">No agent has worked on this campaign today.</div> : (
         <table className="mini">

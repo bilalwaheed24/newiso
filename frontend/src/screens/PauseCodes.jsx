@@ -49,9 +49,9 @@ export function PauseCodes({ onLogout }) {
     setEditing(null);
   }, "Pause reason saved.");
   const remove = (r) => setAsk({
-    title: `Delete "${r.pause_code_name}"?`,
-    message: "Agents will no longer see this reason when they pause. Past pauses keep their reason in reports.",
-    run: () => act(() => api(`/api/pause-codes/${encodeURIComponent(campaign)}/${encodeURIComponent(r.pause_code)}`, { method: "DELETE" }), "Pause reason deleted."),
+    title: `Archive "${r.pause_code_name}"?`,
+    message: "Agents will no longer see this reason when they pause. Past pauses keep their reason in reports. Your account manager can bring it back.",
+    run: () => act(() => api(`/api/pause-codes/${encodeURIComponent(campaign)}/${encodeURIComponent(r.pause_code)}`, { method: "DELETE" }), "Pause reason archived."),
   });
 
   return (
@@ -92,7 +92,7 @@ export function PauseCodes({ onLogout }) {
                       <td>{r.pause_code_name}</td>
                       <td>{paidLabel(r.billable)}</td>
                       <td className="actions"><button className="btn-ghost" disabled={busy} onClick={() => setEditing({ ...r })}>Edit</button>
-                        <button className="btn-ghost" disabled={busy} onClick={() => remove(r)}>Delete</button></td>
+                        <button className="btn-ghost" disabled={busy} onClick={() => remove(r)}>Archive</button></td>
                     </>
                   )}
                 </tr>
@@ -113,7 +113,7 @@ export function PauseCodes({ onLogout }) {
           <button className="btn-primary inline" disabled={busy || !form.pause_code || !form.pause_code_name} onClick={add}>Add reason</button>
         </div>
       )}
-      {ask && <ConfirmModal title={ask.title} message={ask.message} confirmLabel="Delete"
+      {ask && <ConfirmModal title={ask.title} message={ask.message} confirmLabel="Archive"
         onCancel={() => setAsk(null)} onConfirm={() => { const a = ask; setAsk(null); a.run(); }} />}
     </div>
   );

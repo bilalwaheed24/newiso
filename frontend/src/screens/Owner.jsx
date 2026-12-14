@@ -119,6 +119,7 @@ export function Owner({ onLogout }) {
       <ClientsCard onLogout={onLogout} reloadKey={clientsKey} />
       <NewClientForm onLogout={onLogout} onCreated={() => setClientsKey((k) => k + 1)} />
       <TemplatesCard onLogout={onLogout} />
+      <ArchivedCard onLogout={onLogout} />
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
 
@@ -404,6 +405,38 @@ function TemplatesCard({ onLogout }) {
           </select></div>
       </div>
       <button className="btn-primary inline" disabled={!f.template_id || !f.name || !f.source_campaign_id} onClick={create}>Save template</button>
+    </div>
+  );
+}
+
+function ArchivedCard({ onLogout }) {
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const load = useCallback(() => {
+    api("/api/owner/archived").then(setRows).catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
+  }, [onLogout]);
+  useEffect(() => { load(); }, [load]);
+  const restore = async (r) => {
+    setErr(""); setMsg("");
+    try { const x = await api("/api/owner/restore", { method: "POST", body: { kind: r.kind, item_id: r.item_id } }); setMsg(`${r.kind} ${r.item_id}: ${x.note}`); load(); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  };
+  const label = { campaign: "Campaign", list: "List", pause_code: "Pause reason", template: "Template" };
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">Archived</h2>
+      <div className="muted" style={{ marginBottom: 8 }}>Clients never delete; they archive. Archived items are off and hidden but stay in reports. Restore brings them back, still off.</div>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      <table className="mini">
+        <thead><tr><th>What</th><th>ID</th><th>Archived</th><th>By</th><th></th></tr></thead>
+        <tbody>
+          {(rows || []).map((r) => <tr key={r.kind + r.item_id}><td>{label[r.kind] || r.kind}</td><td>{r.item_id}</td><td className="muted">{r.archived_at}</td><td className="muted">{r.archived_by}</td>
+            <td><button className="btn-ghost" onClick={() => restore(r)}>Restore</button></td></tr>)}
+          {rows && rows.length === 0 && <tr><td colSpan={5} className="muted">Nothing archived.</td></tr>}
+        </tbody>
+      </table>
     </div>
   );
 }

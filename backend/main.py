@@ -532,6 +532,11 @@ def list_campaigns(ctx: dict = Depends(require_ctx)):
     settings = all_campaign_settings()
     # server-side role filter: clients only see their allowed campaigns
     camps = [c for c in camps if can_see_campaign(ctx, c["campaign_id"])]
+    _arch = archived_ids("campaign")
+    if ctx["role"] != "owner":
+        camps = [c for c in camps if c["campaign_id"] not in _arch]
+    for c in camps:
+        c["archived"] = c["campaign_id"] in _arch
     for c in camps:
         s = settings.get(c["campaign_id"], {})
         c["hopper_count"] = int(hopper.get(c["campaign_id"], 0))
@@ -551,6 +556,8 @@ def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
     new = body.active.upper()
     if new not in ("Y", "N"):
         raise HTTPException(status_code=400, detail="active must be 'Y' or 'N'")
+    if ctx["role"] != "owner" and campaign_id in archived_ids("campaign"):
+        raise HTTPException(status_code=403, detail="This campaign is archived. Ask your account manager to restore it.")
     # locked campaigns can only be toggled by the owner
     if ctx["role"] != "owner" and all_campaign_settings().get(campaign_id, {}).get("locked"):
         raise HTTPException(status_code=403, detail="This campaign is locked by the owner")
@@ -1723,8 +1730,10 @@ def visible_lists(ctx: dict):
                 "SELECT list_id, list_name, campaign_id, active, list_lastcalldate "
                 "FROM vicidial_lists ORDER BY list_id"
             )
+            _arch_l = archived_ids("list")
             lists = [l for l in cur.fetchall()
-                     if can_see_campaign(ctx, l["campaign_id"])]
+                     if can_see_campaign(ctx, l["campaign_id"])
+                     and (ctx["role"] == "owner" or str(l["list_id"]) not in _arch_l)]
             ids = [l["list_id"] for l in lists]
             counts = {}
             if ids:
@@ -1781,6 +1790,7 @@ def visible_lists(ctx: dict):
             "total_leads": total, "new_leads": new_cnt,
             "hopper_count": hop, "last_call_date": last_call,
             "campaign_missing": campaign_missing, "warning": warn,
+            "archived": str(l["list_id"]) in _arch_l,
         })
     return out
 
@@ -2419,6 +2429,8 @@ def set_list_active(list_id: str, body: ListActiveIn, request: Request,
     if ctx["role"] != "owner" and all_campaign_settings().get(lst["campaign_id"], {}).get("locked"):
         raise HTTPException(status_code=403,
                             detail="This campaign is locked by the owner, so its lists cannot be changed.")
+    if ctx["role"] != "owner" and (str(lst["list_id"]) in archived_ids("list") or lst["campaign_id"] in archived_ids("campaign")):
+        raise HTTPException(status_code=403, detail="This list is archived. Ask your account manager to restore it.")
     old = lst["active"]
     if old != new:
         conn = get_conn()
@@ -2540,6 +2552,8 @@ def lead_edit(lead_id: int, body: LeadEditIn, request: Request, ctx: dict = Depe
 
 @app.get("/api/campaigns/{campaign_id}/card")
 def campaign_card(campaign_id: str, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner" and campaign_id in archived_ids("campaign"):
+        raise HTTPException(status_code=404, detail="This campaign is archived.")
     if not can_see_campaign(ctx, campaign_id):
         raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
     conn = get_conn()
@@ -2595,6 +2609,8 @@ def _camp_change_allowed(ctx, campaign_id):
         raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
     if ctx["role"] != "owner" and all_campaign_settings().get(campaign_id, {}).get("locked"):
         raise HTTPException(status_code=403, detail="This campaign is locked by the owner.")
+    if ctx["role"] != "owner" and campaign_id in archived_ids("campaign"):
+        raise HTTPException(status_code=403, detail="This campaign is archived.")
 
 
 @app.get("/api/campaigns/{campaign_id}/calling-hours")
@@ -2714,18 +2730,8 @@ def pause_edit(campaign_id: str, code: str, body: PauseIn, request: Request, ctx
 
 @app.delete("/api/pause-codes/{campaign_id}/{code}")
 def pause_delete(campaign_id: str, code: str, request: Request, ctx: dict = Depends(require_ctx)):
-    _camp_change_allowed(ctx, campaign_id)
-    old = _pause_rows("campaign_id=%s AND pause_code=%s", [campaign_id, code])
-    if not old:
-        raise HTTPException(status_code=404, detail="This pause reason was not found.")
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM vicidial_pause_codes WHERE campaign_id=%s AND pause_code=%s", (campaign_id, code))
-    finally:
-        conn.close()
-    log_change(ctx["user"], "pause_codes", "delete", f"{campaign_id}/{code}", old=old[0]["pause_code_name"], request=request)
-    return {"ok": True}
+    """Delete in the portal = archive: agents stop seeing it; the owner can restore it."""
+    return archive_item(ArchiveIn(kind="pause_code", item_id=f"{campaign_id}/{code}"), request, ctx)
 
 
 
@@ -3107,6 +3113,8 @@ def campaign_status_choices(campaign_id):
 
 @app.get("/api/campaigns/{campaign_id}/page")
 def campaign_page(campaign_id: str, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner" and campaign_id in archived_ids("campaign"):
+        raise HTTPException(status_code=404, detail="This campaign is archived.")
     if not can_see_campaign(ctx, campaign_id):
         raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
     conn = get_conn()
@@ -3849,6 +3857,138 @@ def campaign_copy(campaign_id: str, body: NewCampaignIn, request: Request, ctx: 
     if not can_see_campaign(ctx, campaign_id) or campaign_id in archived_ids("campaign") and ctx["role"] != "owner":
         raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
     return _create_campaign(ctx, campaign_id, body, request, "copy")
+
+
+
+# ---------------------------------------------------------------------------
+# T3: "delete" = archive (off + hidden; owner can restore). Never a hard delete.
+# ---------------------------------------------------------------------------
+ARCHIVE_KINDS = {"campaign", "list", "pause_code", "template"}
+
+
+def _archive_row(kind, item_id, user, data=None):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO archived_items (kind, item_id, archived_at, archived_by, data) VALUES (%s,%s,%s,%s,%s) "
+                        "ON DUPLICATE KEY UPDATE archived_at=VALUES(archived_at), archived_by=VALUES(archived_by), data=VALUES(data)",
+                        (kind, item_id, datetime.now(), user, json.dumps(data) if data is not None else None))
+    finally:
+        conn.close()
+
+
+class ArchiveIn(BaseModel):
+    kind: str
+    item_id: str
+
+
+@app.post("/api/archive")
+def archive_item(body: ArchiveIn, request: Request, ctx: dict = Depends(require_ctx)):
+    kind, iid = body.kind, (body.item_id or "").strip()
+    if kind not in ARCHIVE_KINDS:
+        raise HTTPException(status_code=400, detail="This cannot be archived.")
+    if iid in archived_ids(kind):
+        raise HTTPException(status_code=409, detail="This is already archived.")
+    if kind == "campaign":
+        _camp_change_allowed(ctx, iid)
+        if not _campaign_exists(iid):
+            raise HTTPException(status_code=404, detail="This campaign was not found.")
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE vicidial_campaigns SET active='N' WHERE campaign_id=%s", (iid,))
+        finally:
+            conn.close()
+        _archive_row(kind, iid, ctx["user"])
+    elif kind == "list":
+        lst = get_list(re.sub(r"\D", "", iid))
+        if not lst:
+            raise HTTPException(status_code=404, detail="This list was not found.")
+        _camp_change_allowed(ctx, lst["campaign_id"])
+        iid = str(lst["list_id"])
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE vicidial_lists SET active='N' WHERE list_id=%s", (iid,))
+        finally:
+            conn.close()
+        _archive_row(kind, iid, ctx["user"])
+    elif kind == "pause_code":
+        if "/" not in iid:
+            raise HTTPException(status_code=400, detail="Give campaign/code.")
+        cid, code = iid.split("/", 1)
+        _camp_change_allowed(ctx, cid)
+        old = _pause_rows("campaign_id=%s AND pause_code=%s", [cid, code])
+        if not old:
+            raise HTTPException(status_code=404, detail="This pause reason was not found.")
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM vicidial_pause_codes WHERE campaign_id=%s AND pause_code=%s", (cid, code))
+                full = cur.fetchone()
+                cur.execute("DELETE FROM vicidial_pause_codes WHERE campaign_id=%s AND pause_code=%s", (cid, code))
+        finally:
+            conn.close()
+        _archive_row(kind, iid, ctx["user"], data={k: (str(v) if v is not None else None) for k, v in full.items()})
+    elif kind == "template":
+        if ctx["role"] != "owner":
+            raise HTTPException(status_code=403, detail="Only the owner can archive templates.")
+        if not any(t["template_id"] == iid for t in templates_all()):
+            raise HTTPException(status_code=404, detail="This template was not found.")
+        _archive_row(kind, iid, ctx["user"])
+    log_change(ctx["user"], "archive", kind, iid, new="archived", request=request)
+    return {"ok": True, "kind": kind, "item_id": iid, "archived": True}
+
+
+@app.get("/api/owner/archived")
+def owner_archived(ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind, item_id, archived_at, archived_by FROM archived_items ORDER BY archived_at DESC")
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    for r in rows:
+        r["archived_at"] = r["archived_at"].isoformat(sep=" ") if r["archived_at"] else None
+    return rows
+
+
+@app.post("/api/owner/restore")
+def owner_restore(body: ArchiveIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can restore.")
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT data FROM archived_items WHERE kind=%s AND item_id=%s", (body.kind, body.item_id))
+            r = cur.fetchone()
+    finally:
+        conn.close()
+    if not r:
+        raise HTTPException(status_code=404, detail="This is not archived.")
+    if body.kind == "pause_code" and r["data"]:
+        row = {k: v for k, v in json.loads(r["data"]).items() if v is not None}
+        cols = list(row.keys())
+        if _pause_rows("campaign_id=%s AND pause_code=%s", [row.get("campaign_id"), row.get("pause_code")]):
+            raise HTTPException(status_code=409, detail="A pause reason with that code exists again; rename one first.")
+        c2 = get_conn()
+        try:
+            with c2.cursor() as cur:
+                cur.execute("INSERT INTO vicidial_pause_codes (" + ",".join(f"`{c}`" for c in cols) + ") VALUES (" +
+                            ",".join(["%s"] * len(cols)) + ")", [row[c] for c in cols])
+        finally:
+            c2.close()
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM archived_items WHERE kind=%s AND item_id=%s", (body.kind, body.item_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "archive", "restore", f"{body.kind}:{body.item_id}", new="restored (still off)", request=request)
+    return {"ok": True, "note": "Restored. It stays off until it is turned on."}
 
 
 

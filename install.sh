@@ -150,7 +150,8 @@ CREATE TABLE IF NOT EXISTS client_limits (
   disabled TINYINT NOT NULL DEFAULT 0, updated_at DATETIME, updated_by VARCHAR(60));
 CREATE TABLE IF NOT EXISTS archived_items (
   kind VARCHAR(20) NOT NULL, item_id VARCHAR(40) NOT NULL, archived_at DATETIME NOT NULL,
-  archived_by VARCHAR(60) NOT NULL, PRIMARY KEY (kind, item_id));
+  archived_by VARCHAR(60) NOT NULL, data TEXT NULL, PRIMARY KEY (kind, item_id));
+ALTER TABLE archived_items ADD COLUMN IF NOT EXISTS data TEXT NULL;
 CREATE TABLE IF NOT EXISTS client_disable_log (
   user_group VARCHAR(40) NOT NULL, kind VARCHAR(20) NOT NULL, item_id VARCHAR(40) NOT NULL, at DATETIME NOT NULL,
   PRIMARY KEY (user_group, kind, item_id));
@@ -203,7 +204,7 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.user_login TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $PANEL_DB.list_reset_log TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.client_limits TO 'panel'@'$H';
-    GRANT SELECT, INSERT, DELETE ON $PANEL_DB.archived_items TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.archived_items TO 'panel'@'$H';
     GRANT SELECT, INSERT, DELETE ON $PANEL_DB.client_disable_log TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $PANEL_DB.campaign_templates TO 'panel'@'$H';"
 done

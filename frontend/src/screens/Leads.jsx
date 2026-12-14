@@ -246,6 +246,14 @@ function NewList({ onLogout, onCreated, isOwner }) {
 export function Leads({ onLogout, auth }) {
   const [lists, setLists] = useState(null);
   const [askReset, setAskReset] = useState(null);
+  const [askArch, setAskArch] = useState(null);
+  const doArchive = async (l) => {
+    setErr(""); setResetMsg("");
+    try {
+      await api("/api/archive", { method: "POST", body: { kind: "list", item_id: String(l.list_id) } });
+      setResetMsg(`List ${l.list_name} archived. Its leads are kept.`); loadLists();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  };
   const [resetMsg, setResetMsg] = useState("");
   const [listId, setListId] = useState("");
   const [file, setFile] = useState(null);
@@ -311,6 +319,9 @@ export function Leads({ onLogout, auth }) {
       <h1 className="page-title">Leads</h1>
       <ChangeNote />
       {resetMsg && <div className="ok-msg">{resetMsg}</div>}
+      {askArch && <ConfirmModal title={`Archive list "${askArch.list_name}"?`}
+        message="The list is turned off and hidden. Its leads are kept and stay in your reports. Only your account manager can bring it back."
+        confirmLabel="Archive" onCancel={() => setAskArch(null)} onConfirm={() => { const l = askArch; setAskArch(null); doArchive(l); }} />}
       {askReset && <ConfirmModal title={`Call every lead in "${askReset.list_name}" again?`}
         message="All leads in this list become ready to be called again, also the ones already called today. You can do this once a day per list."
         confirmLabel="Reset list" onCancel={() => setAskReset(null)}
@@ -346,7 +357,7 @@ export function Leads({ onLogout, auth }) {
                     <td className="num">{l.total_leads}</td>
                     <td className="num">{l.new_leads}</td>
                     <td className="muted">{l.last_call_date || "—"}</td>
-                    <td><button className="btn-ghost" onClick={() => setAskReset(l)} title="Make every lead in this list callable again">Reset</button></td>
+                    <td><button className="btn-ghost" onClick={() => setAskReset(l)} title="Make every lead in this list callable again">Reset</button><button className="btn-ghost" onClick={() => setAskArch(l)}>Archive</button></td>
                   </tr>
                 ))}
                 {lists.length === 0 && <tr><td colSpan={7} className="muted">No lists yet. Ask your account manager to add a list, then upload a CSV below.</td></tr>}

@@ -17,7 +17,7 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
     pg = ctx.new_page()
     pg.on("pageerror", lambda e: errs.append(str(e)))
     pg.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
-    pg.goto("http://localhost:18080/", wait_until="networkidle")
+    pg.goto("http://localhost:18080/", wait_until="load", timeout=60000); pg.wait_for_selector(".sidebar nav button", timeout=30000)
     names = [b.inner_text().strip() for b in pg.query_selector_all(".sidebar nav button")]
     for n in names:
         pg.click(f".sidebar nav button:text-is('{n}')"); pg.wait_for_timeout(1200)

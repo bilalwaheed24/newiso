@@ -286,7 +286,8 @@ o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked":
 st, b, _ = c.req("DELETE", "/api/pause-codes/ZZTEST/ZZLUN"); check("B3 Pause", "client", "locked campaign: change refused", st == 403, (st, detail(b)))
 o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": False, "dial_min": 1, "dial_max": 2})
 st, b, _ = c.req("DELETE", "/api/pause-codes/ZZTEST/ZZLUN"); check("B3 Pause", "client", "delete pause reason", st == 200 and sql("select count(*) from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code='ZZLUN'") == "0", (st, detail(b)))
-st, b, _ = c.req("DELETE", "/api/pause-codes/ZZTEST/ZZLUN"); check("B3 Pause", "client", "delete again gives not found", st == 404, (st, detail(b)))
+st, b, _ = c.req("DELETE", "/api/pause-codes/ZZTEST/ZZLUN"); check("B3 Pause", "client", "delete again: already archived", st == 409, (st, detail(b)))
+psql("delete from archived_items where kind='pause_code' and item_id like 'ZZTEST/ZZ%'")
 
 
 # ------------------------------------------------------------------ B3b: call-again rules, list reset
@@ -500,6 +501,37 @@ st, b, _ = c.req("POST", "/api/campaigns/TZZT/copy", {"campaign_name": "Template
 st, b, _ = o.req("POST", "/api/campaigns", {"template_id": "ZZT", "campaign_id": "ZZOWN1", "campaign_name": "ZZ Owner made"}); check("T2 New campaign", "owner", "owner creates with a chosen ID", st == 200 and b.get("campaign_id") == "ZZOWN1", (st, detail(b)))
 st, b, _ = o.req("GET", "/api/owner/change-log"); check("T2 New campaign", "owner", "creations are in the change log", "create_from_template" in json.dumps(b) and "copy" in json.dumps(b), "")
 t12_cleanup()
+
+
+# ------------------------------------------------------------------ T3: archive instead of delete
+psql("delete from archived_items where item_id in ('99901','ZZTEST') or item_id like 'ZZTEST/ZZ%'")
+c.req("POST", "/api/pause-codes", {"campaign_id": "ZZTEST", "pause_code": "ZZBRK", "pause_code_name": "Break", "billable": "YES"})
+st, b, _ = c.req("POST", "/api/archive", {"kind": "pause_code", "item_id": "ZZTEST/ZZBRK"})
+check("T3 Archive", "client", "archive pause reason: agents no longer see it", st == 200 and sql("select count(*) from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code='ZZBRK'") == "0", (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/restore", {"kind": "pause_code", "item_id": "ZZTEST/ZZBRK"})
+check("T3 Archive", "owner", "restore pause reason brings it back unchanged", st == 200 and sql("select concat(pause_code_name,'/',billable) from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code='ZZBRK'") == "Break/YES", (st, detail(b)))
+sql("delete from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code='ZZBRK'")
+st, b, _ = c.req("POST", "/api/archive", {"kind": "list", "item_id": "998"}); check("T3 Archive", "client", "archive other client's list refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/archive", {"kind": "campaign", "item_id": "1001"}); check("T3 Archive", "client", "archive other client's campaign refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/archive", {"kind": "template", "item_id": "ZZT"}); check("T3 Archive", "client", "client cannot archive templates", st in (403, 404), (st, detail(b)))
+st, b, _ = c.req("POST", "/api/archive", {"kind": "user", "item_id": "zz_client_agent1"}); check("T3 Archive", "client", "unknown kind refused", st == 400, (st, detail(b)))
+leads_before = sql("select count(*) from vicidial_list where list_id=99901")
+st, b, _ = c.req("POST", "/api/archive", {"kind": "list", "item_id": "99901"})
+check("T3 Archive", "client", "archive own list: off, leads kept", st == 200 and sql("select active from vicidial_lists where list_id=99901") == "N" and sql("select count(*) from vicidial_list where list_id=99901") == leads_before, (st, detail(b)))
+check("T3 Archive", "client", "archived list hidden from the client", "99901" not in json.dumps(c.req("GET", "/api/lists")[1]), "")
+st, b, _ = c.req("POST", "/api/lists/99901/active", {"active": "Y"}); check("T3 Archive", "client", "archived list cannot be turned on by the client", st == 403, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/lists"); check("T3 Archive", "owner", "owner still sees the archived list, marked", any(str(l["list_id"]) == "99901" and l.get("archived") for l in b), "")
+st, b, _ = c.req("POST", "/api/archive", {"kind": "list", "item_id": "99901"}); check("T3 Archive", "client", "archive twice refused", st == 409, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/owner/restore", {"kind": "list", "item_id": "99901"}); check("T3 Archive", "client", "client cannot restore", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/restore", {"kind": "list", "item_id": "99901"}); check("T3 Archive", "owner", "owner restores list (still off)", st == 200 and "99901" in json.dumps(c.req("GET", "/api/lists")[1]) and sql("select active from vicidial_lists where list_id=99901") == "N", (st, detail(b)))
+st, b, _ = c.req("POST", "/api/archive", {"kind": "campaign", "item_id": "ZZTEST"})
+check("T3 Archive", "client", "archive own campaign: turned off", st == 200 and sql("select active from vicidial_campaigns where campaign_id='ZZTEST'") == "N", (st, detail(b)))
+check("T3 Archive", "client", "archived campaign hidden from the client", "ZZTEST" not in json.dumps(c.req("GET", "/api/campaigns")[1]), "")
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "Y"}); check("T3 Archive", "client", "archived campaign cannot be turned on by the client", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/reports/agents?campaign=ZZTEST"); check("T3 Archive", "client", "archived campaign still in the client's reports", st == 200, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/archived"); check("T3 Archive", "owner", "owner sees the archived campaign", any(r["kind"] == "campaign" and r["item_id"] == "ZZTEST" for r in b), "")
+st, b, _ = o.req("POST", "/api/owner/restore", {"kind": "campaign", "item_id": "ZZTEST"}); check("T3 Archive", "owner", "owner restores campaign (still off)", st == 200 and "ZZTEST" in json.dumps(c.req("GET", "/api/campaigns")[1]), (st, detail(b)))
+sql("update vicidial_campaigns set active='Y' where campaign_id='ZZTEST'")
 
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
