@@ -221,3 +221,6 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 .help { font-size: 13px; margin: 4px 0 10px; }
 .calling-hours { margin: 6px 0 12px; }
 .hours-grid { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; }
+
+.redial { margin: 6px 0 14px; }
+.redial input[type=checkbox] { width: auto; }

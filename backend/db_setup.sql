@@ -170,3 +170,8 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 -- B3a (2026-12-14): pause reasons + calling hours
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON asterisk.vicidial_pause_codes TO 'panel'@'localhost';
 -- GRANT SELECT ON asterisk.vicidial_call_times TO 'panel'@'localhost';
+
+-- B3b (2026-12-14): call-again rules + list reset
+-- ALTER TABLE client_panel.campaign_settings ADD COLUMN redial_min_hours DECIMAL(4,1), ADD COLUMN redial_max_attempts TINYINT;
+-- CREATE TABLE client_panel.list_reset_log (id, list_id, reset_at, panel_user); panel_settings list_resets_per_day=1
+-- GRANT SELECT, INSERT, UPDATE, DELETE ON asterisk.vicidial_lead_recycle; GRANT UPDATE (called_since_last_reset) ON asterisk.vicidial_list; GRANT SELECT, INSERT ON client_panel.list_reset_log

@@ -137,6 +137,12 @@ CREATE TABLE IF NOT EXISTS force_pw_change (
   panel_user VARCHAR(20) NOT NULL PRIMARY KEY, created_at DATETIME);
 CREATE TABLE IF NOT EXISTS user_login (
   panel_user VARCHAR(20) NOT NULL PRIMARY KEY, last_login DATETIME, last_ip VARCHAR(45));
+ALTER TABLE campaign_settings ADD COLUMN IF NOT EXISTS redial_min_hours DECIMAL(4,1) DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS redial_max_attempts TINYINT DEFAULT NULL;
+CREATE TABLE IF NOT EXISTS list_reset_log (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, list_id BIGINT NOT NULL, reset_at DATETIME NOT NULL,
+  panel_user VARCHAR(60) NOT NULL, KEY k_list_day (list_id, reset_at));
+INSERT IGNORE INTO panel_settings (skey,svalue,updated_at) VALUES ('list_resets_per_day','1',NOW());
 SQL
 
 # --- 4) Panel MySQL user (least privilege) ---
@@ -151,7 +157,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT ON $DB_NAME.vicidial_user_groups TO 'panel'@'$H';
     GRANT SELECT, UPDATE (active) ON $DB_NAME.vicidial_lists TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $DB_NAME.vicidial_list TO 'panel'@'$H';
-    GRANT UPDATE (first_name, last_name, phone_number, status) ON $DB_NAME.vicidial_list TO 'panel'@'$H';
+    GRANT UPDATE (first_name, last_name, phone_number, status, called_since_last_reset) ON $DB_NAME.vicidial_list TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE, DELETE ON $DB_NAME.vicidial_lead_recycle TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_campaign_statuses TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_live_agents TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_auto_calls TO 'panel'@'$H';
@@ -174,7 +181,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.campaign_settings TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.panel_settings TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.force_pw_change TO 'panel'@'$H';
-    GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.user_login TO 'panel'@'$H';"
+    GRANT SELECT, INSERT, UPDATE, DELETE ON $PANEL_DB.user_login TO 'panel'@'$H';
+    GRANT SELECT, INSERT ON $PANEL_DB.list_reset_log TO 'panel'@'$H';"
 done
 mysql -e "FLUSH PRIVILEGES;"
 

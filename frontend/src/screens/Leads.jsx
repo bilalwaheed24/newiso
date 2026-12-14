@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api, apiForm } from "../api";
-import { ListSwitch, DownloadBtn, ChangeNote } from "../components/common";
+import { ConfirmModal, ListSwitch, DownloadBtn, ChangeNote } from "../components/common";
 
 // ---- B2: edit one lead (name, phone, status) ----
 export function LeadEdit({ lead, onSaved, onCancel, onLogout }) {
@@ -202,6 +202,8 @@ export function AddLead({ lists, onLogout, onAdded }) {
 
 export function Leads({ onLogout }) {
   const [lists, setLists] = useState(null);
+  const [askReset, setAskReset] = useState(null);
+  const [resetMsg, setResetMsg] = useState("");
   const [listId, setListId] = useState("");
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState(null);
@@ -216,6 +218,15 @@ export function Leads({ onLogout }) {
     catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
   }, [onLogout]);
   useEffect(() => { loadLists(); }, [loadLists]);
+
+  const doReset = async (l) => {
+    setErr(""); setResetMsg("");
+    try {
+      const r = await api(`/api/lists/${l.list_id}/reset`, { method: "POST" });
+      setResetMsg(`${l.list_name}: ${r.leads_reset} leads will be called again.`);
+      loadLists();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  };
 
   const selected = lists && lists.find((l) => String(l.list_id) === String(listId));
 
@@ -256,6 +267,11 @@ export function Leads({ onLogout }) {
     <div>
       <h1 className="page-title">Leads</h1>
       <ChangeNote />
+      {resetMsg && <div className="ok-msg">{resetMsg}</div>}
+      {askReset && <ConfirmModal title={`Call every lead in "${askReset.list_name}" again?`}
+        message="All leads in this list become ready to be called again, also the ones already called today. You can do this once a day per list."
+        confirmLabel="Reset list" onCancel={() => setAskReset(null)}
+        onConfirm={() => { const l = askReset; setAskReset(null); doReset(l); }} />}
 
       <div className="card">
         <div className="row-between">
@@ -271,7 +287,7 @@ export function Leads({ onLogout }) {
             <table className="mini">
               <thead><tr>
                 <th>List</th><th>Campaign</th><th>On / Off</th>
-                <th className="num">Total</th><th className="num">New</th><th>Last call</th>
+                <th className="num">Total</th><th className="num">New</th><th>Last call</th><th></th>
               </tr></thead>
               <tbody>
                 {lists.map((l) => (
@@ -287,9 +303,10 @@ export function Leads({ onLogout }) {
                     <td className="num">{l.total_leads}</td>
                     <td className="num">{l.new_leads}</td>
                     <td className="muted">{l.last_call_date || "—"}</td>
+                    <td><button className="btn-ghost" onClick={() => setAskReset(l)} title="Make every lead in this list callable again">Reset</button></td>
                   </tr>
                 ))}
-                {lists.length === 0 && <tr><td colSpan={6} className="muted">No lists.</td></tr>}
+                {lists.length === 0 && <tr><td colSpan={7} className="muted">No lists yet. Ask your account manager to add a list, then upload a CSV below.</td></tr>}
               </tbody>
             </table>
           </div>

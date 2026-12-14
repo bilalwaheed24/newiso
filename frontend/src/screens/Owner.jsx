@@ -42,6 +42,27 @@ export function Owner({ onLogout }) {
       .finally(() => setBusy(false));
   };
   const toggleLock = (c) => save(c, { locked: !c.locked });
+  const [redial, setRedial] = useState({});
+  useEffect(() => {
+    (camps || []).forEach((c) => api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/redial`)
+      .then((d) => setRedial((m) => ({ ...m, [c.campaign_id]: d.limits }))).catch(() => {}));
+  }, [camps]);
+  const setRedialLimits = (c) => {
+    const cur = redial[c.campaign_id];
+    const h = window.prompt(`Shortest wait before calling again, in hours, for ${c.campaign_name} (blank = clients cannot change call-again rules):`, cur ? cur.min_hours : "");
+    if (h === null) return;
+    const body = { campaign_id: c.campaign_id, min_hours: null, max_attempts: null };
+    if (h !== "") {
+      const a = window.prompt(`Most extra tries clients may set for ${c.campaign_name} (1-10):`, cur ? cur.max_attempts : "2");
+      if (a === null) return;
+      body.min_hours = Number(h); body.max_attempts = Number(a);
+    }
+    setBusy(true); setErr("");
+    api("/api/owner/redial-limits", { method: "PUT", body })
+      .then((r) => setRedial((m) => ({ ...m, [c.campaign_id]: r.limits })))
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setBusy(false));
+  };
   const setLimits = (c) => {
     const mn = window.prompt(`Min dial level for ${c.campaign_name} (blank = disable client changes):`, c.dial_min ?? "");
     if (mn === null) return;
@@ -89,7 +110,7 @@ export function Owner({ onLogout }) {
         <div className="muted" style={{ marginBottom: 8 }}>Lock a campaign so clients can't toggle it, and set the dial-level range clients may use.</div>
         <div className="table-scroll">
           <table className="mini">
-            <thead><tr><th>Campaign</th><th>Dial lvl</th><th>Locked</th><th>Client dial range</th><th></th></tr></thead>
+            <thead><tr><th>Campaign</th><th>Dial lvl</th><th>Locked</th><th>Client dial range</th><th>Call-again limits</th><th></th></tr></thead>
             <tbody>
               {camps && camps.map((c) => (
                 <tr key={c.campaign_id}>
@@ -97,9 +118,11 @@ export function Owner({ onLogout }) {
                   <td className="num">{c.auto_dial_level}</td>
                   <td>{c.locked ? "🔒 yes" : "no"}</td>
                   <td>{c.dial_min != null ? `${c.dial_min} – ${c.dial_max}` : <span className="muted">disabled</span>}</td>
+                  <td>{redial[c.campaign_id] ? `≥ ${redial[c.campaign_id].min_hours} h, ≤ ${redial[c.campaign_id].max_attempts} tries` : <span className="muted">disabled</span>}</td>
                   <td className="actions">
                     <button className="btn-ghost" disabled={busy} onClick={() => toggleLock(c)}>{c.locked ? "Unlock" : "Lock"}</button>
                     <button className="btn-ghost" disabled={busy} onClick={() => setLimits(c)}>Dial range</button>
+                    <button className="btn-ghost" disabled={busy} onClick={() => setRedialLimits(c)}>Call-again limits</button>
                   </td>
                 </tr>
               ))}

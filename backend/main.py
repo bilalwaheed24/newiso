@@ -2727,6 +2727,195 @@ def pause_delete(campaign_id: str, code: str, request: Request, ctx: dict = Depe
 
 
 
+# ---------------------------------------------------------------------------
+# B3b: redial ("call again") rules within owner limits, and list reset
+# ---------------------------------------------------------------------------
+# plain-word rule -> the VICIdial statuses it covers
+REDIAL_RULES = [
+    ("busy", "Busy", ["B", "AB"]),
+    ("no_answer", "No answer", ["NA", "N"]),
+    ("machine", "Answering machine", ["A", "AA", "AM", "AL"]),
+]
+REDIAL_MAX_HOURS = 12          # vicidial_lead_recycle.attempt_delay is a smallint (seconds)
+REDIAL_HARD_MAX_ATTEMPTS = 10
+
+
+def redial_limits(campaign_id):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT redial_min_hours, redial_max_attempts FROM campaign_settings "
+                        "WHERE campaign_id=%s", (campaign_id,))
+            r = cur.fetchone()
+    finally:
+        conn.close()
+    if not r or r["redial_min_hours"] is None or r["redial_max_attempts"] is None:
+        return None
+    return {"min_hours": float(r["redial_min_hours"]), "max_attempts": int(r["redial_max_attempts"])}
+
+
+def _recycle_rows(campaign_id):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT recycle_id, status, attempt_delay, attempt_maximum, active "
+                        "FROM vicidial_lead_recycle WHERE campaign_id=%s", (campaign_id,))
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+@app.get("/api/campaigns/{campaign_id}/redial")
+def redial_get(campaign_id: str, ctx: dict = Depends(require_ctx)):
+    if not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+    lim = redial_limits(campaign_id)
+    locked = all_campaign_settings().get(campaign_id, {}).get("locked", False)
+    by_status = {r["status"]: r for r in _recycle_rows(campaign_id)}
+    rules = []
+    for key, label, statuses in REDIAL_RULES:
+        r = next((by_status[s] for s in statuses if s in by_status), None)
+        rules.append({"key": key, "label": label,
+                      "active": bool(r and r["active"] == "Y"),
+                      "hours": round(int(r["attempt_delay"]) / 3600, 1) if r else (lim["min_hours"] if lim else 1.0),
+                      "attempts": int(r["attempt_maximum"]) if r else 1})
+    owner = ctx["role"] == "owner"
+    return {"rules": rules, "limits": lim, "editable": owner or (lim is not None and not locked),
+            "note": None if owner or lim else "The owner has not turned on call-again rules for this campaign yet."}
+
+
+class RedialRuleIn(BaseModel):
+    key: str
+    active: bool = False
+    hours: float = 1.0
+    attempts: int = 1
+
+
+class RedialIn(BaseModel):
+    rules: list[RedialRuleIn]
+
+
+@app.put("/api/campaigns/{campaign_id}/redial")
+def redial_set(campaign_id: str, body: RedialIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _camp_change_allowed(ctx, campaign_id)
+    owner = ctx["role"] == "owner"
+    lim = redial_limits(campaign_id)
+    if not owner and lim is None:
+        raise HTTPException(status_code=403, detail="The owner has not turned on call-again rules for this campaign yet.")
+    min_h = lim["min_hours"] if (lim and not owner) else 0.1
+    max_a = lim["max_attempts"] if (lim and not owner) else REDIAL_HARD_MAX_ATTEMPTS
+    known = {k: (label, st) for k, label, st in REDIAL_RULES}
+    plan = []
+    for r in body.rules:
+        if r.key not in known:
+            raise HTTPException(status_code=400, detail="Unknown call-again rule.")
+        label = known[r.key][0]
+        if r.active:
+            if not (min_h <= r.hours <= REDIAL_MAX_HOURS):
+                raise HTTPException(status_code=400, detail=f"{label}: wait between {min_h:g} and {REDIAL_MAX_HOURS} hours.")
+            if not (1 <= r.attempts <= max_a):
+                raise HTTPException(status_code=400, detail=f"{label}: call again 1 to {max_a} times.")
+        plan.append((r, known[r.key][1]))
+    existing = {x["status"]: x for x in _recycle_rows(campaign_id)}
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            for r, statuses in plan:
+                delay = int(round(r.hours * 3600))
+                for st in statuses:
+                    if st in existing:
+                        cur.execute("UPDATE vicidial_lead_recycle SET attempt_delay=%s, attempt_maximum=%s, active=%s "
+                                    "WHERE recycle_id=%s",
+                                    (delay, r.attempts, "Y" if r.active else "N", existing[st]["recycle_id"]))
+                    elif r.active:
+                        cur.execute("INSERT INTO vicidial_lead_recycle (campaign_id, status, attempt_delay, attempt_maximum, active) "
+                                    "VALUES (%s,%s,%s,%s,'Y')", (campaign_id, st, delay, r.attempts))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "redial", "set", campaign_id,
+               new="; ".join(f"{r.key}={'on' if r.active else 'off'}/{r.hours:g}h/{r.attempts}x" for r, _ in plan),
+               request=request)
+    return redial_get(campaign_id, ctx)
+
+
+class RedialLimitIn(BaseModel):
+    campaign_id: str
+    min_hours: float | None = None
+    max_attempts: int | None = None
+
+
+@app.put("/api/owner/redial-limits")
+def owner_redial_limits(body: RedialLimitIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can change this.")
+    if (body.min_hours is None) != (body.max_attempts is None):
+        raise HTTPException(status_code=400, detail="Set both the shortest wait and the most tries, or neither.")
+    if body.min_hours is not None:
+        if not (0.1 <= body.min_hours <= REDIAL_MAX_HOURS) or not (1 <= body.max_attempts <= REDIAL_HARD_MAX_ATTEMPTS):
+            raise HTTPException(status_code=400, detail=f"Shortest wait 0.1-{REDIAL_MAX_HOURS} hours, most tries 1-{REDIAL_HARD_MAX_ATTEMPTS}.")
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO campaign_settings (campaign_id, redial_min_hours, redial_max_attempts, updated_at, updated_by) "
+                        "VALUES (%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE redial_min_hours=VALUES(redial_min_hours), "
+                        "redial_max_attempts=VALUES(redial_max_attempts), updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
+                        (body.campaign_id, body.min_hours, body.max_attempts, datetime.now(), ctx["user"]))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "owner", "redial_limits", body.campaign_id,
+               new=f"min_hours={body.min_hours},max_attempts={body.max_attempts}", request=request)
+    return {"ok": True, "limits": redial_limits(body.campaign_id)}
+
+
+def list_resets_per_day():
+    try:
+        return max(0, int(get_setting("list_resets_per_day", "1")))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _resets_today(list_id):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS c FROM list_reset_log WHERE list_id=%s AND reset_at >= CURDATE()", (list_id,))
+            return int(cur.fetchone()["c"])
+    finally:
+        conn.close()
+
+
+@app.post("/api/lists/{list_id}/reset")
+def list_reset(list_id: str, request: Request, ctx: dict = Depends(require_ctx)):
+    """Make every lead in a list callable again (VICIdial 'reset lead-called-status')."""
+    list_id = re.sub(r"\D", "", list_id)
+    lst = get_list(list_id)
+    if not lst:
+        raise HTTPException(status_code=404, detail="This list was not found.")
+    _camp_change_allowed(ctx, lst["campaign_id"])
+    limit = list_resets_per_day()
+    if ctx["role"] != "owner" and _resets_today(list_id) >= limit:
+        raise HTTPException(status_code=429, detail=(
+            "This list was already reset today. You can reset it again tomorrow." if limit
+            else "Resetting lists is turned off. Ask your account manager."))
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            n = cur.execute("UPDATE vicidial_list SET called_since_last_reset='N' WHERE list_id=%s", (list_id,))
+    finally:
+        conn.close()
+    pc = get_conn(database=PANEL_DB)
+    try:
+        with pc.cursor() as cur:
+            cur.execute("INSERT INTO list_reset_log (list_id, reset_at, panel_user) VALUES (%s,%s,%s)",
+                        (list_id, datetime.now(), ctx["user"]))
+    finally:
+        pc.close()
+    log_change(ctx["user"], "lists", "reset", f"list={list_id}", new=f"{n} leads callable again", request=request)
+    return {"ok": True, "list_id": int(list_id), "leads_reset": n,
+            "resets_left_today": None if ctx["role"] == "owner" else max(0, limit - _resets_today(list_id))}
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)

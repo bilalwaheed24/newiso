@@ -23,6 +23,59 @@ function CallingHours({ campaignId, onLogout }) {
   );
 }
 
+function RedialRules({ campaignId, onLogout }) {
+  const [data, setData] = useState(null);
+  const [rules, setRules] = useState([]);
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => {
+    api(`/api/campaigns/${encodeURIComponent(campaignId)}/redial`).then((d) => { setData(d); setRules(d.rules); })
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
+  }, [campaignId, onLogout]);
+  useEffect(() => { load(); }, [load]);
+  if (!data) return err ? <div className="error">{err}</div> : null;
+  const set = (key, patch) => setRules((rs) => rs.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+  const save = async () => {
+    setBusy(true); setErr(""); setMsg("");
+    try {
+      const d = await api(`/api/campaigns/${encodeURIComponent(campaignId)}/redial`, {
+        method: "PUT", body: { rules: rules.map((r) => ({ key: r.key, active: r.active, hours: Number(r.hours), attempts: Number(r.attempts) })) } });
+      setData(d); setRules(d.rules); setMsg("Call-again rules saved.");
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  const lim = data.limits;
+  return (
+    <div className="redial">
+      <h3 className="sub">Call again automatically</h3>
+      <div className="muted help">
+        If a call is busy, not answered or reaches an answering machine, the dialer can try that customer again later.
+        {lim && <> Allowed for this campaign: wait at least {lim.min_hours} hours, at most {lim.max_attempts} extra tries.</>}
+      </div>
+      {data.note && <div className="muted">{data.note}</div>}
+      <table className="mini">
+        <thead><tr><th>When the call was</th><th>Call again?</th><th>Wait (hours)</th><th>Extra tries</th></tr></thead>
+        <tbody>
+          {rules.map((r) => (
+            <tr key={r.key}>
+              <td>{r.label}</td>
+              <td><input type="checkbox" disabled={!data.editable} checked={r.active} onChange={(e) => set(r.key, { active: e.target.checked })} /></td>
+              <td><input type="number" step="0.5" min={lim ? lim.min_hours : 0.1} max="12" disabled={!data.editable || !r.active}
+                value={r.hours} onChange={(e) => set(r.key, { hours: e.target.value })} style={{ width: 80 }} /></td>
+              <td><input type="number" min="1" max={lim ? lim.max_attempts : 10} disabled={!data.editable || !r.active}
+                value={r.attempts} onChange={(e) => set(r.key, { attempts: e.target.value })} style={{ width: 70 }} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      {data.editable && <button className="btn-primary inline" disabled={busy} onClick={save}>{busy ? "Saving…" : "Save call-again rules"}</button>}
+    </div>
+  );
+}
+
 export function CampaignCard({ campaignId, onLogout }) {
   const [card, setCard] = useState(null);
   const [err, setErr] = useState("");
@@ -54,6 +107,7 @@ export function CampaignCard({ campaignId, onLogout }) {
         </div>
       </div>
       <CallingHours campaignId={campaignId} onLogout={onLogout} />
+      <RedialRules campaignId={campaignId} onLogout={onLogout} />
       <h3 className="sub">Lists in this campaign</h3>
       {card.lists.length === 0
         ? <div className="muted">No lists yet. Add one with your account manager, then upload leads on the Leads screen.</div>
