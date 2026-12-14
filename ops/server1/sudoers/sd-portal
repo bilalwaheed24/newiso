@@ -1,0 +1,3 @@
+# IDRAK A4: the IP-whitelist page may run only this helper, with exactly these arguments (sudo refuses any other arguments).
+# (old rule for firewall.sh removed: nothing used it; firewall.sh runs from systemd as root)
+wwwrun ALL=(root) NOPASSWD: /usr/bin/php /usr/src/firewall/portal_add.php

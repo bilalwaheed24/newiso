@@ -10,3 +10,6 @@ Live change log with backups: /root/before-changes/<date>/CHANGELOG.md on the se
 | apache/vhost-64445.conf | the :64445 block in /etc/apache2/vhosts.d/0000-default-ssl.conf |
 | patches/vdc_db_query.php.diff | /srv/www/htdocs/agc/vdc_db_query.php (A2: generic failed-login text) |
 | php/zz-idrak.ini | /etc/php7/conf.d/zz-idrak.ini (A3: expose_php Off) |
+| firewall/portal_add.php | /usr/src/firewall/portal_add.php (A4: root helper, password check + lockout + dynamicIP write) |
+| firewall/whitelist_ip.php | /srv/www/htdocs/whitelist_ip.php and /srv/www/htdocs/api/whitelist_ip.php (A4) |
+| sudoers/sd-portal | /etc/sudoers.d/sd-portal (A4: only the helper, exact arguments) |
