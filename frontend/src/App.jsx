@@ -1423,8 +1423,10 @@ function Users({ auth, onLogout }) {
                   <td className="muted">{u.last_login ? <span title={u.last_ip ? `from ${u.last_ip}` : ""}>{u.last_login}</span> : "—"}</td>
                   <td><span className={`badge ${u.active === "Y" ? "on" : "off"}`}>{u.active === "Y" ? "active" : "disabled"}</span></td>
                   <td className="actions">
+                    {u.user === auth.user ? <span className="muted">This is you</span> : (<>
                     <button className="btn-ghost" disabled={busy} onClick={() => toggleActive(u)}>{u.active === "Y" ? "Disable" : "Enable"}</button>
                     <button className="btn-ghost" disabled={busy} onClick={() => resetPw(u)}>Reset pw</button>
+                    </>)}
                     {isOwner && <button className="btn-ghost" disabled={busy} onClick={() => assign(u)}>Assign</button>}
                   </td>
                 </tr>
