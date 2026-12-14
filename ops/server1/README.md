@@ -8,3 +8,4 @@ Live change log with backups: /root/before-changes/<date>/CHANGELOG.md on the se
 | apache/zz-idrak-hardening.conf | /etc/apache2/conf.d/zz-idrak-hardening.conf |
 | apache/idrakai-hardening.conf | /etc/apache2/conf.d/idrakai-hardening.conf |
 | apache/vhost-64445.conf | the :64445 block in /etc/apache2/vhosts.d/0000-default-ssl.conf |
+| patches/vdc_db_query.php.diff | /srv/www/htdocs/agc/vdc_db_query.php (A2: generic failed-login text) |

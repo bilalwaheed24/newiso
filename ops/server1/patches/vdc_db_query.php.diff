@@ -1,0 +1,11 @@
+--- /srv/www/htdocs/agc/vdc_db_query.php	2026-06-24 13:52:56.954664054 -0400
++++ /srv/www/htdocs/agc/vdc_db_query.php	2026-12-14 07:18:38.434469878 -0500
+@@ -1581,7 +1581,7 @@
+ 
+ 	if( (strlen($user)<2) or (strlen($pass)<2) or ($auth==0))
+ 		{
+-		echo _QXZ("Invalid Username/Password:")." |$user|$pass|$auth_message|\n";
++		echo _QXZ("Invalid Username/Password:")." login incorrect\n";  # IDRAK A2: no user/pass/SQL echo
+ 		exit;
+ 		}
+ 	else
