@@ -17,3 +17,9 @@ Live change log with backups: /root/before-changes/<date>/CHANGELOG.md on the se
 | logs/logrotate-apache2 | /etc/logrotate.d/apache2 (A5: daily, 30 days) |
 | logs/logrotate-zz-idrak-asterisk | /etc/logrotate.d/zz-idrak-asterisk (A5) |
 | patches/agc-no-password-echo.diff | agc/functions.php + 28 agc/*.php: failed login no longer echoes password or SQL (S1/S2) |
+
+## Web root permissions (2026-12-14)
+`/srv/www/htdocs`: folders 755 root, files without group/world write. Web server (wwwrun) may write only:
+agc/*.txt logs, vicidial/ and VERM/ project_auth_entries.txt, vicidial/listloader_stmts.txt,
+vicidial/ploticus/ (report graphs) and the audio store folder 0XuYV1LrUlScH96lNWY77oKdVTOD92Ht/.
+Known log noise: admin.php "unlink(project_auth_entries.txt): Permission denied" (stock housecleaning).
