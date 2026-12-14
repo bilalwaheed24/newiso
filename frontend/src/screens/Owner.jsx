@@ -47,6 +47,19 @@ export function Owner({ onLogout }) {
     (camps || []).forEach((c) => api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/redial`)
       .then((d) => setRedial((m) => ({ ...m, [c.campaign_id]: d.limits }))).catch(() => {}));
   }, [camps]);
+  const [dsLock, setDsLock] = useState({});
+  useEffect(() => {
+    (camps || []).forEach((c) => api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/page`)
+      .then((d) => setDsLock((m) => ({ ...m, [c.campaign_id]: d.dial_statuses_locked }))).catch(() => {}));
+  }, [camps]);
+  const toggleDsLock = (c) => {
+    const next = !dsLock[c.campaign_id];
+    setBusy(true); setErr("");
+    api("/api/owner/lock-dial-statuses", { method: "PUT", body: { campaign_id: c.campaign_id, locked: next } })
+      .then(() => setDsLock((m) => ({ ...m, [c.campaign_id]: next })))
+      .catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); })
+      .finally(() => setBusy(false));
+  };
   const setRedialLimits = (c) => {
     const cur = redial[c.campaign_id];
     const h = window.prompt(`Shortest wait before calling again, in hours, for ${c.campaign_name} (blank = clients cannot change call-again rules):`, cur ? cur.min_hours : "");
@@ -123,6 +136,7 @@ export function Owner({ onLogout }) {
                     <button className="btn-ghost" disabled={busy} onClick={() => toggleLock(c)}>{c.locked ? "Unlock" : "Lock"}</button>
                     <button className="btn-ghost" disabled={busy} onClick={() => setLimits(c)}>Dial range</button>
                     <button className="btn-ghost" disabled={busy} onClick={() => setRedialLimits(c)}>Call-again limits</button>
+                    <button className="btn-ghost" disabled={busy} onClick={() => toggleDsLock(c)} title="Lock which call results clients may choose to call again">{dsLock[c.campaign_id] ? "Unlock who-gets-called" : "Lock who-gets-called"}</button>
                   </td>
                 </tr>
               ))}

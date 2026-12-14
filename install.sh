@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS force_pw_change (
   panel_user VARCHAR(20) NOT NULL PRIMARY KEY, created_at DATETIME);
 CREATE TABLE IF NOT EXISTS user_login (
   panel_user VARCHAR(20) NOT NULL PRIMARY KEY, last_login DATETIME, last_ip VARCHAR(45));
+ALTER TABLE campaign_settings ADD COLUMN IF NOT EXISTS lock_dial_statuses TINYINT NOT NULL DEFAULT 0;
 ALTER TABLE campaign_settings ADD COLUMN IF NOT EXISTS redial_min_hours DECIMAL(4,1) DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS redial_max_attempts TINYINT DEFAULT NULL;
 CREATE TABLE IF NOT EXISTS list_reset_log (
@@ -153,7 +154,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT ON $DB_NAME.vicidial_users TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_hopper TO 'panel'@'$H';
     GRANT SELECT, UPDATE (active) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
-    GRANT UPDATE (auto_dial_level) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
+    GRANT UPDATE (auto_dial_level, campaign_name, campaign_description, dial_statuses, lead_order) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
+    GRANT SELECT ON $DB_NAME.vicidial_scripts TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_user_groups TO 'panel'@'$H';
     GRANT SELECT, UPDATE (active) ON $DB_NAME.vicidial_lists TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $DB_NAME.vicidial_list TO 'panel'@'$H';

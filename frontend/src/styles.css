@@ -224,3 +224,12 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
 
 .redial { margin: 6px 0 14px; }
 .redial input[type=checkbox] { width: auto; }
+
+/* M1: campaign settings */
+.camp-settings { margin: 4px 0 14px; padding-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,.06); }
+.kv { margin: 6px 0; font-size: 14px; }
+.kv .muted { display: inline-block; min-width: 140px; }
+.radio { display: inline-flex; align-items: center; gap: 4px; margin-right: 16px; font-size: 14px; }
+.radio input { width: auto; }
+.status-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 2px 12px; margin: 4px 0 10px; }
+.status-grid .check-row { margin: 0; font-size: 13px; }

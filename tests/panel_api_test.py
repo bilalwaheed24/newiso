@@ -355,6 +355,39 @@ st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "zz_copy3"
 o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": 3})
 sql("delete from vicidial_users where user in ('zz_copy1','zz_copy2','zz_copy3')"); psql("delete from force_pw_change where panel_user like 'zz_copy%'")
 
+
+# ------------------------------------------------------------------ M1: campaign page
+orig_camp = sql("select concat_ws('|',campaign_name,campaign_description,dial_statuses,lead_order) from vicidial_campaigns where campaign_id='ZZTEST'")
+st, b, _ = c.req("GET", "/api/campaigns/ZZTEST/page")
+ok = st == 200 and b.get("dial_method_words") and b.get("list_order") in ("newest", "oldest", "random", "custom") and len(b.get("dial_statuses", [])) > 5 and "agents_today" in b and any(str(l["list_id"]) == "99901" for l in b.get("lists", []))
+check("M1 Campaign page", "client", "own campaign page: dial method in words, list order, call results, lists, agents today", ok, (st, str(b)[:160]))
+for k in ("dial_prefix", "manual_dial_prefix", "carrier", "campaign_cid", "server_ip"):
+    if k in json.dumps(b):
+        check("M1 Campaign page", "client", f"page does not expose {k}", False, k)
+check("M1 Campaign page", "client", "page has no carrier/prefix/caller-ID/server fields", not any(k in json.dumps(b) for k in ("dial_prefix", "carrier", "campaign_cid", "server_ip")), "")
+st, b, _ = c.req("GET", "/api/campaigns/1001/page"); check("M1 Campaign page", "client", "other client's campaign page refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"campaign_name": "ZZ Test renamed", "campaign_description": "Fake test campaign", "list_order": "newest", "dial_statuses": ["NEW", "NA", "B"]})
+row = sql("select concat_ws('|',campaign_name,campaign_description,dial_statuses,lead_order) from vicidial_campaigns where campaign_id='ZZTEST'")
+check("M1 Campaign page", "client", "save name, description, newest-first, call results (read back)", st == 200 and row == "ZZ Test renamed|Fake test campaign| NEW NA B -|DOWN", (st, row))
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"list_order": "sideways"}); check("M1 Campaign page", "client", "unknown list order refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"dial_statuses": ["NEW", "HACKED"]}); check("M1 Campaign page", "client", "call result not in the list refused", st == 400, (st, detail(b)))
+check("M1 Campaign page", "client", "Do-Not-Call results are not offered", not any(x["status"].startswith("DNC") or "do not call" in (x["status_name"] or "").lower() for x in c.req("GET", "/api/campaigns/ZZTEST/page")[1]["dial_statuses"]), "")
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"dial_statuses": ["NEW", "DNC"]}); check("M1 Campaign page", "client", "choosing a Do-Not-Call result is refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"dial_statuses": []}); check("M1 Campaign page", "client", "empty call results refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"campaign_name": "x"}); check("M1 Campaign page", "client", "too-short name refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/campaigns/1001/page", {"campaign_name": "Hacked"}); check("M1 Campaign page", "client", "change other client's campaign refused", st == 403 and sql("select campaign_name from vicidial_campaigns where campaign_id='1001'") == "Outbound", (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/owner/lock-dial-statuses", {"campaign_id": "ZZTEST", "locked": True}); check("M1 Campaign page", "client", "client cannot lock call results", st == 403, (st, detail(b)))
+o.req("PUT", "/api/owner/lock-dial-statuses", {"campaign_id": "ZZTEST", "locked": True})
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"dial_statuses": ["NEW"]}); check("M1 Campaign page", "client", "locked call results: change refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"campaign_description": "Still editable"}); check("M1 Campaign page", "client", "other settings still editable while call results are locked", st == 200, (st, detail(b)))
+st, b, _ = o.req("PUT", "/api/campaigns/ZZTEST/page", {"dial_statuses": ["NEW", "NA"]}); check("M1 Campaign page", "owner", "owner can change locked call results", st == 200, (st, detail(b)))
+o.req("PUT", "/api/owner/lock-dial-statuses", {"campaign_id": "ZZTEST", "locked": False})
+o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": True, "dial_min": 1, "dial_max": 2})
+st, b, _ = c.req("PUT", "/api/campaigns/ZZTEST/page", {"campaign_description": "no"}); check("M1 Campaign page", "client", "locked campaign: settings refused", st == 403, (st, detail(b)))
+o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": False, "dial_min": 1, "dial_max": 2})
+n_, d_, ds_, lo_ = orig_camp.split("|")
+sql(f"update vicidial_campaigns set campaign_name='{n_}', campaign_description='{d_}', dial_statuses='{ds_}', lead_order='{lo_}' where campaign_id='ZZTEST'")
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

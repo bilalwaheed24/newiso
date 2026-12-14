@@ -3060,6 +3060,188 @@ def copy_user(username: str, body: CopyUserIn, request: Request, ctx: dict = Dep
 
 
 
+# ---------------------------------------------------------------------------
+# M1: client campaign page (settings in plain words)
+# ---------------------------------------------------------------------------
+LIST_ORDER = {"newest": "DOWN", "oldest": "UP", "random": "RANDOM"}
+LIST_ORDER_BACK = {v: k for k, v in LIST_ORDER.items()}
+DIAL_METHOD_WORDS = {
+    "MANUAL": "Manual: agents dial one number at a time.",
+    "RATIO": "Automatic: the dialer calls several numbers per free agent (the dial level).",
+    "ADAPT_HARD_LIMIT": "Automatic: the dialer adjusts its speed and never goes over the dropped-call limit.",
+    "ADAPT_TAPERED": "Automatic: the dialer adjusts its speed, strict early in the day, looser later.",
+    "ADAPT_AVERAGE": "Automatic: the dialer adjusts its speed to keep dropped calls near the target.",
+    "INBOUND_MAN": "Inbound calls, and agents can also dial by hand.",
+}
+
+
+def campaign_lock_flags(campaign_id):
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT locked, lock_dial_statuses FROM campaign_settings WHERE campaign_id=%s", (campaign_id,))
+            r = cur.fetchone()
+    finally:
+        conn.close()
+    return {"locked": bool(r and r["locked"]), "lock_dial_statuses": bool(r and r["lock_dial_statuses"])}
+
+
+def _is_dnc_status(st, name):
+    """Do-Not-Call results must never be offered as 'call again'."""
+    return (st or "").upper().startswith("DNC") or "do not call" in (name or "").lower()
+
+
+def campaign_status_choices(campaign_id):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status, status_name FROM vicidial_statuses "
+                        "UNION SELECT status, status_name FROM vicidial_campaign_statuses WHERE campaign_id=%s "
+                        "ORDER BY status", (campaign_id,))
+            return [r for r in cur.fetchall() if not _is_dnc_status(r["status"], r["status_name"])]
+    finally:
+        conn.close()
+
+
+@app.get("/api/campaigns/{campaign_id}/page")
+def campaign_page(campaign_id: str, ctx: dict = Depends(require_ctx)):
+    if not can_see_campaign(ctx, campaign_id):
+        raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT campaign_id, campaign_name, campaign_description, active, auto_dial_level, "
+                        "dial_method, dial_statuses, lead_order, campaign_script FROM vicidial_campaigns "
+                        "WHERE campaign_id=%s", (campaign_id,))
+            c = cur.fetchone()
+            if not c:
+                raise HTTPException(status_code=404, detail="This campaign was not found.")
+            script = None
+            if c["campaign_script"]:
+                cur.execute("SELECT script_name FROM vicidial_scripts WHERE script_id=%s", (c["campaign_script"],))
+                r = cur.fetchone()
+                script = (r["script_name"] if r else None) or c["campaign_script"]
+            cur.execute("SELECT a.user, u.full_name, SUM(a.lead_id > 0) AS calls FROM vicidial_agent_log a "
+                        "LEFT JOIN vicidial_users u ON u.user=a.user WHERE a.campaign_id=%s "
+                        "AND a.event_time >= CURDATE() GROUP BY a.user, u.full_name", (campaign_id,))
+            today = {r["user"]: {"user": r["user"], "full_name": r["full_name"] or r["user"],
+                                 "calls": int(r["calls"] or 0), "status": "Signed out"} for r in cur.fetchall()}
+            cur.execute("SELECT l.user, l.status, u.full_name FROM vicidial_live_agents l "
+                        "LEFT JOIN vicidial_users u ON u.user=l.user WHERE l.campaign_id=%s", (campaign_id,))
+            words = {"READY": "Waiting for a call", "INCALL": "On a call", "PAUSED": "Paused", "QUEUE": "On a call",
+                     "CLOSER": "Waiting for a call", "MQUEUE": "On a call"}
+            for r in cur.fetchall():
+                a = today.setdefault(r["user"], {"user": r["user"], "full_name": r["full_name"] or r["user"], "calls": 0})
+                a["status"] = words.get(r["status"], r["status"].title())
+    finally:
+        conn.close()
+    flags = campaign_lock_flags(campaign_id)
+    s = all_campaign_settings().get(campaign_id, {})
+    chosen = set((c["dial_statuses"] or "").split()) - {"-"}
+    owner = ctx["role"] == "owner"
+    return {
+        "campaign_id": c["campaign_id"], "campaign_name": c["campaign_name"],
+        "campaign_description": c["campaign_description"] or "", "active": c["active"],
+        "auto_dial_level": _to_float(c["auto_dial_level"]), "dial_min": s.get("dial_min"), "dial_max": s.get("dial_max"),
+        "dial_method": c["dial_method"],
+        "dial_method_words": DIAL_METHOD_WORDS.get(c["dial_method"], c["dial_method"]),
+        "list_order": LIST_ORDER_BACK.get(c["lead_order"], "custom"), "list_order_raw": c["lead_order"],
+        "dial_statuses": [{"status": r["status"], "status_name": r["status_name"], "checked": r["status"] in chosen}
+                          for r in campaign_status_choices(campaign_id)],
+        "script": script,
+        "agents_today": sorted(today.values(), key=lambda a: -a["calls"]),
+        "lists": [{"list_id": l["list_id"], "list_name": l["list_name"], "active": l["active"],
+                   "total_leads": l["total_leads"], "new_leads": l["new_leads"]}
+                  for l in visible_lists(ctx) if l["campaign_id"] == campaign_id],
+        "locked": flags["locked"], "dial_statuses_locked": flags["lock_dial_statuses"],
+        "can_edit": owner or not flags["locked"],
+        "can_edit_dial_statuses": owner or not (flags["locked"] or flags["lock_dial_statuses"]),
+    }
+
+
+class CampaignPageIn(BaseModel):
+    campaign_name: str | None = None
+    campaign_description: str | None = None
+    list_order: str | None = None
+    dial_statuses: list[str] | None = None
+
+
+@app.put("/api/campaigns/{campaign_id}/page")
+def campaign_page_save(campaign_id: str, body: CampaignPageIn, request: Request, ctx: dict = Depends(require_ctx)):
+    _camp_change_allowed(ctx, campaign_id)
+    cur_page = campaign_page(campaign_id, ctx)
+    changes = {}
+    if body.campaign_name is not None:
+        v = body.campaign_name.strip()
+        if not (2 <= len(v) <= 40):
+            raise HTTPException(status_code=400, detail="The campaign name must be 2-40 characters.")
+        if v != cur_page["campaign_name"]:
+            changes["campaign_name"] = v
+    if body.campaign_description is not None:
+        v = body.campaign_description.strip()
+        if len(v) > 255:
+            raise HTTPException(status_code=400, detail="The description can be at most 255 characters.")
+        if v != cur_page["campaign_description"]:
+            changes["campaign_description"] = v
+    if body.list_order is not None:
+        if body.list_order not in LIST_ORDER:
+            raise HTTPException(status_code=400, detail="Choose newest first, oldest first or random.")
+        if LIST_ORDER[body.list_order] != cur_page["list_order_raw"]:
+            changes["lead_order"] = LIST_ORDER[body.list_order]
+    if body.dial_statuses is not None:
+        if not cur_page["can_edit_dial_statuses"]:
+            raise HTTPException(status_code=403, detail="The owner has locked who gets called again for this campaign.")
+        allowed = {s["status"] for s in cur_page["dial_statuses"]}
+        want = []
+        for st in body.dial_statuses:
+            st = (st or "").strip().upper()
+            if st not in allowed:
+                raise HTTPException(status_code=400, detail="Choose only from the listed call results.")
+            if st not in want:
+                want.append(st)
+        if not want:
+            raise HTTPException(status_code=400, detail="Choose at least one call result, for example New leads.")
+        new_val = " " + " ".join(want) + " -"
+        if set(want) != {s["status"] for s in cur_page["dial_statuses"] if s["checked"]}:
+            changes["dial_statuses"] = new_val
+    if not changes:
+        return {"ok": True, "changed": False, "page": cur_page}
+    cols = ", ".join(f"{k}=%s" for k in changes)        # keys only from the fixed set above
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"UPDATE vicidial_campaigns SET {cols} WHERE campaign_id=%s", (*changes.values(), campaign_id))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "campaigns", "settings", campaign_id,
+               old="; ".join(f"{k}={cur_page.get(k, cur_page.get('list_order_raw') if k == 'lead_order' else '')}" for k in changes)[:255],
+               new="; ".join(f"{k}={v}" for k, v in changes.items())[:255], request=request)
+    return {"ok": True, "changed": True, "page": campaign_page(campaign_id, ctx)}
+
+
+class LockDialStatusesIn(BaseModel):
+    campaign_id: str
+    locked: bool
+
+
+@app.put("/api/owner/lock-dial-statuses")
+def owner_lock_dial_statuses(body: LockDialStatusesIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can change this.")
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO campaign_settings (campaign_id, lock_dial_statuses, updated_at, updated_by) "
+                        "VALUES (%s,%s,%s,%s) ON DUPLICATE KEY UPDATE lock_dial_statuses=VALUES(lock_dial_statuses), "
+                        "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
+                        (body.campaign_id, 1 if body.locked else 0, datetime.now(), ctx["user"]))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "owner", "lock_dial_statuses", body.campaign_id, new=str(body.locked), request=request)
+    return {"ok": True, "campaign_id": body.campaign_id, "locked": body.locked}
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)

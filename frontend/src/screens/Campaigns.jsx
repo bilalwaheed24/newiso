@@ -76,6 +76,77 @@ function RedialRules({ campaignId, onLogout }) {
   );
 }
 
+function CampaignSettings({ campaignId, onLogout }) {
+  const [pg, setPg] = useState(null);
+  const [form, setForm] = useState(null);
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => {
+    api(`/api/campaigns/${encodeURIComponent(campaignId)}/page`).then((d) => {
+      setPg(d);
+      setForm({ campaign_name: d.campaign_name, campaign_description: d.campaign_description, list_order: d.list_order,
+        dial_statuses: d.dial_statuses.filter((x) => x.checked).map((x) => x.status) });
+    }).catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
+  }, [campaignId, onLogout]);
+  useEffect(() => { load(); }, [load]);
+  if (!pg || !form) return err ? <div className="error">{err}</div> : <div className="muted">Loading…</div>;
+  const toggleSt = (st) => setForm((f) => ({ ...f, dial_statuses: f.dial_statuses.includes(st) ? f.dial_statuses.filter((x) => x !== st) : [...f.dial_statuses, st] }));
+  const save = async () => {
+    setBusy(true); setErr(""); setMsg("");
+    const body = { campaign_name: form.campaign_name, campaign_description: form.campaign_description };
+    if (form.list_order !== "custom") body.list_order = form.list_order;
+    if (pg.can_edit_dial_statuses) body.dial_statuses = form.dial_statuses;
+    try {
+      const r = await api(`/api/campaigns/${encodeURIComponent(campaignId)}/page`, { method: "PUT", body });
+      setMsg(r.changed ? "Campaign settings saved." : "Nothing changed.");
+      load();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  const ro = !pg.can_edit;
+  return (
+    <div className="camp-settings">
+      <h3 className="sub">Campaign settings</h3>
+      {pg.locked && <div className="muted help">🔒 The owner has locked this campaign. You can see the settings but not change them.</div>}
+      <div className="filters">
+        <div><label>Name</label><input maxLength={40} disabled={ro} value={form.campaign_name} onChange={(e) => setForm({ ...form, campaign_name: e.target.value })} /></div>
+        <div style={{ flex: 2 }}><label>Description</label><input maxLength={255} disabled={ro} value={form.campaign_description} onChange={(e) => setForm({ ...form, campaign_description: e.target.value })} /></div>
+      </div>
+      <div className="kv"><span className="muted">How it dials</span> {pg.dial_method_words}</div>
+      <div className="kv"><span className="muted">Script agents see</span> {pg.script || "No script"}</div>
+      <div className="kv"><span className="muted">Which leads first</span>
+        {pg.list_order === "custom" && form.list_order === "custom"
+          ? <span> Custom order set by the owner ({pg.list_order_raw})</span>
+          : ["newest", "oldest", "random"].map((o) => (
+            <label key={o} className="radio"><input type="radio" name={`lo-${campaignId}`} disabled={ro} checked={form.list_order === o}
+              onChange={() => setForm({ ...form, list_order: o })} /> {o === "newest" ? "Newest first" : o === "oldest" ? "Oldest first" : "Random"}</label>))}
+      </div>
+      <div className="kv"><span className="muted">Who gets called</span>
+        <span className="help"> Leads whose last result is ticked here can be called (again).
+          {pg.dial_statuses_locked && " 🔒 The owner has locked this."}</span></div>
+      <div className="status-grid">
+        {pg.dial_statuses.map((x) => (
+          <label key={x.status} className="check-row" title={x.status}>
+            <input type="checkbox" disabled={!pg.can_edit_dial_statuses} checked={form.dial_statuses.includes(x.status)} onChange={() => toggleSt(x.status)} />
+            {x.status_name || x.status}
+          </label>
+        ))}
+      </div>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      {pg.can_edit && <button className="btn-primary inline" disabled={busy} onClick={save}>{busy ? "Saving…" : "Save settings"}</button>}
+      <h3 className="sub" style={{ marginTop: 14 }}>Agents today</h3>
+      {pg.agents_today.length === 0 ? <div className="muted">No agent has worked on this campaign today.</div> : (
+        <table className="mini">
+          <thead><tr><th>Agent</th><th>Now</th><th className="num">Calls today</th></tr></thead>
+          <tbody>{pg.agents_today.map((a) => <tr key={a.user}><td>{a.full_name} <span className="muted">({a.user})</span></td><td>{a.status}</td><td className="num">{a.calls}</td></tr>)}</tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
 export function CampaignCard({ campaignId, onLogout }) {
   const [card, setCard] = useState(null);
   const [err, setErr] = useState("");
@@ -90,6 +161,7 @@ export function CampaignCard({ campaignId, onLogout }) {
     setCard((c) => ({ ...c, lists: c.lists.map((l) => (l.list_id === id ? { ...l, active: next } : l)) }));
   return (
     <div className="camp-card">
+      <CampaignSettings campaignId={campaignId} onLogout={onLogout} />
       <div className="camp-stats">
         <div><div className="muted">Last call</div><b>{card.last_call || "No calls yet"}</b></div>
         <div><div className="muted">Calls today</div><b>{card.calls_today}</b></div>

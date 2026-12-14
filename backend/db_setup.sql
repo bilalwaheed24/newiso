@@ -175,3 +175,7 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 -- ALTER TABLE client_panel.campaign_settings ADD COLUMN redial_min_hours DECIMAL(4,1), ADD COLUMN redial_max_attempts TINYINT;
 -- CREATE TABLE client_panel.list_reset_log (id, list_id, reset_at, panel_user); panel_settings list_resets_per_day=1
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON asterisk.vicidial_lead_recycle; GRANT UPDATE (called_since_last_reset) ON asterisk.vicidial_list; GRANT SELECT, INSERT ON client_panel.list_reset_log
+
+-- M1 (2026-12-14): campaign page
+-- ALTER TABLE client_panel.campaign_settings ADD COLUMN lock_dial_statuses TINYINT NOT NULL DEFAULT 0;
+-- GRANT UPDATE (auto_dial_level, campaign_name, campaign_description, dial_statuses, lead_order) ON asterisk.vicidial_campaigns; GRANT SELECT ON asterisk.vicidial_scripts
