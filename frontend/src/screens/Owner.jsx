@@ -118,6 +118,7 @@ export function Owner({ onLogout }) {
       <h1 className="page-title">Owner area</h1>
       <ClientsCard onLogout={onLogout} reloadKey={clientsKey} />
       <NewClientForm onLogout={onLogout} onCreated={() => setClientsKey((k) => k + 1)} />
+      <TemplatesCard onLogout={onLogout} />
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
 
@@ -362,6 +363,47 @@ function NewClientForm({ onLogout, onCreated }) {
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
       <button className="btn-primary inline" disabled={busy || !f.user_group || !f.group_name || !f.m_user || !f.m_full_name || !f.m_password} onClick={create}>Create client</button>
+    </div>
+  );
+}
+
+function TemplatesCard({ onLogout }) {
+  const [rows, setRows] = useState(null);
+  const [camps, setCamps] = useState([]);
+  const [f, setF] = useState({ template_id: "", name: "", source_campaign_id: "", notes: "" });
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const load = useCallback(() => {
+    api("/api/owner/templates").then(setRows).catch((e) => { if (e.status === 401) return onLogout(); setErr(e.message); });
+  }, [onLogout]);
+  useEffect(() => { load(); api("/api/campaigns").then((c) => { setCamps(c); if (c.length) setF((x) => ({ ...x, source_campaign_id: c[0].campaign_id })); }).catch(() => {}); }, [load]);
+  const create = async () => {
+    setErr(""); setMsg("");
+    try { const r = await api("/api/owner/templates", { method: "POST", body: f }); setMsg(`Template ${r.template_id} saved as campaign ${r.campaign_id} (off, hidden from clients).`); setF({ ...f, template_id: "", name: "", notes: "" }); load(); }
+    catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  };
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">Campaign templates</h2>
+      <div className="muted" style={{ marginBottom: 8 }}>A template is a frozen copy of a campaign with all its dialing internals (carrier, dial prefix, caller ID, server, dial method). Clients only see the template name and can start campaigns from the templates you allow them.</div>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      <table className="mini">
+        <thead><tr><th>Template</th><th>Name</th><th>Made from</th><th>Made</th></tr></thead>
+        <tbody>
+          {(rows || []).map((t) => <tr key={t.template_id}><td>{t.template_id} <span className="muted">(campaign T{t.template_id})</span></td><td>{t.name}</td><td className="muted">{t.source_campaign_id}</td><td className="muted">{t.created_at} {t.created_by}</td></tr>)}
+          {rows && rows.length === 0 && <tr><td colSpan={4} className="muted">No templates yet.</td></tr>}
+        </tbody>
+      </table>
+      <div className="filters" style={{ marginTop: 10 }}>
+        <div><label>Template ID</label><input maxLength={7} value={f.template_id} onChange={(e) => setF({ ...f, template_id: e.target.value.toUpperCase() })} placeholder="OUTB" /></div>
+        <div><label>Name clients see</label><input maxLength={40} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Outbound sales" /></div>
+        <div><label>Copy settings from</label>
+          <select value={f.source_campaign_id} onChange={(e) => setF({ ...f, source_campaign_id: e.target.value })}>
+            {camps.map((c) => <option key={c.campaign_id} value={c.campaign_id}>{c.campaign_name} ({c.campaign_id})</option>)}
+          </select></div>
+      </div>
+      <button className="btn-primary inline" disabled={!f.template_id || !f.name || !f.source_campaign_id} onClick={create}>Save template</button>
     </div>
   );
 }

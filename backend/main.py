@@ -3637,6 +3637,221 @@ def owner_enable_client(user_group: str, request: Request, ctx: dict = Depends(r
 
 
 
+# ---------------------------------------------------------------------------
+# T1/T2: campaign templates (owner) and new / copied campaigns (client within limits)
+# ---------------------------------------------------------------------------
+# tables copied with a campaign (campaign_id column); the campaign row itself is copied first
+CAMPAIGN_CHILD_TABLES = ["vicidial_campaign_statuses", "vicidial_campaign_hotkeys",
+                         "vicidial_pause_codes", "vicidial_lead_recycle"]
+_NO_COPY_COLS = {"vicidial_lead_recycle": {"recycle_id"}}
+
+
+def _copy_campaign(src_id, new_id, overrides):
+    """Copy a VICIdial campaign row and its child rows to new_id (no leads, no lists)."""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM vicidial_campaigns WHERE campaign_id=%s", (src_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="The source campaign was not found.")
+            row = {**row, **overrides, "campaign_id": new_id}
+            cols = list(row.keys())
+            cur.execute("INSERT INTO vicidial_campaigns (" + ",".join(f"`{c}`" for c in cols) + ") VALUES (" +
+                        ",".join(["%s"] * len(cols)) + ")", [row[c] for c in cols])
+            cur.execute("INSERT IGNORE INTO vicidial_campaign_stats (campaign_id) VALUES (%s)", (new_id,))
+            for t in CAMPAIGN_CHILD_TABLES:
+                cur.execute(f"SELECT * FROM {t} WHERE campaign_id=%s", (src_id,))
+                for r in cur.fetchall():
+                    r = {k: v for k, v in r.items() if k not in _NO_COPY_COLS.get(t, set())}
+                    r["campaign_id"] = new_id
+                    cs = list(r.keys())
+                    cur.execute(f"INSERT INTO {t} (" + ",".join(f"`{c}`" for c in cs) + ") VALUES (" +
+                                ",".join(["%s"] * len(cs)) + ")", [r[c] for c in cs])
+    finally:
+        conn.close()
+
+
+def _campaign_exists(cid):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM vicidial_campaigns WHERE campaign_id=%s", (cid,))
+            return bool(cur.fetchone())
+    finally:
+        conn.close()
+
+
+def _add_campaign_to_group(user_group, cid):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT allowed_campaigns FROM vicidial_user_groups WHERE user_group=%s", (user_group,))
+            g = cur.fetchone()
+            toks = [t for t in ((g or {}).get("allowed_campaigns") or "").split() if t and t != "-"]
+            if ALL_CAMPAIGNS_TOKEN in toks or cid in toks:
+                return
+            toks.append(cid)
+            cur.execute("UPDATE vicidial_user_groups SET allowed_campaigns=%s WHERE user_group=%s",
+                        (" " + " ".join(toks) + " -", user_group))
+    finally:
+        conn.close()
+
+
+def templates_all():
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT template_id, name, source_campaign_id, notes, created_at, created_by "
+                        "FROM campaign_templates ORDER BY template_id")
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    archived = archived_ids("template")
+    for r in rows:
+        r["archived"] = r["template_id"] in archived
+        r["created_at"] = r["created_at"].isoformat(sep=" ") if r["created_at"] else None
+    return rows
+
+
+def _tpl_campaign_id(tid):
+    return "T" + tid
+
+
+class TemplateIn(BaseModel):
+    template_id: str
+    name: str
+    source_campaign_id: str
+    notes: str = ""
+
+
+@app.get("/api/owner/templates")
+def owner_templates(ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can see templates.")
+    return templates_all()
+
+
+@app.post("/api/owner/templates")
+def owner_template_create(body: TemplateIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can create templates.")
+    tid = (body.template_id or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_]{2,7}", tid):
+        raise HTTPException(status_code=400, detail="Template ID: 2-7 capital letters, digits or _.")
+    if not (2 <= len(body.name.strip()) <= 40):
+        raise HTTPException(status_code=400, detail="Template name: 2-40 characters.")
+    if any(t["template_id"] == tid for t in templates_all()) or _campaign_exists(_tpl_campaign_id(tid)):
+        raise HTTPException(status_code=409, detail="That template ID is already used.")
+    if not _campaign_exists(body.source_campaign_id):
+        raise HTTPException(status_code=404, detail="The source campaign was not found.")
+    # snapshot: an inactive VICIdial campaign that no client group can see
+    _copy_campaign(body.source_campaign_id, _tpl_campaign_id(tid),
+                   {"active": "N", "campaign_name": f"TEMPLATE {body.name.strip()}"[:40],
+                    "campaign_description": f"Panel template {tid} from {body.source_campaign_id}"})
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO campaign_templates (template_id, name, source_campaign_id, notes, created_at, created_by) "
+                        "VALUES (%s,%s,%s,%s,%s,%s)", (tid, body.name.strip(), body.source_campaign_id,
+                                                       (body.notes or "").strip()[:255], datetime.now(), ctx["user"]))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "owner", "template_create", tid, new=f"from {body.source_campaign_id}", request=request)
+    return {"ok": True, "template_id": tid, "campaign_id": _tpl_campaign_id(tid)}
+
+
+@app.get("/api/templates")
+def client_templates(ctx: dict = Depends(require_ctx)):
+    """Templates this account may start a campaign from: names only, no settings."""
+    rows = [t for t in templates_all() if not t["archived"]]
+    if ctx["role"] != "owner":
+        allowed = set(client_limits(ctx["user_group"])["allowed_templates"])
+        rows = [t for t in rows if t["template_id"] in allowed]
+    return [{"template_id": t["template_id"], "name": t["name"]} for t in rows]
+
+
+def _count_client_campaigns(user_group):
+    camps = group_campaigns(user_group) or set()
+    archived = archived_ids("campaign")
+    return sum(1 for c in camps if c not in archived and _campaign_exists(c))
+
+
+def _next_client_campaign_id(user_group):
+    base = re.sub(r"[^A-Z0-9]", "", user_group.upper())[:4] or "C"
+    for n in range(1, 10000):
+        cid = f"{base}{n:0{8 - len(base)}d}"[:8] if len(base) + len(str(n)) <= 8 else None
+        if cid and not _campaign_exists(cid):
+            return cid
+    raise HTTPException(status_code=409, detail="No free campaign ID is left for your account.")
+
+
+class NewCampaignIn(BaseModel):
+    template_id: str | None = None
+    source_campaign_id: str | None = None   # for copy
+    campaign_id: str | None = None          # owner only
+    campaign_name: str
+    campaign_description: str = ""
+    list_order: str | None = None
+    dial_statuses: list[str] | None = None
+    user_group: str | None = None           # owner: which client gets it
+
+
+def _create_campaign(ctx, src_id, body: NewCampaignIn, request, action):
+    owner = ctx["role"] == "owner"
+    name = (body.campaign_name or "").strip()
+    if not (2 <= len(name) <= 40):
+        raise HTTPException(status_code=400, detail="The campaign name must be 2-40 characters.")
+    group = (body.user_group or "").strip() if owner else ctx["user_group"]
+    if not owner:
+        lim = client_limits(group)
+        if lim["max_campaigns"] is not None and _count_client_campaigns(group) >= lim["max_campaigns"]:
+            raise HTTPException(status_code=409, detail=f"You already have the most campaigns allowed ({lim['max_campaigns']}). Archive one you no longer use first.")
+        cid = _next_client_campaign_id(group)
+    else:
+        cid = (body.campaign_id or "").strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_]{2,8}", cid):
+            raise HTTPException(status_code=400, detail="Campaign ID: 2-8 capital letters, digits or _.")
+        if _campaign_exists(cid):
+            raise HTTPException(status_code=409, detail="That campaign ID is already used.")
+    over = {"active": "N", "campaign_name": name, "campaign_description": (body.campaign_description or "").strip()[:255]}
+    if body.list_order is not None:
+        if body.list_order not in LIST_ORDER:
+            raise HTTPException(status_code=400, detail="Choose newest first, oldest first or random.")
+        over["lead_order"] = LIST_ORDER[body.list_order]
+    if body.dial_statuses is not None:
+        allowed = {r["status"] for r in campaign_status_choices(src_id)}
+        want = [s.strip().upper() for s in body.dial_statuses if s and s.strip()]
+        if not want or any(s not in allowed for s in want):
+            raise HTTPException(status_code=400, detail="Choose at least one call result, only from the list.")
+        over["dial_statuses"] = " " + " ".join(dict.fromkeys(want)) + " -"
+    _copy_campaign(src_id, cid, over)
+    if group:
+        _add_campaign_to_group(group, cid)
+    log_change(ctx["user"], "campaigns", action, cid, old=f"from={src_id}", new=f"{name} (off), group={group or '-'}", request=request)
+    return {"ok": True, "campaign_id": cid, "campaign_name": name, "active": "N",
+            "note": "The campaign is off. Add a list with leads, check the settings, then turn it on."}
+
+
+@app.post("/api/campaigns")
+def campaign_create(body: NewCampaignIn, request: Request, ctx: dict = Depends(require_ctx)):
+    tid = (body.template_id or "").strip().upper()
+    tpl = next((t for t in templates_all() if t["template_id"] == tid and not t["archived"]), None)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Choose a template from the list.")
+    if ctx["role"] != "owner" and tid not in client_limits(ctx["user_group"])["allowed_templates"]:
+        raise HTTPException(status_code=403, detail="This template is not available for your account.")
+    return _create_campaign(ctx, _tpl_campaign_id(tid), body, request, "create_from_template")
+
+
+@app.post("/api/campaigns/{campaign_id}/copy")
+def campaign_copy(campaign_id: str, body: NewCampaignIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if not can_see_campaign(ctx, campaign_id) or campaign_id in archived_ids("campaign") and ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+    return _create_campaign(ctx, campaign_id, body, request, "copy")
+
+
+
 # serve the built React frontend (registered last so /api/* wins)
 if os.path.isdir(FRONTEND_DIST):
     _DIST = os.path.abspath(FRONTEND_DIST)

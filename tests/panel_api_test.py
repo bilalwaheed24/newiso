@@ -459,6 +459,48 @@ st, b, _ = S("zz_new_mgr").login(pw=mpw2); check("M3 Turn off", "manager", "mana
 sql("update vicidial_campaigns set active='Y' where campaign_id='ZZTEST'")
 m3_cleanup()
 
+
+# ------------------------------------------------------------------ T1/T2: templates, new campaign, copy campaign
+def t12_cleanup():
+    ids = [x for x in sql("select campaign_id from vicidial_campaigns where campaign_id like 'ZZCL%' or campaign_id in ('TZZT','ZZOWN1')").split("\n") if x]
+    for cid in ids:
+        for t in ("vicidial_campaign_statuses", "vicidial_campaign_hotkeys", "vicidial_pause_codes", "vicidial_lead_recycle", "vicidial_campaign_stats", "vicidial_campaigns"):
+            sql(f"delete from {t} where campaign_id='{cid}'")
+    psql("delete from campaign_templates where template_id in ('ZZT','ZZT2')")
+    sql("update vicidial_user_groups set allowed_campaigns=' ZZTEST -' where user_group='ZZCLIENT'")
+    psql("delete from client_limits where user_group='ZZCLIENT'")
+t12_cleanup()
+st, b, _ = c.req("POST", "/api/owner/templates", {"template_id": "ZZT", "name": "x", "source_campaign_id": "ZZTEST"}); check("T1 Templates", "client", "client cannot create templates", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/owner/templates"); check("T1 Templates", "client", "client cannot list template internals", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/templates", {"template_id": "ZZT", "name": "ZZ Test template", "source_campaign_id": "ZZTEST"})
+ok = st == 200 and sql("select concat(active,'/',dial_prefix,'/',dial_method) from vicidial_campaigns where campaign_id='TZZT'") == "N/0000/MANUAL"
+check("T1 Templates", "owner", "template = frozen, inactive copy TZZT (prefix and method copied)", ok, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/templates", {"template_id": "ZZT", "name": "Again", "source_campaign_id": "ZZTEST"}); check("T1 Templates", "owner", "same template ID refused", st == 409, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/templates", {"template_id": "zz t!", "name": "Bad", "source_campaign_id": "ZZTEST"}); check("T1 Templates", "owner", "bad template ID refused", st == 400, (st, detail(b)))
+check("T1 Templates", "owner", "template campaign is not visible to the client", "TZZT" not in json.dumps(c.req("GET", "/api/campaigns")[1]), "")
+st, b, _ = c.req("GET", "/api/templates"); check("T2 New campaign", "client", "no allowed templates yet: empty list", st == 200 and b == [], (st, b))
+st, b, _ = c.req("POST", "/api/campaigns", {"template_id": "ZZT", "campaign_name": "Mine"}); check("T2 New campaign", "client", "template not allowed for the client: refused", st == 403, (st, detail(b)))
+o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_campaigns": 2, "allowed_templates": ["ZZT"]})
+st, b, _ = c.req("GET", "/api/templates"); check("T2 New campaign", "client", "allowed template listed by name only", st == 200 and b == [{"template_id": "ZZT", "name": "ZZ Test template"}], (st, b))
+st, b, _ = c.req("POST", "/api/campaigns", {"template_id": "NOPE", "campaign_name": "Mine"}); check("T2 New campaign", "client", "unknown template refused", st == 404, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/campaigns", {"template_id": "ZZT", "campaign_name": "ZZ Client new", "campaign_description": "from template", "list_order": "oldest"})
+new_id = b.get("campaign_id") if isinstance(b, dict) else None
+row = sql(f"select concat(active,'/',lead_order,'/',dial_prefix) from vicidial_campaigns where campaign_id='{new_id}'")
+check("T2 New campaign", "client", "new campaign from template: starts off, oldest first, internals from template", st == 200 and row == "N/UP/0000", (st, detail(b), row))
+check("T2 New campaign", "client", "new campaign is added to the client's campaigns", new_id and new_id in sql("select allowed_campaigns from vicidial_user_groups where user_group='ZZCLIENT'") and new_id in json.dumps(c.req("GET", "/api/campaigns")[1]), new_id)
+st, b, _ = c.req("POST", "/api/campaigns", {"template_id": "ZZT", "campaign_name": "Third"}); check("T2 New campaign", "client", "above the campaign limit (2) refused", st == 409, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/copy", {"campaign_name": "Copy over limit"}); check("T2 Copy", "client", "copy above the limit refused", st == 409, (st, detail(b)))
+o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_campaigns": 3, "allowed_templates": ["ZZT"]})
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/copy", {"campaign_name": "ZZ Copy of test"})
+cid2 = b.get("campaign_id") if isinstance(b, dict) else None
+check("T2 Copy", "client", "copy own campaign: off, same settings", st == 200 and sql(f"select concat(active,'/',dial_method,'/',dial_prefix) from vicidial_campaigns where campaign_id='{cid2}'") == "N/MANUAL/0000", (st, detail(b)))
+check("T2 Copy", "client", "copy has no lists or leads", sql(f"select count(*) from vicidial_lists where campaign_id='{cid2}'") == "0", "")
+st, b, _ = c.req("POST", "/api/campaigns/1001/copy", {"campaign_name": "Steal"}); check("T2 Copy", "client", "copy other client's campaign refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("POST", "/api/campaigns/TZZT/copy", {"campaign_name": "Template copy"}); check("T2 Copy", "client", "copy the hidden template campaign directly refused", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/campaigns", {"template_id": "ZZT", "campaign_id": "ZZOWN1", "campaign_name": "ZZ Owner made"}); check("T2 New campaign", "owner", "owner creates with a chosen ID", st == 200 and b.get("campaign_id") == "ZZOWN1", (st, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/change-log"); check("T2 New campaign", "owner", "creations are in the change log", "create_from_template" in json.dumps(b) and "copy" in json.dumps(b), "")
+t12_cleanup()
+
 # agent (level 1) using the panel at all
 ag = S("zz_client_agent1"); st, b, _ = ag.login()
 st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})

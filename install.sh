@@ -154,6 +154,9 @@ CREATE TABLE IF NOT EXISTS archived_items (
 CREATE TABLE IF NOT EXISTS client_disable_log (
   user_group VARCHAR(40) NOT NULL, kind VARCHAR(20) NOT NULL, item_id VARCHAR(40) NOT NULL, at DATETIME NOT NULL,
   PRIMARY KEY (user_group, kind, item_id));
+CREATE TABLE IF NOT EXISTS campaign_templates (
+  template_id VARCHAR(8) NOT NULL PRIMARY KEY, name VARCHAR(40) NOT NULL, source_campaign_id VARCHAR(8) NOT NULL,
+  notes VARCHAR(255), created_at DATETIME, created_by VARCHAR(60));
 SQL
 
 # --- 4) Panel MySQL user (least privilege) ---
@@ -166,7 +169,11 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, UPDATE (active) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT UPDATE (auto_dial_level, campaign_name, campaign_description, dial_statuses, lead_order) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_scripts TO 'panel'@'$H';
-    GRANT SELECT, INSERT ON $DB_NAME.vicidial_user_groups TO 'panel'@'$H';
+    GRANT SELECT, INSERT, UPDATE (allowed_campaigns) ON $DB_NAME.vicidial_user_groups TO 'panel'@'$H';
+    GRANT INSERT ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
+    GRANT INSERT ON $DB_NAME.vicidial_campaign_stats TO 'panel'@'$H';
+    GRANT SELECT, INSERT ON $DB_NAME.vicidial_campaign_statuses TO 'panel'@'$H';
+    GRANT SELECT, INSERT ON $DB_NAME.vicidial_campaign_hotkeys TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE (active) ON $DB_NAME.vicidial_lists TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $DB_NAME.vicidial_list TO 'panel'@'$H';
     GRANT UPDATE (first_name, last_name, phone_number, status, called_since_last_reset) ON $DB_NAME.vicidial_list TO 'panel'@'$H';
@@ -197,7 +204,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, INSERT ON $PANEL_DB.list_reset_log TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE ON $PANEL_DB.client_limits TO 'panel'@'$H';
     GRANT SELECT, INSERT, DELETE ON $PANEL_DB.archived_items TO 'panel'@'$H';
-    GRANT SELECT, INSERT, DELETE ON $PANEL_DB.client_disable_log TO 'panel'@'$H';"
+    GRANT SELECT, INSERT, DELETE ON $PANEL_DB.client_disable_log TO 'panel'@'$H';
+    GRANT SELECT, INSERT ON $PANEL_DB.campaign_templates TO 'panel'@'$H';"
 done
 mysql -e "FLUSH PRIVILEGES;"
 

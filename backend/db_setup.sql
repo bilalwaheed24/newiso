@@ -186,3 +186,6 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 
 -- M3 (2026-12-14): new client + turn client off/on
 -- CREATE TABLE client_panel.client_disable_log (...); GRANT INSERT ON asterisk.vicidial_user_groups; GRANT SELECT, INSERT, DELETE ON client_panel.client_disable_log
+
+-- T1/T2 (2026-12-14): templates + new/copied campaigns
+-- CREATE TABLE client_panel.campaign_templates (...); GRANT INSERT ON vicidial_campaigns, vicidial_campaign_stats; SELECT, INSERT ON vicidial_campaign_statuses, vicidial_campaign_hotkeys; UPDATE (allowed_campaigns) ON vicidial_user_groups

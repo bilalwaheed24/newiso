@@ -104,6 +104,16 @@ function CampaignSettings({ campaignId, onLogout }) {
     } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
     finally { setBusy(false); }
   };
+  const copy = async () => {
+    const name = window.prompt(`Name for the copy of ${pg.campaign_name}:`, `${pg.campaign_name} copy`.slice(0, 40));
+    if (!name) return;
+    setBusy(true); setErr(""); setMsg("");
+    try {
+      const r = await api(`/api/campaigns/${encodeURIComponent(campaignId)}/copy`, { method: "POST", body: { campaign_name: name } });
+      setMsg(`Copy created: ${r.campaign_name} (${r.campaign_id}). ${r.note} Reload the page to see it.`);
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
   const ro = !pg.can_edit;
   return (
     <div className="camp-settings">
@@ -136,6 +146,7 @@ function CampaignSettings({ campaignId, onLogout }) {
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
       {pg.can_edit && <button className="btn-primary inline" disabled={busy} onClick={save}>{busy ? "Saving…" : "Save settings"}</button>}
+      <button className="btn-ghost" disabled={busy} onClick={copy} title="New campaign with the same settings, without lists or leads">Copy this campaign</button>
       <h3 className="sub" style={{ marginTop: 14 }}>Agents today</h3>
       {pg.agents_today.length === 0 ? <div className="muted">No agent has worked on this campaign today.</div> : (
         <table className="mini">
@@ -200,6 +211,54 @@ export function CampaignCard({ campaignId, onLogout }) {
             </tbody>
           </table>
         )}
+    </div>
+  );
+}
+
+function NewCampaign({ onLogout, onCreated, isOwner }) {
+  const [tpls, setTpls] = useState(null);
+  const [f, setF] = useState({ template_id: "", campaign_name: "", campaign_description: "", list_order: "random", campaign_id: "" });
+  const [err, setErr] = useState("");
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api("/api/templates").then((t) => { setTpls(t); if (t.length) setF((x) => ({ ...x, template_id: t[0].template_id })); })
+      .catch((e) => { if (e.status === 401) onLogout(); });
+  }, [onLogout]);
+  if (!tpls) return null;
+  if (tpls.length === 0) return <div className="card" style={{ marginTop: 14 }}><h2 className="sub">New campaign</h2><div className="muted">No campaign templates are available for your account yet. Ask your account manager.</div></div>;
+  const create = async () => {
+    setBusy(true); setErr(""); setMsg("");
+    try {
+      const body = { template_id: f.template_id, campaign_name: f.campaign_name, campaign_description: f.campaign_description, list_order: f.list_order };
+      if (isOwner) body.campaign_id = f.campaign_id;
+      const r = await api("/api/campaigns", { method: "POST", body });
+      setMsg(`Campaign ${r.campaign_name} (${r.campaign_id}) created. ${r.note}`);
+      setF((x) => ({ ...x, campaign_name: "", campaign_description: "", campaign_id: "" }));
+      onCreated && onCreated();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="card" style={{ marginTop: 14 }}>
+      <h2 className="sub">New campaign</h2>
+      <p className="muted help">Start from a ready-made setup. The new campaign starts off, so you can add leads first.</p>
+      <div className="filters">
+        <div><label>Start from</label>
+          <select value={f.template_id} onChange={(e) => setF({ ...f, template_id: e.target.value })}>
+            {tpls.map((t) => <option key={t.template_id} value={t.template_id}>{t.name}</option>)}
+          </select></div>
+        {isOwner && <div><label>Campaign ID</label><input maxLength={8} value={f.campaign_id} onChange={(e) => setF({ ...f, campaign_id: e.target.value.toUpperCase() })} /></div>}
+        <div><label>Name</label><input maxLength={40} value={f.campaign_name} onChange={(e) => setF({ ...f, campaign_name: e.target.value })} /></div>
+        <div style={{ flex: 1 }}><label>Description</label><input maxLength={255} value={f.campaign_description} onChange={(e) => setF({ ...f, campaign_description: e.target.value })} /></div>
+        <div><label>Which leads first</label>
+          <select value={f.list_order} onChange={(e) => setF({ ...f, list_order: e.target.value })}>
+            <option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="random">Random</option>
+          </select></div>
+      </div>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok-msg">{msg}</div>}
+      <button className="btn-primary inline" disabled={busy || f.campaign_name.trim().length < 2 || (isOwner && !f.campaign_id)} onClick={create}>Create campaign</button>
     </div>
   );
 }
@@ -305,6 +364,7 @@ export function Campaigns({ auth, onLogout }) {
           </table>
         )}
       </div>
+      <NewCampaign onLogout={onLogout} onCreated={load} isOwner={isOwner} />
       {confirm && (
         <ConfirmModal title="Are you sure?"
           message={`This stops dialing for ${confirm.campaign_name} (${confirm.campaign_id}). You can turn it back on anytime.`}
