@@ -5308,7 +5308,7 @@ def owner_list_move(list_id: str, body: ListMoveIn, request: Request, ctx: dict 
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("UPDATE vicidial_lists SET campaign_id=%s, list_changedate=NOW() WHERE list_id=%s",
+            cur.execute("UPDATE vicidial_lists SET campaign_id=%s WHERE list_id=%s",
                         (body.campaign_id, lst["list_id"]))
     finally:
         conn.close()

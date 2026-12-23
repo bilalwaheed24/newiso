@@ -731,7 +731,111 @@ st2, b2, _ = ag.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})
 check("Roles", "agent L1", "a plain agent (level 1) cannot turn campaigns on/off", st2 in (403, 401, 409, 428), (st, st2, detail(b2)))
 c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "Y"})
 
+# ------------------------------------------------------------------ v0.9 endpoints (B1, B4, B5, B7, C4, C5, D5)
+# B5 verify: read back what the dialer has, scoped like every other read
+st, b, _ = c.req("GET", "/api/verify?kind=campaign_active&item=ZZTEST")
+check("B5 Verify", "client", "own campaign state read back", st == 200 and b.get("value") == sql("select active from vicidial_campaigns where campaign_id='ZZTEST'"), (st, b))
+st, b, _ = c.req("GET", "/api/verify?kind=campaign_active&item=1001")
+check("B5 Verify", "client", "other client's campaign refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/verify?kind=list_active&item=998")
+check("B5 Verify", "client", "other client's list refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/verify?kind=user_active&item=6666")
+check("B5 Verify", "client", "admin user refused", st == 403, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/verify?kind=dnc&item=ZZTEST&extra=5550100077")
+check("B5 Verify", "client", "DNC check on own campaign", st == 200 and b.get("value") == "0", (st, b))
+st, b, _ = c.req("GET", "/api/verify?kind=nope&item=x")
+check("B5 Verify", "client", "unknown check refused", st == 400, (st, detail(b)))
+
+# B1 owner moves a list (here: 99901 to its own campaign, so nothing really changes)
+sql("update vicidial_lists set active='N' where list_id=99901")
+st, b, _ = c.req("POST", "/api/owner/lists/99901/campaign", {"campaign_id": "ZZTEST"})
+check("B1 Move", "client", "client cannot move lists", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/lists/99901/campaign", {"campaign_id": "NOPE_X"})
+check("B1 Move", "owner", "unknown campaign refused", st == 404, (st, detail(b)))
+sql("update vicidial_lists set active='Y' where list_id=99901")
+st, b, _ = o.req("POST", "/api/owner/lists/99901/campaign", {"campaign_id": "ZZTEST"})
+check("B1 Move", "owner", "a list that is on cannot move", st == 409, (st, detail(b)))
+sql("update vicidial_lists set active='N', campaign_id='ZZGONE' where list_id=99901")   # B1 case: campaign deleted
+st, b, _ = c.req("GET", "/api/lists")
+check("B1 Move", "client", "orphan list is hidden from the client", st == 200 and "99901" not in json.dumps(b), st)
+st, b, _ = o.req("POST", "/api/owner/lists/99901/campaign", {"campaign_id": "ZZTEST"})
+check("B1 Move", "owner", "orphan list (off) moves back to a real campaign, logged",
+      sql("select campaign_id from vicidial_lists where list_id=99901") == "ZZTEST" and st == 200 and psql("select count(*) from change_log where area='lists' and action='move' and target='list=99901' and changed_at > now() - interval 1 minute") != "0", (st, detail(b)))
+
+# B4 recordings search: works, and filters stay inside the client's campaigns
+st, b, _ = c.req("GET", "/api/recordings?phone=5550100001&limit=5")
+check("B4 Rec", "client", "search by phone answers (no 422)", st == 200, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/recordings?campaign=1001")
+check("B4 Rec", "client", "other client's campaign gives nothing", st in (403, 200) and (st == 403 or not (b.get("rows") or b.get("recordings") or [])), (st, str(b)[:120]))
+
+# B7 time zone
+st, b, _ = c.req("GET", "/api/me")
+check("B7 TZ", "client", "/api/me has server and display time zone", st == 200 and b.get("server_tz") and b.get("display_tz"), (st, {k: b.get(k) for k in ("server_tz", "display_tz")}))
+old_tz = psql("select svalue from panel_settings where skey='display_tz'")
+st, b, _ = o.req("PUT", "/api/owner/timezone", {"display_tz": "Mars/Base"})
+check("B7 TZ", "owner", "unknown time zone refused", st == 400, (st, detail(b)))
+st, b, _ = c.req("PUT", "/api/owner/timezone", {"display_tz": "UTC"})
+check("B7 TZ", "client", "client cannot set the owner time zone", st == 403, (st, detail(b)))
+st, b, _ = o.req("PUT", "/api/owner/timezone", {"display_tz": "Asia/Karachi"})
+st2, b2, _ = o.req("GET", "/api/me")
+check("B7 TZ", "owner", "owner time zone saved and shown in /api/me", st == 200 and b2.get("display_tz") == "Asia/Karachi", (st, b2.get("display_tz")))
+if old_tz and old_tz != "NULL":
+    psql(f"update panel_settings set svalue='{old_tz}' where skey='display_tz'")
+else:
+    psql("delete from panel_settings where skey='display_tz'")
+
+# Partial limits save: sending one field must not wipe the others
+before = psql("select concat_ws('|', max_campaigns, max_lists, list_id_min, list_id_max, allowed_templates, timezone) from client_limits where user_group='ZZCLIENT'")
+st, b, _ = o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"allow_bot_toggle": False})
+after = psql("select concat_ws('|', max_campaigns, max_lists, list_id_min, list_id_max, allowed_templates, timezone) from client_limits where user_group='ZZCLIENT'")
+check("Limits", "owner", "saving one field keeps the others", st == 200 and before == after, (st, before, after))
+st, b, _ = o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"timezone": "Not/AZone"})
+check("Limits", "owner", "bad client time zone refused", st == 400, (st, detail(b)))
+st, b, _ = o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"allowed_templates": ["NO_SUCH_TPL"]})
+check("Limits", "owner", "unknown template refused", st == 400, (st, detail(b)))
+
+# C5 readiness
+st, b, _ = o.req("GET", "/api/owner/clients/ZZCLIENT/readiness")
+check("C5 Ready", "owner", "readiness has 8 items with fix texts", st == 200 and len(b.get("items", [])) == 8 and all(i.get("fix") for i in b["items"] if not i["ok"]), (st, len(b.get("items", []))))
+st, b, _ = c.req("GET", "/api/owner/clients/ZZCLIENT/readiness")
+check("C5 Ready", "client", "client cannot read the owner checklist", st == 403, (st, detail(b)))
+st, b, _ = o.req("GET", "/api/owner/clients")
+ag_row = [g for g in b if g.get("user_group") == "agents"] if st == 200 else []
+check("C5 Ready", "owner", "all-campaign group 'agents' is flagged, not a client", ag_row and ag_row[0].get("all_campaigns") and not ag_row[0].get("registered"), ag_row[:1])
+
+# C4 starter content on ZZTEST (script copy + pause reasons), then undo
+old_script = sql("select ifnull(campaign_script,'') from vicidial_campaigns where campaign_id='ZZTEST'")
+src_script = sql("select script_id from vicidial_scripts where active='Y' order by script_id limit 1")
+st, b, _ = c.req("POST", "/api/owner/clients/ZZCLIENT/starter", {"campaign_id": "ZZTEST", "pause_reasons": True})
+check("C4 Starter", "client", "client cannot add starter content", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients/ZZCLIENT/starter", {"campaign_id": "1001", "pause_reasons": True})
+check("C4 Starter", "owner", "campaign of another client refused", st == 400, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients/ZZCLIENT/starter", {"campaign_id": "ZZTEST", "inbound_group": "AGENTDIRECT"})
+check("C4 Starter", "owner", "system queue refused", st == 400, (st, detail(b)))
+pre_pc = sql("select group_concat(pause_code) from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code in ('LUNCH','BREAK','TRAIN')")
+body = {"campaign_id": "ZZTEST", "pause_reasons": True}
+if src_script and src_script != "NULL":
+    body["script_from"] = src_script
+st, b, _ = o.req("POST", "/api/owner/clients/ZZCLIENT/starter", body)
+new_sid = sql("select campaign_script from vicidial_campaigns where campaign_id='ZZTEST'")
+check("C4 Starter", "owner", "pause reasons added (and script copied into the client group)",
+      st == 200 and sql("select count(*) from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code in ('LUNCH','BREAK','TRAIN')") == "3"
+      and ("script_from" not in body or sql(f"select user_group from vicidial_scripts where script_id='{new_sid}'") == "ZZCLIENT"), (st, b))
+if pre_pc in ("", "NULL", None):
+    sql("delete from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code in ('LUNCH','BREAK','TRAIN')")
+if "script_from" in body and new_sid and new_sid != old_script:
+    sql(f"update vicidial_campaigns set campaign_script='{old_script}' where campaign_id='ZZTEST'")
+    sql(f"delete from vicidial_scripts where script_id='{new_sid}' and user_group='ZZCLIENT'")
+
+# D5 change log filters
+st, b, _ = o.req("GET", "/api/owner/change-log?area=lists&action=move&page=1&page_size=5")
+check("D5 Log", "owner", "filter by area and action", st == 200 and b["rows"] and all(r["area"] == "lists" and r["action"] == "move" for r in b["rows"]), (st, b.get("total")))
+st, b, _ = o.req("GET", "/api/owner/change-log?q=list%3D99901&page=1&page_size=5")
+check("D5 Log", "owner", "text search", st == 200 and all("99901" in (r["target"] or "") + str(r["old_value"]) + str(r["new_value"]) for r in b["rows"]) and b["rows"], (st, b.get("total")))
+check("D5 Log", "owner", "filter choices returned", st == 200 and set(b.get("filters", {})) >= {"areas", "actions", "users", "clients"}, list(b.get("filters", {})))
+
 # ------------------------------------------------------------------ cleanup
+sql("update vicidial_lists set campaign_id='ZZTEST' where list_id=99901 and campaign_id='ZZGONE'")   # in case the B1 move failed
 sql("delete from vicidial_list where list_id=99901 and phone_number in ('5550100099','5550100201','5550100202','5550100203')")
 sql("delete from vicidial_campaign_dnc where campaign_id='ZZTEST' and phone_number like '55501000%'")
 sql("delete from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code like 'ZZ%'")
