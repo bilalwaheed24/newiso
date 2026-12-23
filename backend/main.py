@@ -420,6 +420,16 @@ def _same_value(old, new):
         return str(old).strip() == str(new).strip()
 
 
+def _is_test_request(request):
+    """True only for the test suites on the server itself: header X-Panel-Test must carry the proxy secret,
+    so a client can never hide its own changes."""
+    try:
+        given = request.headers.get("x-panel-test", "") if request is not None else ""
+        return bool(PROXY_SECRET and given and hmac.compare_digest(given, PROXY_SECRET))
+    except Exception:
+        return False
+
+
 def log_change(user, area, action, target=None, old=None, new=None, request=None):
     """Write a row to the unified panel change log (never raises)."""
     try:
@@ -427,16 +437,16 @@ def log_change(user, area, action, target=None, old=None, new=None, request=None
         if _same_value(old, new):
             return
         ip = _client_ip(request) if request else None
+        row = (datetime.now(), user, area, action, target,
+               None if old is None else str(old)[:255], None if new is None else str(new)[:255], ip)
         conn = get_conn(database=PANEL_DB)
         with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO change_log (changed_at, panel_user, area, action, "
-                "target, old_value, new_value, client_ip) VALUES "
-                "(%s,%s,%s,%s,%s,%s,%s,%s)",
-                (datetime.now(), user, area, action, target,
-                 None if old is None else str(old)[:255],
-                 None if new is None else str(new)[:255], ip),
-            )
+            if _is_test_request(request):   # automated test suites: kept in the log, hidden from client History
+                cur.execute("INSERT INTO change_log (changed_at, panel_user, area, action, target, old_value, new_value, "
+                            "client_ip, source) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'test')", row)
+            else:
+                cur.execute("INSERT INTO change_log (changed_at, panel_user, area, action, "
+                            "target, old_value, new_value, client_ip) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", row)
         conn.close()
     except Exception:
         pass
@@ -2265,7 +2275,8 @@ def batch_insert(list_id, mapped_rows, campaign_id=None, check_campaign_dnc=Fals
 
 
 @app.post("/api/leads/import")
-async def leads_import(file: UploadFile = File(...),
+async def leads_import(request: Request,
+                       file: UploadFile = File(...),
                        list_id: str = Form(...),
                        mapping: str = Form(...),
                        duplicate_check: str = Form("DUPLIST"),
@@ -2362,6 +2373,8 @@ async def leads_import(file: UploadFile = File(...),
             for (idx, row, reason) in bad_rows:
                 w.writerow([idx, reason] + [row.get(h, "") for h in (headers or [])])
 
+    log_change(ctx["user"], "leads", "import", f"list={list_id}",
+               new=f"added={added} duplicates={duplicates} bad={len(bad_rows)} of {total}", request=request)
     return {
         "list_id": list_id, "total_rows": total,
         "added": added, "duplicates": duplicates,

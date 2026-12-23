@@ -86,6 +86,8 @@ class S:
             data = b"".join(parts); headers["Content-Type"] = f"multipart/form-data; boundary={b}"
         if self.cookie:
             headers["Cookie"] = self.cookie
+        if "X-Panel-Test" not in headers and _proxy_secret():
+            headers["X-Panel-Test"] = _proxy_secret()   # marks test-suite changes in the change log (hidden from client History)
         r = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
         try:
             with self.op.open(r, timeout=60) as resp:

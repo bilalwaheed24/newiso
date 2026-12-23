@@ -170,6 +170,8 @@ CREATE TABLE IF NOT EXISTS carrier_meta (
   dtmf VARCHAR(10) NOT NULL DEFAULT 'rfc2833', prefix VARCHAR(6) NOT NULL, strip TINYINT NOT NULL DEFAULT 0,
   add_digits VARCHAR(10) NOT NULL DEFAULT '', created_at DATETIME, created_by VARCHAR(60), updated_at DATETIME, updated_by VARCHAR(60));
 INSERT IGNORE INTO panel_settings (skey,svalue,updated_at) VALUES ('carrier_apply','0',NOW());
+-- Client Panel v1: changes made by the automated test suites are marked, so client History can hide them
+ALTER TABLE change_log ADD COLUMN IF NOT EXISTS source VARCHAR(10) NULL DEFAULT NULL;
 SQL
 
 # --- 4) Panel MySQL user (least privilege) ---
