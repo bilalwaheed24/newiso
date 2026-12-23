@@ -4,6 +4,23 @@ which lives only on the test server and never in the repo."""
 import json, os, uuid, subprocess, urllib.request, urllib.error
 
 BASE = "http://127.0.0.1:8080"
+APP_DIR = os.environ.get("PANEL_APP_DIR", "/opt/client-panel")
+
+
+def _proxy_secret():
+    try:
+        for l in open(os.path.join(APP_DIR, ".env")):
+            if l.startswith("PANEL_PROXY_SECRET="):
+                return l.strip().split("=", 1)[1]
+    except OSError:
+        pass
+    return ""
+
+
+def as_ip(ip):
+    """Headers that make the panel see a request as coming from `ip`, the way Apache sends them:
+    X-Real-IP plus the proxy secret from the server's .env. Without the secret the panel ignores X-Real-IP."""
+    return {"X-Real-IP": ip, "X-Panel-Proxy": _proxy_secret()}
 CREDS = dict(l.strip().split("=", 1) for l in open(os.environ.get("PANEL_TEST_LOGINS", "/root/idrak-test/logins.txt")) if "=" in l)
 
 

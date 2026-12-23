@@ -54,6 +54,40 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
         if mobile:
             sw = pg.evaluate("document.documentElement.scrollWidth"); iw = pg.evaluate("window.innerWidth")
             out.append(f"owner carriers page width {sw}px on {iw}px")
+    if "--handover" in sys.argv:  # v0.9 handover features; opens forms only, saves nothing
+        def nav(n):
+            if mobile and "open" not in (pg.get_attribute(".sidebar", "class") or ""):
+                pg.click(".menu-toggle"); pg.wait_for_timeout(700)
+            pg.click(f".sidebar nav button:text-is('{n}')"); pg.wait_for_timeout(2500)
+        body = lambda: pg.inner_text("body")
+        out.append("footer: " + (pg.inner_text(".foot") if pg.query_selector(".foot") else "NO FOOTER").replace("\n", " "))
+        out.append("header: " + (pg.inner_text(".top-bar") if pg.query_selector(".top-bar") else "NO HEADER").replace("\n", " | "))
+        nav("Leads"); out.append("leads action cells: " + str(len(pg.query_selector_all("td.actions"))))
+        nav("Bots"); out.append("bots page: " + pg.inner_text("main")[:300].replace("\n", " | "))
+        if "Owner" in names:
+            nav("Owner"); t = body()
+            for k in ["can see all campaigns", "Not a client yet", "Checklist", "Locked sign-ins", "Owner time zone", "New client", "Time zone *", "Allow bot on/off", "Nothing matches", "Area"]:
+                out.append(f"owner has '{k}': {k in t}")
+            row = pg.query_selector("tr:has-text('ZZCLIENT')")
+            if row:
+                row.query_selector("button:text-is('Checklist')").click(); pg.wait_for_timeout(800)
+                cl = pg.query_selector("ul.check-list")
+                out.append("ZZCLIENT checklist: " + (cl.inner_text().replace("\n", " | ") if cl else "MISSING"))
+                pg.query_selector("tr:has-text('ZZCLIENT') button:text-is('Limits')").click(); pg.wait_for_timeout(800)
+                ed = pg.query_selector("h3:has-text('Limits for')")
+                out.append("limits editor: " + (ed.inner_text() if ed else "MISSING") + ", tz select: " + str(bool(pg.query_selector("#tz-ZZCLIENT"))) + ", bot toggle: " + str(bool(pg.query_selector("text=Allow bot on/off"))))
+                pg.click("button:text-is('Cancel')"); pg.wait_for_timeout(300)
+                pg.query_selector("tr:has-text('ZZCLIENT') button:text-is('Starter content')").click(); pg.wait_for_timeout(1500)
+                out.append("starter form: " + str(bool(pg.query_selector("text=Starter content for ZZCLIENT"))))
+                pg.click("button:text-is('Cancel')")
+            else:
+                out.append("ZZCLIENT row: MISSING")
+            for g in ["agents", "ADMIN"]:
+                r = pg.query_selector(f"tr.warn-row:has-text('({g})')")
+                out.append(f"warn row for {g}: {bool(r)}")
+        if mobile:
+            sw = pg.evaluate("document.documentElement.scrollWidth"); iw = pg.evaluate("window.innerWidth")
+            out.append(f"last page width {sw}px on {iw}px")
     if shot: pg.screenshot(path=shot, full_page=False)
     ctx.clear_cookies(); ctx.close()
 print("\n".join(out)); print("errors:", json.dumps(errs))

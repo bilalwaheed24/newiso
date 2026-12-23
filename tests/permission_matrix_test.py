@@ -130,6 +130,22 @@ for who, s_ in (("client", client), ("agent", agent)):
 agent = S("zz_client_agent1"); agent.login()
 st, b, _ = agent.req("GET", "/api/me"); check("agent", "GET /api/me works", st == 200 and b.get("role") == "agent", st)
 
+# point 4: if VICIdial hashes passwords, login says so clearly instead of failing like a wrong password.
+# Checked in-process (patched) so the live system_settings are never touched.
+from starlette.requests import Request as _Rq
+from fastapi import HTTPException as _HE, Response as _Resp
+_orig = main.pass_hash_enabled
+main.pass_hash_enabled = lambda: True
+try:
+    main.login(main.LoginIn(username="zz_hash_probe", password="x"),
+               _Rq({"type": "http", "method": "POST", "path": "/api/login", "headers": [], "client": ("127.0.0.1", 1)}), _Resp())
+    check("anyone", "hashed passwords: login refused with a clear message", False, "no error")
+except _HE as e:
+    check("anyone", "hashed passwords: login refused with a clear message (503, says hashed)", e.status_code == 503 and "hashed" in e.detail, (e.status_code, e.detail))
+finally:
+    main.pass_hash_enabled = _orig
+check("anyone", "this dialer has hashing off (plain compare is valid here)", main.pass_hash_enabled() is False, "")
+
 fails = [r for r in RESULTS if not r[2]]
 print(f"== matrix: {len(RESULTS) - len(fails)} pass, {len(fails)} fail")
 sys.exit(1 if fails else 0)

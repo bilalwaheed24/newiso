@@ -7,7 +7,7 @@ import json, sys, uuid, subprocess, urllib.request, urllib.error, http.cookiejar
 
 import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from panel_api_test_lib import BASE, CREDS, S, sql, psql  # noqa: E402
+from panel_api_test_lib import BASE, CREDS, S, sql, psql, as_ip  # noqa: E402
 RESULTS = []
 
 
@@ -315,7 +315,7 @@ st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "a b", "pa
 st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "zz_copy2", "password": "zz_copy2", "full_name": "Weak"}); check("B3 Copy", "client", "weak password refused", st == 400, (st, detail(b)))
 st, b, _ = c.req("POST", "/api/users/1001/copy", {"user": "zz_copy2", "password": cpw, "full_name": "Steal"}); check("B3 Copy", "client", "copy other client's agent refused", st == 403 and sql("select count(*) from vicidial_users where user='zz_copy2'") == "0", (st, detail(b)))
 st, b, _ = c.req("POST", "/api/users/zz_client/copy", {"user": "zz_copy2", "password": cpw, "full_name": "Manager"}); check("B3 Copy", "client", "copy a manager (self) refused", st == 403, (st, detail(b)))
-o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": int(sql("select count(*) from vicidial_users where user_group='ZZCLIENT' and active='Y' and user_level<9"))})
+o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": int(sql("select count(*) from vicidial_users where user_group='ZZCLIENT' and active='Y' and user_level<7"))})
 st, b, _ = c.req("POST", "/api/users/zz_client_agent1/copy", {"user": "zz_copy3", "password": cpw, "full_name": "Over"}); check("B3 Copy", "client", "agent limit applies to copies", st == 409 and sql("select count(*) from vicidial_users where user='zz_copy3'") == "0", (st, detail(b)))
 o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": 3})
 sql("delete from vicidial_users where user in ('zz_copy1','zz_copy2','zz_copy3')"); psql("delete from force_pw_change where panel_user like 'zz_copy%'")
@@ -392,9 +392,11 @@ def m3_cleanup():
 m3_cleanup()
 mgr_pw = "Mgr" + uuid.uuid4().hex[:12]
 newc = {"user_group": "ZZNEW", "group_name": "ZZ New Client", "allowed_campaigns": ["ZZTEST"], "max_agents": 2, "max_campaigns": 1,
-        "max_lists": 5, "list_id_min": 991000, "list_id_max": 991009, "allowed_templates": [],
+        "max_lists": 5, "list_id_min": 991000, "list_id_max": 991009, "allowed_templates": [], "timezone": "Asia/Karachi",
         "manager": {"user": "zz_new_mgr", "full_name": "ZZ New Manager", "password": mgr_pw}}
 st, b, _ = c.req("POST", "/api/owner/clients", newc); check("M3 New client", "client", "client cannot create clients", st == 403, (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "timezone": None, "max_lists": None}); check("C3 Wizard", "owner", "every limit and the time zone must be filled in", st == 400 and "time zone" in detail(b) and "max lists" in detail(b) and sql("select count(*) from vicidial_user_groups where user_group='ZZNEW'") == "0", (st, detail(b)))
+st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "timezone": "Mars/Base"}); check("C3 Wizard", "owner", "unknown time zone refused", st == 400, (st, detail(b)))
 st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "user_group": "zz new"}); check("M3 New client", "owner", "bad client ID refused", st == 400, (st, detail(b)))
 st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "allowed_campaigns": ["NOPE99"]}); check("M3 New client", "owner", "unknown campaign refused, nothing created", st == 400 and sql("select count(*) from vicidial_user_groups where user_group='ZZNEW'") == "0", (st, detail(b)))
 st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "manager": {**newc["manager"], "password": "zz_new_mgr"}}); check("M3 New client", "owner", "weak manager password refused", st == 400, (st, detail(b)))
@@ -580,6 +582,12 @@ check("N3 Bots", "client", "sees only own bot, no extension or server", st == 20
 check("N3 Bots", "client", "without owner limit: read-only with a note", b.get("can_change") is False and b.get("note"), "")
 st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/status", {"active": True}); check("N3 Bots", "client", "without owner limit: change refused", st == 403, (st, detail(b)))
 o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_bot_lines": 3})
+st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/status", {"active": True}); check("C2 Bots", "client", "line limit alone does not allow on/off", st == 403 and "on/off" in detail(b), (st, detail(b)))
+st, b, _ = c.req("GET", "/api/remote_agents"); check("C2 Bots", "client", "screen gets can_toggle=false, can_change_lines=true", b.get("can_toggle") is False and b.get("can_change_lines") is True, b)
+o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"allow_bot_toggle": True})
+st, b, _ = c.req("GET", "/api/owner/clients"); st, b, _ = o.req("GET", "/api/owner/clients")
+zz = next(g for g in b if g["user_group"] == "ZZCLIENT")
+check("C2 Bots", "owner", "partial save keeps the line limit (3) and sets on/off", zz["limits"]["max_bot_lines"] == 3 and zz["limits"]["allow_bot_toggle"] is True, zz["limits"])
 st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/lines", {"lines": 5}); check("N3 Bots", "client", "lines can be set while off", st == 200 and sql(f"select number_of_lines from vicidial_remote_agents where remote_agent_id={bot}") == "5", (st, detail(b)))
 st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/status", {"active": True}); check("N3 Bots", "client", "turning on above the line limit (5 > 3) refused", st == 409 and sql(f"select status from vicidial_remote_agents where remote_agent_id={bot}") == "INACTIVE", (st, detail(b)))
 st, b, _ = c.req("POST", f"/api/remote_agents/{bot}/lines", {"lines": 3}); check("N3 Bots", "client", "lines 3", st == 200, (st, detail(b)))
@@ -664,24 +672,53 @@ st, b, _ = c.req("GET", "/api/dnc?scope=global"); check("A3 DNC", "client", "glo
 st, b, _ = c.req("GET", "/api/dnc?campaign_id=1001"); check("A3 DNC", "client", "other campaign's DNC refused", st == 403, st)
 st, b, _ = c.req("POST", "/api/dnc", {"scope": "global", "phone": "5550100777"}); check("A3 DNC", "client", "adding to global DNC refused", st == 403 and sql("select count(*) from vicidial_dnc where phone_number='5550100777'") == "0", st)
 st, b, _ = c.req("GET", "/api/user_groups"); check("A2 Users", "client", "only its own group is offered", st == 200 and b == [{"user_group": "ZZCLIENT"}], b)
+_zz_agents_before = psql("select max_agents from agent_limits where user_group='ZZCLIENT'")
 o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": 50})
 st, b, _ = c.req("POST", "/api/users", {"user": "zz_client_agent5", "password": "Zz" + uuid.uuid4().hex[:12], "full_name": "ZZ A2", "user_level": 9, "user_group": "ADMIN"})
 check("A2 Users", "client", "asking for group ADMIN / level 9 still creates a level-1 agent in ZZCLIENT", st == 200 and sql("select concat(user_group,'/',user_level) from vicidial_users where user='zz_client_agent5'") == "ZZCLIENT/1", (st, detail(b)))
 sql("delete from vicidial_users where user='zz_client_agent5'"); psql("delete from force_pw_change where panel_user='zz_client_agent5'")
+# put the agent limit back exactly as it was (or remove it if there was none)
+if _zz_agents_before:
+    psql(f"update agent_limits set max_agents={int(_zz_agents_before)} where user_group='ZZCLIENT'")
+else:
+    psql("delete from agent_limits where user_group='ZZCLIENT'")
+check("A2 Users", "owner", "ZZCLIENT agent limit restored after the test", psql("select max_agents from agent_limits where user_group='ZZCLIENT'") == (_zz_agents_before or ""), _zz_agents_before)
 # A5: per-user and per-IP lockout (fake client IPs through the trusted local proxy header)
 probe = "zz_lock_" + uuid.uuid4().hex[:6]
 for i in range(5):
-    S(probe).req("POST", "/api/login", {"username": probe, "password": "wrong"}, headers={"X-Forwarded-For": f"203.0.113.{10 + i}"})
-st, b, _ = S(probe).req("POST", "/api/login", {"username": probe, "password": "wrong"}, headers={"X-Forwarded-For": "203.0.113.99"})
+    S(probe).req("POST", "/api/login", {"username": probe, "password": "wrong"}, headers=as_ip(f"203.0.113.{10 + i}"))
+st, b, _ = S(probe).req("POST", "/api/login", {"username": probe, "password": "wrong"}, headers=as_ip("203.0.113.99"))
 check("A5 Lockout", "anyone", "5 failures on one username lock it even from a new IP", st == 429, st)
 ipx = f"198.51.100.{uuid.uuid4().int % 200 + 1}"
 for i in range(5):
-    S("x").req("POST", "/api/login", {"username": f"zz_ipprobe{i}", "password": "wrong"}, headers={"X-Forwarded-For": ipx})
-st, b, _ = S("zz_client").login(headers={"X-Forwarded-For": ipx}); check("A5 Lockout", "anyone", "5 failures from one IP lock that IP, even for a right password", st == 429, st)
-st, b, _ = S("zz_client").login(headers={"X-Forwarded-For": "198.51.100.250"}); check("A5 Lockout", "client", "other IPs are not affected", st == 200, st)
+    S("x").req("POST", "/api/login", {"username": f"zz_ipprobe{i}", "password": "wrong"}, headers=as_ip(ipx))
+st, b, _ = S("zz_client").login(headers=as_ip(ipx)); check("A5 Lockout", "anyone", "5 failures from one IP lock that IP, even for a right password", st == 429, st)
+st, b, _ = S("zz_client").login(headers=as_ip("198.51.100.250")); check("A5 Lockout", "client", "other IPs are not affected", st == 200, st)
 st, b, _ = o.req("GET", f"/api/owner/change-log?area=security&page_size=50")
 txt = json.dumps(b)
 check("A5 Lockout", "owner", "lockout and the real client IP are in the change log", "lockout_started" in txt and probe in txt and ipx in txt, "")
+st, b, _ = o.req("GET", "/api/owner/lockouts")
+lk = {(x["kind"], x["value"]) for x in b.get("lockouts", [])}
+check("A5 Lockout", "owner", "owner sees the locked user and IP; user lock shorter than IP lock",
+      ("user", probe) in lk and ("ip", ipx) in lk and b["user_lock_minutes"] < b["ip_lock_minutes"], b)
+st, b, _ = c.req("POST", "/api/owner/unlock", {"kind": "user", "value": probe}); check("A5 Lockout", "client", "client cannot unlock", st == 403, st)
+st, b, _ = o.req("POST", "/api/owner/unlock", {"kind": "user", "value": probe}); check("A5 Lockout", "owner", "owner unlocks the user", st == 200 and b["was_locked"] is True, (st, b))
+st, b, _ = S(probe).req("POST", "/api/login", {"username": probe, "password": "wrong"}, headers=as_ip("203.0.113.98"))
+check("A5 Lockout", "anyone", "after unlock the username is checked again (401, not 429)", st == 401, st)
+st, b, _ = o.req("POST", "/api/owner/unlock", {"kind": "ip", "value": ipx}); check("A5 Lockout", "owner", "owner unlocks the IP", st == 200 and b["was_locked"] is True, (st, b))
+st, b, _ = S("zz_client").login(headers=as_ip(ipx)); check("A5 Lockout", "client", "right password works again from the unlocked IP", st == 200, st)
+st, b, _ = o.req("GET", "/api/owner/change-log?area=security&action=unlock&page_size=5"); check("A5 Lockout", "owner", "both unlocks are logged", b.get("total", 0) >= 2 and probe in json.dumps(b), b.get("total"))
+# point 3: forged headers from a direct (tunnel) connection are ignored
+fake = "192.0.2." + str(uuid.uuid4().int % 200 + 1)
+S("x").req("POST", "/api/login", {"username": "zz_forge_probe", "password": "wrong"}, headers={"X-Forwarded-For": fake, "X-Real-IP": fake})
+st, b, _ = o.req("GET", "/api/owner/change-log?area=security&q=zz_forge_probe&page_size=5")
+row = (b.get("rows") or [{}])[0]
+probe_ap = "zz_apache_probe_" + uuid.uuid4().hex[:5]
+S("x").req("POST", "/api/login", {"username": probe_ap, "password": "wrong"}, headers=as_ip("203.0.113.77"))
+st, b, _ = o.req("GET", f"/api/owner/change-log?area=security&q={probe_ap}&page_size=5")
+check("A5 Proxy", "anyone", "with the proxy secret (as Apache sends it) the change log gets the real client IP",
+      (b.get("rows") or [{}])[0].get("client_ip") == "203.0.113.77", (b.get("rows") or [{}])[0])
+check("A5 Proxy", "anyone", "X-Forwarded-For / X-Real-IP without the proxy secret are ignored (logged as 127.0.0.1)", row.get("client_ip") == "127.0.0.1", row)
 
 # ------------------------------------------------------------------ B4: getting started
 st, b, _ = c.req("GET", "/api/getting-started")
