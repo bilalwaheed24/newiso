@@ -124,7 +124,10 @@ function zoneOffsetMin(utcMs, zone) {
     .formatToParts(new Date(utcMs)).filter((x) => x.type !== "literal").map((x) => [x.type, x.value]));
   return (Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - utcMs) / 60000;
 }
+// Intl gives "GMT+5" for zones without a US abbreviation; use the name people know.
+const TZ_NAMES = { "Asia/Karachi": "PKT", "Asia/Kolkata": "IST", "Asia/Dubai": "GST", "Europe/London": null, "Asia/Manila": "PHT" };
 export function tzShort(zone = TZ.display, when = new Date()) {
+  if (TZ_NAMES[zone]) return TZ_NAMES[zone];
   try { return new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "short" }).formatToParts(when).find((x) => x.type === "timeZoneName").value; }
   catch { return zone; }
 }

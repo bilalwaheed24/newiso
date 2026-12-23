@@ -15,6 +15,7 @@ import { Realtime } from "./screens/Realtime";
 import { RemoteAgents } from "./screens/RemoteAgents";
 import { Reports } from "./screens/Reports";
 import { Users } from "./screens/Users";
+import { ClientShell } from "./client/ClientShell";
 
 function Shell({ auth, onLogout }) {
   const [view, setView] = useState("campaigns");
@@ -114,6 +115,7 @@ export default function App() {
     );
   }
   if (auth) setTimeZones(auth.display_tz, auth.server_tz);
+  if (auth && auth.role !== "owner") return <ClientShell auth={auth} onLogout={onLogout} />;
   return auth
     ? <Shell auth={auth} onLogout={onLogout} />
     : <Login key={loginKey} onLogin={(r) => api("/api/me").then(setAuth).catch(() => setAuth(r))} />;
