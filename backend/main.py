@@ -48,6 +48,12 @@ COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
 # LOGIN_LOCK_SECS.
 LOGIN_MAX_FAILS = int(os.environ.get("LOGIN_MAX_FAILS", "5"))
 LOGIN_LOCK_SECS = int(os.environ.get("LOGIN_LOCK_SECS", "900"))
+# A username lock is shorter than an IP lock: anyone can type 5 wrong passwords for a manager,
+# so it must not keep that manager out for long. The owner can also unlock at once.
+LOGIN_USER_LOCK_SECS = int(os.environ.get("LOGIN_USER_LOCK_SECS", "300"))
+# Apache sets X-Panel-Proxy to this secret and X-Real-IP to the real client address.
+# Only a request carrying the secret may tell us its client IP (an SSH tunnel to 127.0.0.1:8080 cannot).
+PROXY_SECRET = os.environ.get("PANEL_PROXY_SECRET", "")
 
 # Lead import (Non-Agent API) config
 VICI_API_URL = os.environ.get("VICI_API_URL", "http://127.0.0.1/vicidial/non_agent_api.php")
@@ -136,34 +142,49 @@ TRUSTED_PROXIES = {"127.0.0.1", "::1"}
 
 
 def _client_ip(request):
-    """The real client IP. The panel sits behind Apache on 127.0.0.1, so trust X-Forwarded-For
-    only when the direct peer is the local proxy, and take the last hop Apache appended."""
+    """The real client IP. Apache (on this host) overwrites X-Real-IP with %{REMOTE_ADDR}s and sends the
+    proxy secret; anything else that reaches 127.0.0.1:8080 directly (an SSH tunnel, a local script) is
+    taken as the peer address, whatever headers it sends. X-Forwarded-For is never trusted."""
     if not (request and request.client):
         return "unknown"
     peer = request.client.host
-    xff = request.headers.get("x-forwarded-for", "")
-    if peer in TRUSTED_PROXIES and xff:
-        hop = xff.split(",")[-1].strip()
-        if re.fullmatch(r"[0-9a-fA-F:.]{3,45}", hop):
-            return hop
+    if peer in TRUSTED_PROXIES and PROXY_SECRET:
+        given = request.headers.get("x-panel-proxy", "")
+        real = request.headers.get("x-real-ip", "").strip()
+        if given and hmac.compare_digest(given, PROXY_SECRET) and re.fullmatch(r"[0-9a-fA-F:.]{3,45}", real):
+            return real
     return peer
 
 
-def login_locked(ip):
-    rec = _login_fails.get(ip)
+def _lock_secs(key):
+    return LOGIN_USER_LOCK_SECS if key.startswith("user:") else LOGIN_LOCK_SECS
+
+
+def login_locked(key):
+    rec = _login_fails.get(key)
     if not rec:
         return False
     count, first = rec
-    if time.time() - first > LOGIN_LOCK_SECS:
-        _login_fails.pop(ip, None)
+    if time.time() - first > _lock_secs(key):
+        _login_fails.pop(key, None)
         return False
     return count >= LOGIN_MAX_FAILS
+
+
+def current_lockouts():
+    out = []
+    for key, (count, first) in list(_login_fails.items()):
+        if login_locked(key):
+            left = int(_lock_secs(key) - (time.time() - first))
+            out.append({"kind": "user" if key.startswith("user:") else "ip", "value": key.split(":", 1)[1] if key.startswith("user:") else key,
+                        "failures": count, "seconds_left": max(0, left)})
+    return out
 
 
 def login_record_fail(key):
     """Count a failure for an IP or "user:<name>" key; True when this failure starts a lockout."""
     count, first = _login_fails.get(key, (0, time.time()))
-    if time.time() - first > LOGIN_LOCK_SECS:
+    if time.time() - first > _lock_secs(key):
         count, first = 0, time.time()
     _login_fails[key] = (count + 1, first)
     return count + 1 == LOGIN_MAX_FAILS
@@ -173,6 +194,19 @@ def login_reset(ip, user=None):
     _login_fails.pop(ip, None)
     if user:
         _login_fails.pop("user:" + user.lower(), None)
+
+
+def pass_hash_enabled():
+    """True when VICIdial keeps passwords hashed (then vicidial_users.pass is empty and a plain compare would always fail)."""
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT pass_hash_enabled AS h FROM system_settings LIMIT 1")
+            r = cur.fetchone()
+        conn.close()
+        return str((r or {}).get("h") or "0") == "1"
+    except Exception:
+        return False
 
 
 def security_log(action, target, request, detail=None):
@@ -224,6 +258,44 @@ CLIENT_MIN_LEVEL = int(os.getenv("CLIENT_MIN_LEVEL", "7"))
 # Routes an agent, or anyone who must change their password first, may still call.
 _PW_ONLY_PATHS = {"/api/me", "/api/me/password", "/api/logout"}
 ALL_CAMPAIGNS_TOKEN = "-ALL-CAMPAIGNS-"
+def _server_tz():
+    tz = os.environ.get("PANEL_SERVER_TZ", "")
+    if not tz:
+        try:
+            tz = os.path.realpath("/etc/localtime").split("zoneinfo/", 1)[1]
+        except Exception:
+            tz = "UTC"
+    return tz
+
+
+SERVER_TZ = _server_tz()   # VICIdial stores local server time without a zone; this is that zone
+
+
+def valid_tz(tz):
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(tz)
+        return bool(re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}", tz))
+    except Exception:
+        return False
+
+
+def display_tz(ctx):
+    """Time zone the screens show times in: the client's own, else the owner default, else the server's."""
+    if ctx.get("role") == "client":
+        try:
+            conn = get_conn(database=PANEL_DB)
+            with conn.cursor() as cur:
+                cur.execute("SELECT timezone FROM client_limits WHERE user_group=%s", (ctx["user_group"],))
+                r = cur.fetchone()
+            conn.close()
+            if r and r.get("timezone"):
+                return r["timezone"]
+        except Exception:
+            pass
+    return get_setting("display_tz", "") or SERVER_TZ
+
+
 # Groups that are never a client, whatever their settings.
 NON_CLIENT_GROUPS = {"ADMIN", "---ALL---"}
 # VICIdial system in-groups: never shown to a client.
@@ -354,7 +426,7 @@ def log_change(user, area, action, target=None, old=None, new=None, request=None
         # skip no-op changes where the value did not actually change (e.g. 3 -> 3.0)
         if _same_value(old, new):
             return
-        ip = request.client.host if (request and request.client) else None
+        ip = _client_ip(request) if request else None
         conn = get_conn(database=PANEL_DB)
         with conn.cursor() as cur:
             cur.execute(
@@ -398,7 +470,7 @@ def set_setting(key, value, user):
 def record_login(user, request):
     """Remember when and from where a user last signed in (panel DB)."""
     try:
-        ip = request.client.host if (request and request.client) else None
+        ip = _client_ip(request) if request else None
         conn = get_conn(database=PANEL_DB)
         with conn.cursor() as cur:
             cur.execute(
@@ -480,6 +552,10 @@ def login(body: LoginIn, request: Request, response: Response):
         security_log("login_locked", uname, request, detail=f"ip={ip}")
         raise HTTPException(status_code=429,
                             detail="Too many failed attempts. Please wait a few minutes and try again.")
+    if pass_hash_enabled():
+        security_log("login_unsupported", uname, request, detail="VICIdial password hashing is on")
+        raise HTTPException(status_code=503, detail="This dialer stores passwords hashed (VICIdial pass_hash_enabled=1). "
+                                                    "The panel cannot check hashed passwords yet, so sign-in is off. Tell your account manager.")
     conn = get_conn()
     try:
         with conn.cursor() as cur:
@@ -494,7 +570,7 @@ def login(body: LoginIn, request: Request, response: Response):
     if not row:
         for key in (ip, "user:" + uname.lower()):
             if login_record_fail(key):
-                security_log("lockout_started", uname, request, detail=f"{'ip' if key == ip else 'user'} locked for {LOGIN_LOCK_SECS // 60} min")
+                security_log("lockout_started", uname, request, detail=f"{'ip ' + ip if key == ip else 'user'} locked for {_lock_secs(key) // 60} min")
         security_log("login_failed", uname, request, detail=f"ip={ip}")
         raise HTTPException(status_code=401, detail="Wrong username or password, or this account is turned off.")
     ctx = get_user_ctx(row["user"])
@@ -520,8 +596,37 @@ def logout(response: Response):
 def me(ctx: dict = Depends(require_ctx)):
     return {"user": ctx["user"], "full_name": ctx["full_name"],
             "user_level": ctx["user_level"], "role": ctx["role"],
-            "user_group": ctx["user_group"],
+            "user_group": ctx["user_group"], "group_name": _group_name(ctx["user_group"]),
+            "server_tz": SERVER_TZ, "display_tz": display_tz(ctx),
             "must_change_password": must_change_password(ctx["user"])}
+
+
+def _group_name(g):
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT group_name FROM vicidial_user_groups WHERE user_group=%s", (g,))
+            r = cur.fetchone()
+        conn.close()
+        return (r or {}).get("group_name") or g
+    except Exception:
+        return g
+
+
+class TzIn(BaseModel):
+    display_tz: str
+
+
+@app.put("/api/owner/timezone")
+def owner_set_tz(body: TzIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can change this.")
+    if not valid_tz(body.display_tz):
+        raise HTTPException(status_code=400, detail="Unknown time zone. Use a name like America/New_York or Asia/Karachi.")
+    old = get_setting("display_tz", "") or SERVER_TZ
+    set_setting("display_tz", body.display_tz, ctx["user"])
+    log_change(ctx["user"], "owner", "display_tz", "panel", old=old, new=body.display_tz, request=request)
+    return {"ok": True, "display_tz": body.display_tz}
 
 
 class SelfPassIn(BaseModel):
@@ -643,7 +748,7 @@ def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
                 " old_value, new_value, client_ip) "
                 "VALUES (%s,%s,%s,%s,%s,%s,%s)",
                 (datetime.now(), user, campaign_id, c["campaign_name"],
-                 old, new, request.client.host if request.client else None),
+                 old, new, _client_ip(request)),
             )
         logconn.close()
     except Exception:
@@ -895,16 +1000,21 @@ def realtime(ctx: dict = Depends(require_ctx), campaign: str = "", user_group: s
     for s in strip:
         if s["active"] == "Y" and s["agents_logged_in"] == 0:
             alerts.append({"level": "red",
-                           "text": f"No agents logged in on {s['campaign_name']}"})
+                           "text": f"No agents logged in on {s['campaign_name']}",
+                           "fix": "Agents sign in on the agent screen with their phone login. Bots count only while they are on.",
+                           "go": "remote", "go_label": "Bots"})
         if s["active"] == "Y" and s["dialable"] < 100:
             alerts.append({"level": "yellow",
-                           "text": f"Low dialable leads on {s['campaign_name']} ({s['dialable']})"})
+                           "text": f"Low dialable leads on {s['campaign_name']} ({s['dialable']})",
+                           "fix": "Turn on a list that has new leads, upload more leads, or reset a list. The hopper refills within a minute.",
+                           "go": "leads", "go_label": "Leads"})
     for a in agent_list:
         if a["stuck"]:
             mins = int(a["secs_in_status"] // 60)
             why = "paused" if a["bucket"] == "paused" else "on a dead call"
             alerts.append({"level": "red",
-                           "text": f"{a['full_name']} {why} {mins}m (over the {int(stuck_min)}m limit)"})
+                           "text": f"{a['full_name']} {why} {mins}m (over the {int(stuck_min)}m limit)",
+                           "fix": "Check with the agent. A call that is really over can be ended on the agent screen."})
 
     waiting = [{"queue": w["campaign_id"],
                 "wait_secs": int(w["wait"] or 0),
@@ -914,7 +1024,7 @@ def realtime(ctx: dict = Depends(require_ctx), campaign: str = "", user_group: s
     now = datetime.now().astimezone()
     return {
         "generated_at": now.isoformat(timespec="seconds"),
-        "tz": now.tzname() or time.strftime("%Z"),
+        "tz": display_tz(ctx), "server_tz": SERVER_TZ,
         "stuck_minutes": stuck_min,
         "counters": counters,
         "inbound": inbound,
@@ -1110,19 +1220,40 @@ def authorize_lead(ctx, lead_id):
 
 
 @app.get("/api/recordings")
-def api_recordings(lead_id: int, ctx: dict = Depends(require_ctx)):
-    authorize_lead(ctx, lead_id)
+def api_recordings(ctx: dict = Depends(require_ctx), lead_id: int | None = None, phone: str = "",
+                   campaign: str = "", date_from: str = "", date_to: str = "", limit: int = 100):
+    """Recordings of one lead, or a search by phone / campaign / dates (newest first, at most 500)."""
+    limit = min(500, max(1, int(limit)))
+    if lead_id is not None:
+        authorize_lead(ctx, lead_id)
+        where, args = "r.lead_id=%s", [lead_id]
+    else:
+        dfrom = _san_date(date_from, (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d"))
+        dto = _san_date(date_to, datetime.now().strftime("%Y-%m-%d"))
+        where, args = "r.start_time >= %s AND r.start_time < %s + INTERVAL 1 DAY", [dfrom, dto]
+        if campaign:
+            if not can_see_campaign(ctx, campaign):
+                raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+            where += " AND l.campaign_id=%s"; args.append(campaign)
+        frag, fargs = campaign_sql(ctx, "l.campaign_id")
+        where += frag; args += fargs
+        digits = re.sub(r"\D", "", phone)
+        if digits:
+            where += " AND vl.phone_number LIKE %s"; args.append(digits + "%")
     conn = get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT recording_id, filename, location, length_in_sec, "
-                "start_time, user FROM recording_log WHERE lead_id=%s "
-                "ORDER BY start_time", (lead_id,),
+                "SELECT r.recording_id, r.filename, r.location, r.length_in_sec, r.start_time, r.user, r.lead_id, "
+                "vl.phone_number, l.campaign_id FROM recording_log r "
+                "LEFT JOIN vicidial_list vl ON vl.lead_id=r.lead_id LEFT JOIN vicidial_lists l ON l.list_id=vl.list_id "
+                f"WHERE {where} ORDER BY r.start_time DESC LIMIT %s", args + [limit],
             )
             recs = cur.fetchall()
     finally:
         conn.close()
+    if ctx["allowed"] is not None:   # clients: never a recording whose campaign is unknown
+        recs = [r for r in recs if r["campaign_id"] and can_see_campaign(ctx, r["campaign_id"])]
     for r in recs:
         r["start_time"] = r["start_time"].isoformat(sep=" ") if r["start_time"] else None
         r["available"] = recording_path(r["location"], r["filename"]) is not None
@@ -1377,15 +1508,18 @@ def get_group_limit(user_group):
 
 
 def count_agents_in_group(user_group):
+    """THE agent count (used for limits, Getting started and the owner's client list):
+    active logins below manager level (1-6) in the group. The manager (level 7-8) and
+    system users are not agents."""
     conn = get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT COUNT(*) AS c FROM vicidial_users "
+                "SELECT user, user_level FROM vicidial_users "
                 "WHERE user_group=%s AND active='Y' AND user_level < %s",
-                (user_group, OWNER_LEVEL),
+                (user_group, CLIENT_MIN_LEVEL),
             )
-            return int(cur.fetchone()["c"])
+            return sum(1 for r in cur.fetchall() if not is_protected_user(r))
     finally:
         conn.close()
 
@@ -1731,16 +1865,43 @@ def put_owner_settings(body: SettingIn, request: Request, ctx: dict = Depends(re
 
 @app.get("/api/owner/change-log")
 def owner_change_log(ctx: dict = Depends(require_ctx), area: str = "",
-                     page: int = 1, page_size: int = 50):
+                     page: int = 1, page_size: int = 50, user: str = "", client: str = "",
+                     action: str = "", date_from: str = "", date_to: str = "", q: str = ""):
     if ctx["role"] != "owner":
         raise HTTPException(status_code=403, detail="Owner only")
     page = max(1, int(page))
     page_size = min(200, max(1, int(page_size)))
     offset = (page - 1) * page_size
-    where, params = "", []
+    conds, params = [], []
     if area:
-        where = " WHERE area=%s"
-        params.append(area)
+        conds.append("area=%s"); params.append(area)
+    if user:
+        conds.append("panel_user=%s"); params.append(user)
+    if action:
+        conds.append("action=%s"); params.append(action)
+    if date_from and _san_date(date_from, ""):
+        conds.append("changed_at >= %s"); params.append(date_from)
+    if date_to and _san_date(date_to, ""):
+        conds.append("changed_at < %s + INTERVAL 1 DAY"); params.append(date_to)
+    if client:
+        c2 = get_conn()
+        try:
+            with c2.cursor() as cur:
+                cur.execute("SELECT user FROM vicidial_users WHERE user_group=%s", (client,))
+                members = [r["user"] for r in cur.fetchall()]
+        finally:
+            c2.close()
+        camps = sorted(group_campaigns(client) or [])
+        alt = ["target LIKE %s"]; params_c = [f"%{client}%"]
+        if members:
+            alt.append("panel_user IN (" + ",".join(["%s"] * len(members)) + ")"); params_c += members
+        for cid in camps:
+            alt.append("target LIKE %s"); params_c.append(f"%{cid}%")
+        conds.append("(" + " OR ".join(alt) + ")"); params += params_c
+    if q:
+        conds.append("(target LIKE %s OR old_value LIKE %s OR new_value LIKE %s OR panel_user LIKE %s OR client_ip LIKE %s)")
+        params += [f"%{q}%"] * 5
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
     conn = get_conn(database=PANEL_DB)
     try:
         with conn.cursor() as cur:
@@ -1755,7 +1916,19 @@ def owner_change_log(ctx: dict = Depends(require_ctx), area: str = "",
         conn.close()
     for r in rows:
         r["changed_at"] = r["changed_at"].isoformat(sep=" ") if r["changed_at"] else None
-    return {"total": total, "page": page, "page_size": page_size, "rows": rows}
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT DISTINCT area FROM change_log ORDER BY area")
+            areas = [r["area"] for r in cur.fetchall()]
+            cur.execute("SELECT DISTINCT action FROM change_log ORDER BY action")
+            actions = [r["action"] for r in cur.fetchall()]
+            cur.execute("SELECT DISTINCT panel_user FROM change_log ORDER BY panel_user")
+            users = [r["panel_user"] for r in cur.fetchall()]
+    finally:
+        conn.close()
+    return {"total": total, "page": page, "page_size": page_size, "rows": rows,
+            "filters": {"areas": areas, "actions": actions, "users": users, "clients": registered_client_groups()}}
 
 
 # ---------------------------------------------------------------------------
@@ -1827,10 +2000,10 @@ def visible_lists(ctx: dict):
             if camp_active.get(l["campaign_id"]) != "Y":
                 reasons.append("campaign is off")
             if l["active"] != "Y":
-                reasons.append("list is inactive")
+                reasons.append("list is off")
             if new_cnt == 0:
                 reasons.append("no new leads")
-            warn = "Hopper is empty" + (": " + ", ".join(reasons) if reasons else "")
+            warn = "Nothing queued to dial (hopper empty)" + (": " + ", ".join(reasons) if reasons else "")
         lcd = l.get("list_lastcalldate")
         # treat VICIdial's zero/epoch placeholder as "never called"
         last_call = (lcd.isoformat(sep=" ")
@@ -2458,10 +2631,23 @@ def remote_agents(ctx: dict = Depends(require_ctx)):
             "in_groups": a.get("closer_campaigns") or "",
             "chart": [{"date": d, "calls": cs.get(d, 0)} for d in days],
         })
-    lim = None if ctx["role"] == "owner" else client_limits(ctx["user_group"]).get("max_bot_lines")
+    owner = ctx["role"] == "owner"
+    cl = {} if owner else client_limits(ctx["user_group"])
+    lim = None if owner else cl.get("max_bot_lines")
+    can_toggle = owner or bool(cl.get("allow_bot_toggle"))
+    can_lines = owner or lim is not None
+    note = None
+    if not owner:
+        if not out:
+            note = "No bot is assigned to your campaigns yet. Your account manager assigns bots."
+        elif not can_toggle and not can_lines:
+            note = "Your account manager has not allowed bot changes for your account yet (bot on/off and line changes are off)."
+        elif not can_toggle:
+            note = f"You can change bot lines (up to {lim} in total). Turning bots on/off is not allowed for your account."
+        elif not can_lines:
+            note = "You can turn bots on and off. Changing the number of lines is not allowed for your account."
     return {"count": len(out), "days": days, "agents": out, "max_bot_lines": lim,
-            "can_change": ctx["role"] == "owner" or lim is not None,
-            "note": None if ctx["role"] == "owner" or lim is not None else "The owner has not allowed bot changes for your account yet."}
+            "can_change": can_toggle or can_lines, "can_toggle": can_toggle, "can_change_lines": can_lines, "note": note}
 
 
 # ---------------------------------------------------------------------------
@@ -3321,12 +3507,14 @@ def client_limits(user_group):
     finally:
         conn.close()
     lim = {"max_campaigns": None, "max_lists": None, "list_id_min": None, "list_id_max": None,
-           "allowed_templates": [], "disabled": False, "max_bot_lines": None}
+           "allowed_templates": [], "disabled": False, "max_bot_lines": None, "allow_bot_toggle": False,
+           "timezone": None, "registered": bool(r)}
     if r:
         lim.update({"max_campaigns": r["max_campaigns"], "max_lists": r["max_lists"],
                     "list_id_min": r["list_id_min"], "list_id_max": r["list_id_max"],
                     "allowed_templates": (r["allowed_templates"] or "").split(),
-                    "disabled": bool(r["disabled"]), "max_bot_lines": r.get("max_bot_lines")})
+                    "disabled": bool(r["disabled"]), "max_bot_lines": r.get("max_bot_lines"),
+                    "allow_bot_toggle": bool(r.get("allow_bot_toggle")), "timezone": r.get("timezone")})
     lim["max_agents"] = get_group_limit(user_group)
     return lim
 
@@ -3389,7 +3577,10 @@ def owner_clients(ctx: dict = Depends(require_ctx)):
         if g["user_group"] == "ADMIN":
             continue
         camps = group_campaigns(g["user_group"])
+        reg = client_registered(g["user_group"]) and camps is not None
         out.append({"user_group": g["user_group"], "group_name": g["group_name"],
+                    "registered": reg, "all_campaigns": camps is None,
+                    "readiness": client_readiness(g["user_group"]) if reg else None,
                     "allowed_campaigns": sorted(camps) if camps is not None else ["(all)"],
                     "limits": client_limits(g["user_group"]),
                     "agents": count_agents_in_group(g["user_group"]),
@@ -3398,6 +3589,8 @@ def owner_clients(ctx: dict = Depends(require_ctx)):
 
 
 class ClientLimitsIn(BaseModel):
+    timezone: str | None = None
+    allow_bot_toggle: bool | None = None
     max_bot_lines: int | None = None
     max_campaigns: int | None = None
     max_lists: int | None = None
@@ -3417,7 +3610,12 @@ def owner_set_client_limits(user_group: str, body: ClientLimitsIn, request: Requ
         v = getattr(body, k)
         if v is not None and not (0 <= v <= 1000):
             raise HTTPException(status_code=400, detail=f"{k.replace('_', ' ')} must be 0-1000.")
-    lo, hi = body.list_id_min, body.list_id_max
+    sent = body.model_fields_set
+    cur_lim = client_limits(user_group)
+    lo = body.list_id_min if "list_id_min" in sent else cur_lim["list_id_min"]
+    hi = body.list_id_max if "list_id_max" in sent else cur_lim["list_id_max"]
+    if body.timezone is not None and body.timezone != "" and not valid_tz(body.timezone):
+        raise HTTPException(status_code=400, detail="Unknown time zone. Use a name like America/New_York or Asia/Karachi.")
     if (lo is None) != (hi is None):
         raise HTTPException(status_code=400, detail="Set both ends of the list number range, or neither.")
     if lo is not None:
@@ -3433,21 +3631,34 @@ def owner_set_client_limits(user_group: str, body: ClientLimitsIn, request: Requ
             conn.close()
         if clash:
             raise HTTPException(status_code=409, detail=f"That range overlaps the range of client {clash['user_group']}.")
-    tpl = " ".join(sorted({t for t in (body.allowed_templates or []) if re.fullmatch(r"[A-Za-z0-9_-]{1,8}", t)}))
+    known = {t["template_id"] for t in templates_all()}
+    if body.allowed_templates is not None:
+        bad = [t for t in body.allowed_templates if t not in known]
+        if bad:
+            raise HTTPException(status_code=400, detail=f"Unknown template(s): {' '.join(bad)}.")
+    # only the fields that were sent change; the rest keep their value
+    vals = {"list_id_min": lo, "list_id_max": hi}
+    for k in ("max_campaigns", "max_lists", "max_bot_lines"):
+        if k in sent:
+            vals[k] = getattr(body, k)
+    if "allowed_templates" in sent:
+        vals["allowed_templates"] = " ".join(sorted(set(body.allowed_templates or []))) or None
+    if "allow_bot_toggle" in sent:
+        vals["allow_bot_toggle"] = 1 if body.allow_bot_toggle else 0
+    if "timezone" in sent:
+        vals["timezone"] = body.timezone or None
     conn = get_conn(database=PANEL_DB)
     try:
         with conn.cursor() as cur:
-            cur.execute("INSERT INTO client_limits (user_group, max_campaigns, max_lists, list_id_min, list_id_max, "
-                        "allowed_templates, max_bot_lines, updated_at, updated_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                        "ON DUPLICATE KEY UPDATE max_campaigns=VALUES(max_campaigns), max_lists=VALUES(max_lists), "
-                        "list_id_min=VALUES(list_id_min), list_id_max=VALUES(list_id_max), "
-                        "allowed_templates=VALUES(allowed_templates), max_bot_lines=VALUES(max_bot_lines), "
-                        "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
-                        (user_group, body.max_campaigns, body.max_lists, lo, hi, tpl or None, body.max_bot_lines, datetime.now(), ctx["user"]))
+            cols = list(vals)
+            cur.execute("INSERT INTO client_limits (user_group, " + ", ".join(cols) + ", updated_at, updated_by) VALUES (%s, "
+                        + ", ".join(["%s"] * len(cols)) + ", %s, %s) ON DUPLICATE KEY UPDATE "
+                        + ", ".join(f"{c}=VALUES({c})" for c in cols) + ", updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)",
+                        [user_group] + [vals[c] for c in cols] + [datetime.now(), ctx["user"]])
     finally:
         conn.close()
     log_change(ctx["user"], "owner", "client_limits", user_group,
-               new=f"campaigns={body.max_campaigns},lists={body.max_lists},range={lo}-{hi},templates={tpl}", request=request)
+               new=", ".join(f"{k}={v}" for k, v in vals.items() if k in sent or k.startswith("list_id"))[:250], request=request)
     return {"ok": True, "user_group": user_group, "limits": client_limits(user_group)}
 
 
@@ -3545,6 +3756,9 @@ class NewClientIn(BaseModel):
     list_id_min: int | None = None
     list_id_max: int | None = None
     allowed_templates: list[str] = []
+    timezone: str | None = None
+    allow_bot_toggle: bool = False
+    max_bot_lines: int | None = None
     manager: NewManagerIn
 
 
@@ -3581,12 +3795,22 @@ def owner_new_client(body: NewClientIn, request: Request, ctx: dict = Depends(re
                 camps.append(cid)
     finally:
         conn.close()
-    if body.max_agents is not None and not (0 <= body.max_agents <= 1000):
+    # C3: every limit must be decided when the client is made (no "not set" left behind)
+    missing = [lbl for lbl, v in (("at least one campaign", camps), ("max agents", body.max_agents),
+                                   ("max campaigns", body.max_campaigns), ("max lists", body.max_lists),
+                                   ("list numbers from/to", body.list_id_min if body.list_id_max is not None else None),
+                                   ("time zone", body.timezone)) if v in (None, [], "")]
+    if missing:
+        raise HTTPException(status_code=400, detail="Please fill in: " + ", ".join(missing) + ".")
+    if not valid_tz(body.timezone):
+        raise HTTPException(status_code=400, detail="Unknown time zone. Use a name like America/New_York or Asia/Karachi.")
+    if not (0 <= body.max_agents <= 1000):
         raise HTTPException(status_code=400, detail="Max agents must be 0-1000.")
     # validates limits (ranges, overlap) before anything is written
     lim_body = ClientLimitsIn(max_campaigns=body.max_campaigns, max_lists=body.max_lists,
                               list_id_min=body.list_id_min, list_id_max=body.list_id_max,
-                              allowed_templates=body.allowed_templates)
+                              allowed_templates=body.allowed_templates, timezone=body.timezone,
+                              allow_bot_toggle=body.allow_bot_toggle, max_bot_lines=body.max_bot_lines)
     if (lim_body.list_id_min is None) != (lim_body.list_id_max is None) or (
             lim_body.list_id_min is not None and not (1000 <= lim_body.list_id_min <= lim_body.list_id_max)):
         raise HTTPException(status_code=400, detail="List numbers: from at least 1000, and from must not be above to.")
@@ -4510,14 +4734,20 @@ def _active_bot_lines(ctx, exclude_id=None):
         conn.close()
 
 
-def _bot_guard(ctx, ra_id):
+def _bot_guard(ctx, ra_id, what):
+    """what = "status" (needs 'Allow bot on/off') or "lines" (needs a max bot lines limit)."""
     ra = _remote_agent(ra_id)
     if not ra or not can_see_campaign(ctx, ra["campaign_id"] or ""):
         raise HTTPException(status_code=403, detail="This bot is not part of your account.")
     _camp_change_allowed(ctx, ra["campaign_id"])
-    lim = None if ctx["role"] == "owner" else client_limits(ctx["user_group"]).get("max_bot_lines")
-    if ctx["role"] != "owner" and lim is None:
-        raise HTTPException(status_code=403, detail="The owner has not allowed bot changes for your account yet.")
+    if ctx["role"] == "owner":
+        return ra, None
+    cl = client_limits(ctx["user_group"])
+    lim = cl.get("max_bot_lines")
+    if what == "status" and not cl.get("allow_bot_toggle"):
+        raise HTTPException(status_code=403, detail="Your account manager has not allowed turning bots on/off for your account.")
+    if what == "lines" and lim is None:
+        raise HTTPException(status_code=403, detail="Your account manager has not allowed bot line changes for your account.")
     return ra, lim
 
 
@@ -4537,7 +4767,7 @@ class BotStatusIn(BaseModel):
 
 @app.post("/api/remote_agents/{ra_id}/status")
 def bot_status(ra_id: int, body: BotStatusIn, request: Request, ctx: dict = Depends(require_ctx)):
-    ra, lim = _bot_guard(ctx, ra_id)
+    ra, lim = _bot_guard(ctx, ra_id, "status")
     new = "ACTIVE" if body.active else "INACTIVE"
     if new == "ACTIVE" and lim is not None and _active_bot_lines(ctx, ra_id) + int(ra["number_of_lines"] or 0) > lim:
         raise HTTPException(status_code=409, detail=f"Turning this bot on would use more than your {lim} bot lines. Lower its lines or turn another bot off first.")
@@ -4552,7 +4782,7 @@ class BotLinesIn(BaseModel):
 
 @app.post("/api/remote_agents/{ra_id}/lines")
 def bot_lines(ra_id: int, body: BotLinesIn, request: Request, ctx: dict = Depends(require_ctx)):
-    ra, lim = _bot_guard(ctx, ra_id)
+    ra, lim = _bot_guard(ctx, ra_id, "lines")
     if not (1 <= body.lines <= 100):
         raise HTTPException(status_code=400, detail="Lines must be 1-100.")
     if lim is not None and ra["status"] == "ACTIVE" and _active_bot_lines(ctx, ra_id) + body.lines > lim:
@@ -4568,28 +4798,32 @@ def bot_lines(ra_id: int, body: BotLinesIn, request: Request, ctx: dict = Depend
 # ---------------------------------------------------------------------------
 @app.get("/api/getting-started")
 def getting_started(ctx: dict = Depends(require_ctx)):
-    lists = visible_lists(ctx)
+    if ctx["role"] == "owner":
+        return owner_getting_started()
+    lists = [l for l in visible_lists(ctx) if not l.get("archived")]
     leads = sum(l["total_leads"] for l in lists)
-    lists_on = sum(1 for l in lists if l["active"] == "Y")
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            if ctx["role"] == "owner":
-                cur.execute("SELECT COUNT(*) AS n FROM vicidial_users WHERE active='Y' AND user_level < %s", (CLIENT_MIN_LEVEL,))
-            else:
-                cur.execute("SELECT COUNT(*) AS n FROM vicidial_users WHERE active='Y' AND user_group=%s AND user_level < %s",
-                            (ctx["user_group"], CLIENT_MIN_LEVEL))
-            agents = int(cur.fetchone()["n"])
-    finally:
-        conn.close()
+    on_lists = [l for l in lists if l["active"] == "Y"]
+    agents = count_agents_in_group(ctx["user_group"])
     camps = list_campaigns(ctx)
     on = sum(1 for c in camps if c["active"] == "Y" and not c.get("archived"))
+    if not leads:
+        lead_text, lead_done = "Upload a CSV file of phone numbers on the Leads screen, then turn the list on.", False
+    elif not on_lists:
+        best = max(lists, key=lambda l: (l["new_leads"], l["total_leads"]))
+        lead_text = f"{leads} leads loaded, but no list is on. Turn list {best['list_id']} ({best['list_name']}) on in Leads."
+        lead_done = False
+    elif sum(l["new_leads"] for l in on_lists) == 0:
+        lead_text = (f"{len(on_lists)} list(s) on, but none has leads left to call. Upload more leads, "
+                     "or reset a list in Leads to call it again.")
+        lead_done = False
+    else:
+        lead_text = f"{sum(l['new_leads'] for l in on_lists)} leads ready to call in {len(on_lists)} list(s) that are on."
+        lead_done = True
     steps = [
-        {"key": "leads", "title": "Add leads", "done": leads > 0 and lists_on > 0,
-         "text": (f"{leads} leads in {len(lists)} lists, {lists_on} list(s) on." if leads else "Upload a CSV file of phone numbers on the Leads screen, then turn the list on."),
-         "go": "leads"},
+        {"key": "leads", "title": "Add leads", "done": lead_done, "text": lead_text, "go": "leads"},
         {"key": "agents", "title": "Check your agents", "done": agents > 0,
-         "text": (f"{agents} active agent(s)." if agents else "Add at least one agent on the Users screen. They choose their own password at the first sign-in."),
+         "text": (f"{agents} active agent(s) in your team (managers not counted)." if agents else
+                  "Add at least one agent on the Users screen. They choose their own password at the first sign-in."),
          "go": "users"},
         {"key": "campaign", "title": "Turn the campaign on", "done": on > 0,
          "text": (f"{on} campaign(s) on." if on else "When leads and agents are ready, turn your campaign on with the switch below."),
@@ -5051,6 +5285,278 @@ def owner_carrier_apply_setting(body: CarrierApplyIn, request: Request, ctx: dic
     set_setting("carrier_apply", "1" if body.on else "0", ctx["user"])
     log_change(ctx["user"], "carriers", "apply_setting", "carrier_apply", old=old, new="1" if body.on else "0", request=request)
     return {"ok": True, "on": body.on}
+
+
+# ---------------------------------------------------------------------------
+# B1: owner moves a list whose campaign is missing (orphan) to a real campaign
+# ---------------------------------------------------------------------------
+class ListMoveIn(BaseModel):
+    campaign_id: str
+
+
+@app.post("/api/owner/lists/{list_id}/campaign")
+def owner_list_move(list_id: str, body: ListMoveIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can move a list to another campaign.")
+    lst = get_list(re.sub(r"\D", "", list_id))
+    if not lst:
+        raise HTTPException(status_code=404, detail="This list was not found.")
+    if not _campaign_exists(body.campaign_id):
+        raise HTTPException(status_code=404, detail="That campaign was not found.")
+    if lst["active"] == "Y":
+        raise HTTPException(status_code=409, detail="Turn the list off first, so it is not dialed while it moves.")
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE vicidial_lists SET campaign_id=%s, list_changedate=NOW() WHERE list_id=%s",
+                        (body.campaign_id, lst["list_id"]))
+    finally:
+        conn.close()
+    log_change(ctx["user"], "lists", "move", f"list={lst['list_id']}", old=lst["campaign_id"], new=body.campaign_id, request=request)
+    return {"ok": True, "list_id": lst["list_id"], "campaign_id": body.campaign_id, "active": "N"}
+
+
+def owner_getting_started():
+    groups = registered_client_groups()
+    agents = sum(count_agents_in_group(g) for g in groups)
+    tpls = [t for t in templates_all() if not t["archived"]]
+    ready = [g for g in groups if client_readiness(g)["ready"]]
+    steps = [
+        {"key": "clients", "title": "Set up a client", "done": bool(groups),
+         "text": (f"{len(groups)} client(s): {', '.join(groups)}." if groups else "Owner area -> New client."), "go": "owner"},
+        {"key": "templates", "title": "Make a campaign template", "done": bool(tpls),
+         "text": (f"{len(tpls)} template(s)." if tpls else "Owner area -> Campaign templates: save one from a campaign, then allow it for the client."), "go": "owner"},
+        {"key": "agents", "title": "Client agents", "done": agents > 0,
+         "text": f"{agents} active agent(s) in client groups (managers not counted).", "go": "users"},
+        {"key": "ready", "title": "Client ready for handover", "done": bool(groups) and len(ready) == len(groups),
+         "text": f"{len(ready)} of {len(groups)} client(s) pass the readiness checklist (Owner area -> Clients).", "go": "owner"},
+    ]
+    return {"steps": steps, "all_done": all(x["done"] for x in steps)}
+
+
+def client_readiness(user_group):
+    """C5: the checklist the team ticks before a client is handed over."""
+    lim = client_limits(user_group)
+    camps = sorted(c for c in (group_campaigns(user_group) or set()) if _campaign_exists(c) and c not in archived_ids("campaign"))
+    tpls = {t["template_id"] for t in templates_all() if not t["archived"]}
+    allowed_tpl = [t for t in lim["allowed_templates"] if t in tpls]
+    lists_in_range, bots, scripted = 0, 0, 0
+    if camps:
+        ph = ",".join(["%s"] * len(camps))
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                if lim["list_id_min"] is not None:
+                    cur.execute("SELECT COUNT(*) AS n FROM vicidial_lists WHERE campaign_id IN (" + ph + ") AND list_id BETWEEN %s AND %s",
+                                camps + [lim["list_id_min"], lim["list_id_max"]])
+                    lists_in_range = int(cur.fetchone()["n"])
+                cur.execute("SELECT COUNT(*) AS n FROM vicidial_remote_agents WHERE campaign_id IN (" + ph + ")", camps)
+                bots = int(cur.fetchone()["n"])
+                cur.execute("SELECT COUNT(*) AS n FROM vicidial_campaigns WHERE campaign_id IN (" + ph + ") "
+                            "AND campaign_script IS NOT NULL AND campaign_script NOT IN ('', 'NONE')", camps)
+                scripted = int(cur.fetchone()["n"])
+        finally:
+            conn.close()
+    agents = count_agents_in_group(user_group)
+    bot_allowed = bool(lim.get("allow_bot_toggle")) or lim["max_bot_lines"] is not None
+    items = [
+        ("group", "Client group set up (fixed campaigns, not 'all')", client_registered(user_group) and group_campaigns(user_group) is not None,
+         "Owner area -> Clients: give the group a fixed campaign list."),
+        ("campaign", f"Campaign assigned ({', '.join(camps) or 'none'})", bool(camps), "Allow at least one campaign for this client."),
+        ("template", f"Template allowed ({', '.join(allowed_tpl) or 'none'})", bool(allowed_tpl),
+         "Campaign templates: save one, then tick it under this client's Templates."),
+        ("lists", (f"List numbers {lim['list_id_min']}-{lim['list_id_max']}, {lists_in_range} list(s) in range"
+                   if lim["list_id_min"] is not None else "List numbers not set"),
+         lim["list_id_min"] is not None and lists_in_range > 0, "Set a list number range, then create or move a list into it."),
+        ("bot", f"Bot assigned ({bots}) and allowed ({'yes' if bot_allowed else 'no'})", bots > 0 and bot_allowed,
+         "Assign a bot to a client campaign and allow bot on/off or line changes."),
+        ("script", f"Call script on a campaign ({scripted})", scripted > 0, "Give the client a starter script."),
+        ("agents", f"Agents ({agents})", agents > 0, "Add at least one agent (level 1) in this group."),
+        ("timezone", f"Time zone ({lim.get('timezone') or 'not set'})", bool(lim.get("timezone")), "Set the client's time zone."),
+    ]
+    out = [{"key": k, "label": lbl, "ok": bool(ok), "fix": fix} for k, lbl, ok, fix in items]
+    return {"user_group": user_group, "ready": all(i["ok"] for i in out), "items": out}
+
+
+# ---------------------------------------------------------------------------
+# B5: read a value back from VICIdial after a change, so the screen can show
+# "pending" until the dialer really has it (same permission rules as the change)
+# ---------------------------------------------------------------------------
+@app.get("/api/verify")
+def verify_value(kind: str, item: str, extra: str = "", ctx: dict = Depends(require_ctx)):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if kind == "campaign_active":
+                if not can_see_campaign(ctx, item):
+                    raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+                cur.execute("SELECT active AS v FROM vicidial_campaigns WHERE campaign_id=%s", (item,))
+            elif kind == "list_active":
+                lst = get_list(re.sub(r"\D", "", item))
+                if not lst or not can_see_campaign(ctx, lst["campaign_id"]):
+                    raise HTTPException(status_code=403, detail="This list is not part of your account.")
+                cur.execute("SELECT active AS v FROM vicidial_lists WHERE list_id=%s", (lst["list_id"],))
+            elif kind == "hopper":
+                if not can_see_campaign(ctx, item):
+                    raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+                cur.execute("SELECT COUNT(*) AS v FROM vicidial_hopper WHERE campaign_id=%s", (item,))
+            elif kind == "bot":
+                ra = _remote_agent(int(re.sub(r"\D", "", item) or 0))
+                if not ra or not can_see_campaign(ctx, ra["campaign_id"]):
+                    raise HTTPException(status_code=403, detail="This bot is not part of your account.")
+                cur.execute("SELECT CONCAT(status, '/', number_of_lines) AS v FROM vicidial_remote_agents WHERE remote_agent_id=%s",
+                            (ra["remote_agent_id"],))
+            elif kind == "user_active":
+                t = fetch_target_user(item)
+                if not t or not can_manage(ctx, t):
+                    raise HTTPException(status_code=403, detail="This user is not part of your account.")
+                cur.execute("SELECT active AS v FROM vicidial_users WHERE user=%s", (item,))
+            elif kind == "dnc":
+                if not can_see_campaign(ctx, item):
+                    raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+                cur.execute("SELECT COUNT(*) AS v FROM vicidial_campaign_dnc WHERE campaign_id=%s AND phone_number=%s",
+                            (item, re.sub(r"\D", "", extra)))
+            else:
+                raise HTTPException(status_code=400, detail="Unknown check.")
+            r = cur.fetchone()
+    finally:
+        conn.close()
+    return {"kind": kind, "item": item, "value": None if r is None else str(r["v"])}
+
+
+# ---------------------------------------------------------------------------
+# C2: owner assigns an existing bot (remote agent) to a campaign
+# ---------------------------------------------------------------------------
+class BotCampaignIn(BaseModel):
+    campaign_id: str
+
+
+@app.post("/api/owner/remote_agents/{ra_id}/campaign")
+def owner_bot_campaign(ra_id: int, body: BotCampaignIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can move bots between campaigns.")
+    ra = _remote_agent(ra_id)
+    if not ra:
+        raise HTTPException(status_code=404, detail="This bot was not found.")
+    if not _campaign_exists(body.campaign_id):
+        raise HTTPException(status_code=404, detail="That campaign was not found.")
+    if ra["status"] == "ACTIVE":
+        raise HTTPException(status_code=409, detail="Turn the bot off first, so no calls are in progress while it moves.")
+    _set_bot(ra_id, campaign_id=body.campaign_id)
+    log_change(ctx["user"], "remote_agents", "assign", f"bot={ra['user_start']}", old=ra["campaign_id"], new=body.campaign_id, request=request)
+    return {"ok": True, "id": ra_id, "campaign_id": body.campaign_id}
+
+
+@app.get("/api/owner/clients/{user_group}/readiness")
+def owner_client_readiness(user_group: str, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    return client_readiness(user_group)
+
+
+# ---------------------------------------------------------------------------
+# C4: owner gives a client starter content for one of its campaigns
+# ---------------------------------------------------------------------------
+STARTER_PAUSE = [("LUNCH", "Lunch", "NO"), ("BREAK", "Break", "YES"), ("TRAIN", "Training", "YES")]
+
+
+class StarterIn(BaseModel):
+    campaign_id: str
+    script_from: str | None = None        # copy this script for the client and put it on the campaign
+    pause_reasons: bool = False           # add Lunch, Break, Training if missing
+    inbound_group: str | None = None      # existing queue: let this campaign's agents take its calls
+
+
+@app.post("/api/owner/clients/{user_group}/starter")
+def owner_client_starter(user_group: str, body: StarterIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can do this.")
+    if not client_registered(user_group):
+        raise HTTPException(status_code=400, detail="Set this group up as a client first.")
+    if body.campaign_id not in (group_campaigns(user_group) or set()) or not _campaign_exists(body.campaign_id):
+        raise HTTPException(status_code=400, detail="That campaign is not one of this client's campaigns.")
+    done = []
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if body.script_from:
+                cur.execute("SELECT script_name, script_text, script_comments, script_color FROM vicidial_scripts WHERE script_id=%s",
+                            (body.script_from,))
+                src = cur.fetchone()
+                if not src:
+                    raise HTTPException(status_code=404, detail="That script was not found.")
+                sid = _next_script_id(user_group)
+                cur.execute("INSERT INTO vicidial_scripts (script_id, script_name, script_comments, script_text, active, user_group, script_color) "
+                            "VALUES (%s,%s,%s,%s,'Y',%s,%s)", (sid, (src["script_name"] or sid)[:50], src["script_comments"],
+                                                              sanitize_script_html(src["script_text"]), user_group, src["script_color"] or "white"))
+                cur.execute("UPDATE vicidial_campaigns SET campaign_script=%s WHERE campaign_id=%s", (sid, body.campaign_id))
+                done.append(f"script {sid}")
+            if body.pause_reasons:
+                n = 0
+                for code, name, bill in STARTER_PAUSE:
+                    cur.execute("SELECT 1 AS x FROM vicidial_pause_codes WHERE campaign_id=%s AND pause_code=%s", (body.campaign_id, code))
+                    if not cur.fetchone():
+                        cur.execute("INSERT INTO vicidial_pause_codes (pause_code, pause_code_name, billable, campaign_id) VALUES (%s,%s,%s,%s)",
+                                    (code, name, bill, body.campaign_id))
+                        n += 1
+                done.append(f"{n} pause reason(s)")
+            if body.inbound_group:
+                q = body.inbound_group
+                if q in SYSTEM_INGROUPS or q.startswith("AGENTDIRECT"):
+                    raise HTTPException(status_code=400, detail="System queues cannot be given to a client.")
+                cur.execute("SELECT group_id FROM vicidial_inbound_groups WHERE group_id=%s", (q,))
+                if not cur.fetchone():
+                    raise HTTPException(status_code=404, detail="That inbound queue was not found.")
+                cur.execute("SELECT closer_campaigns FROM vicidial_campaigns WHERE campaign_id=%s", (body.campaign_id,))
+                toks = [t for t in ((cur.fetchone() or {}).get("closer_campaigns") or "").split() if t and t != "-"]
+                if q not in toks:
+                    toks.append(q)
+                    cur.execute("UPDATE vicidial_campaigns SET closer_campaigns=%s WHERE campaign_id=%s",
+                                (" " + " ".join(toks) + " -", body.campaign_id))
+                done.append(f"queue {q}")
+    finally:
+        conn.close()
+    log_change(ctx["user"], "owner", "client_starter", f"{user_group}/{body.campaign_id}", new=", ".join(done) or "nothing", request=request)
+    return {"ok": True, "done": done}
+
+
+# ---------------------------------------------------------------------------
+# Owner: see and clear login lockouts
+# ---------------------------------------------------------------------------
+@app.get("/api/owner/lockouts")
+def owner_lockouts(ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can see this.")
+    return {"lockouts": current_lockouts(), "user_lock_minutes": LOGIN_USER_LOCK_SECS // 60, "ip_lock_minutes": LOGIN_LOCK_SECS // 60}
+
+
+class UnlockIn(BaseModel):
+    kind: str      # user | ip
+    value: str
+
+
+@app.post("/api/owner/unlock")
+def owner_unlock(body: UnlockIn, request: Request, ctx: dict = Depends(require_ctx)):
+    if ctx["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Only the owner can unlock logins.")
+    if body.kind not in ("user", "ip"):
+        raise HTTPException(status_code=400, detail="Unlock a user or an IP.")
+    key = ("user:" + body.value.strip().lower()) if body.kind == "user" else body.value.strip()
+    was = login_locked(key)
+    _login_fails.pop(key, None)
+    log_change(ctx["user"], "security", "unlock", f"{body.kind}={body.value.strip()}", old="locked" if was else "not locked",
+               new="unlocked", request=request)
+    return {"ok": True, "was_locked": was}
+
+
+def registered_client_groups():
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_group FROM client_limits ORDER BY user_group")
+            return [r["user_group"] for r in cur.fetchall() if client_registered(r["user_group"])]
+    finally:
+        conn.close()
 
 
 # serve the built React frontend (registered last so /api/* wins)

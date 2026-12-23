@@ -104,6 +104,9 @@ env_set() {
 PANEL_DOMAIN="${ARG_DOMAIN:-${PANEL_DOMAIN:-}}"
 PANEL_EMAIL="${ARG_EMAIL:-${PANEL_EMAIL:-}}"
 env_set COOKIE_SECURE 1
+# shared secret Apache sends with every request, so only Apache may tell the panel the client IP
+if ! grep -q "^PANEL_PROXY_SECRET=" "$ENV_FILE"; then env_set PANEL_PROXY_SECRET "$(openssl rand -hex 24)"; fi
+PROXY_SECRET=$(grep "^PANEL_PROXY_SECRET=" "$ENV_FILE" | cut -d= -f2)
 env_set PANEL_DOMAIN "$PANEL_DOMAIN"
 env_set PANEL_EMAIL "$PANEL_EMAIL"
 chmod 600 "$ENV_FILE"
@@ -149,6 +152,8 @@ CREATE TABLE IF NOT EXISTS client_limits (
   list_id_min BIGINT DEFAULT NULL, list_id_max BIGINT DEFAULT NULL, allowed_templates VARCHAR(255) DEFAULT NULL,
   disabled TINYINT NOT NULL DEFAULT 0, updated_at DATETIME, updated_by VARCHAR(60));
 ALTER TABLE client_limits ADD COLUMN IF NOT EXISTS max_bot_lines INT DEFAULT NULL;
+ALTER TABLE client_limits ADD COLUMN IF NOT EXISTS allow_bot_toggle TINYINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS timezone VARCHAR(40) DEFAULT NULL;
 CREATE TABLE IF NOT EXISTS archived_items (
   kind VARCHAR(20) NOT NULL, item_id VARCHAR(40) NOT NULL, archived_at DATETIME NOT NULL,
   archived_by VARCHAR(60) NOT NULL, data TEXT NULL, PRIMARY KEY (kind, item_id));
@@ -184,6 +189,8 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT, INSERT ON $DB_NAME.vicidial_campaign_statuses TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $DB_NAME.vicidial_campaign_hotkeys TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE (active) ON $DB_NAME.vicidial_lists TO 'panel'@'$H';
+    GRANT UPDATE (campaign_id) ON $DB_NAME.vicidial_lists TO 'panel'@'$H';
+    GRANT UPDATE (closer_campaigns) ON $DB_NAME.vicidial_campaigns TO 'panel'@'$H';
     GRANT SELECT, INSERT ON $DB_NAME.vicidial_list TO 'panel'@'$H';
     GRANT UPDATE (first_name, last_name, phone_number, status, called_since_last_reset) ON $DB_NAME.vicidial_list TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE, DELETE ON $DB_NAME.vicidial_lead_recycle TO 'panel'@'$H';
@@ -196,7 +203,7 @@ for H in localhost 127.0.0.1; do
     GRANT SELECT ON $DB_NAME.vicidial_statuses TO 'panel'@'$H';
     GRANT SELECT, INSERT, UPDATE, DELETE ON $DB_NAME.vicidial_pause_codes TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_call_times TO 'panel'@'$H';
-    GRANT SELECT, UPDATE (status, number_of_lines) ON $DB_NAME.vicidial_remote_agents TO 'panel'@'$H';
+    GRANT SELECT, UPDATE (status, number_of_lines, campaign_id) ON $DB_NAME.vicidial_remote_agents TO 'panel'@'$H';
     GRANT SELECT (group_id, group_name, active, call_time_id, after_hours_action) ON $DB_NAME.vicidial_inbound_groups TO 'panel'@'$H';
     GRANT SELECT (did_pattern, did_description, did_active, did_route, group_id, record_call) ON $DB_NAME.vicidial_inbound_dids TO 'panel'@'$H';
     GRANT SELECT ON $DB_NAME.vicidial_agent_log TO 'panel'@'$H';
@@ -286,6 +293,9 @@ write_vhost() {  # $1 = cert file, $2 = key file
     ProxyPreserveHost On
     ProxyRequests Off
     RequestHeader set X-Forwarded-Proto "https"
+    # the panel trusts only these two (never X-Forwarded-For): Apache overwrites whatever the client sent
+    RequestHeader set X-Real-IP "expr=%{REMOTE_ADDR}"
+    RequestHeader set X-Panel-Proxy "$PROXY_SECRET"
     ProxyPass        / http://127.0.0.1:$PORT/ retry=0
     ProxyPassReverse / http://127.0.0.1:$PORT/
 
@@ -297,7 +307,7 @@ write_vhost() {  # $1 = cert file, $2 = key file
     CustomLog /var/log/apache2/client-panel_access_log combined
 </VirtualHost>
 VHOST
-  install -m 644 "$tmp" "$VHOST_FILE"; rm -f "$tmp"
+  install -m 600 "$tmp" "$VHOST_FILE"; rm -f "$tmp"
 }
 
 apache_reload() {

@@ -6,7 +6,7 @@ Wants=mariadb.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/client-panel
-ExecStart=/usr/bin/python3.11 -m uvicorn backend.main:app --host 127.0.0.1 --port 8080 --proxy-headers --forwarded-allow-ips 127.0.0.1
+ExecStart=/usr/bin/python3.11 -m uvicorn backend.main:app --host 127.0.0.1 --port 8080 --no-proxy-headers
 Restart=on-failure
 RestartSec=3
 

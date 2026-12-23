@@ -206,3 +206,13 @@ CREATE TABLE IF NOT EXISTS client_panel.campaign_settings (
 -- GRANT SELECT, INSERT, UPDATE (carrier_name, carrier_description, registration_string, account_entry, dialplan_entry, server_ip, active) ON asterisk.vicidial_server_carriers
 -- GRANT SELECT (call_date, channel, dialstatus, sip_hangup_cause, sip_hangup_reason) ON asterisk.vicidial_carrier_log
 -- GRANT SELECT (server_ip, active_asterisk_server), UPDATE (rebuild_conf_files) ON asterisk.servers
+
+-- v0.9 handover fixes (2026-12-23)
+-- Idempotent (MariaDB 10.0.2+): safe to run again on a database that already has the columns.
+ALTER TABLE client_panel.client_limits
+  ADD COLUMN IF NOT EXISTS allow_bot_toggle TINYINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS timezone VARCHAR(40) DEFAULT NULL;
+-- A client group = a row in client_limits (made by the owner); groups that see all campaigns are never clients.
+-- GRANT UPDATE (campaign_id) ON asterisk.vicidial_lists            -- B1 owner moves an orphan list
+-- GRANT UPDATE (campaign_id) ON asterisk.vicidial_remote_agents    -- C2 owner assigns a bot to a campaign
+-- GRANT UPDATE (closer_campaigns) ON asterisk.vicidial_campaigns   -- C4 owner gives a client an inbound queue
