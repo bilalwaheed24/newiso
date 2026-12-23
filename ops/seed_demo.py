@@ -48,7 +48,9 @@ CAMP_IDS = [c[0] for c in CAMPS]
 LIST_CAMPS = ["SOLAR", "HOMEIMP", "MEDADV", "FINEXP", "AUTOINS", "HVAC", "DEBT", "BATH", "SOLARCB"]
 LIST_NAMES = ["December leads", "November leads", "Referral list", "Web forms Dec", "Aged leads 2025", "Re-dial batch",
               "Trade show", "Facebook Dec", "Zip 75xxx", "Zip 30xxx", "Spanish leads", "Old customers"]
-LIST_IDS = [990001 + i for i in range(22)]
+# own list range 991000-991099 (the panel API tests use 990000-990010 for ZZCLIENT)
+LIST_MIN, LIST_MAX = 991000, 991099
+LIST_IDS = [991001 + i for i in range(22)]
 FIRST = ["Ali", "Hina", "Usman", "Sana", "Bilal", "Zara", "Omar", "Nida", "Fahad", "Ayesha", "Hamza", "Mehwish", "Kashif",
          "Rabia", "Saad", "Iqra", "Danish", "Maria", "Tariq", "Fatima", "Asim", "Sadia", "Junaid", "Amna", "Waqas", "Hira",
          "Adeel", "Sobia", "Faisal", "Komal"]
@@ -122,6 +124,9 @@ def remove(cur):
         [MARK, *[d for d, _ in DIDS]])
     run("inbound groups", f"DELETE FROM vicidial_inbound_groups WHERE group_name LIKE %s AND group_id IN ({ph(INGROUPS)})",
         ["% (seed)", *INGROUPS])
+    # seed leads whose list is gone (e.g. a list deleted by hand): fake ___55501__ numbers in the seed ID set only
+    run("orphan leads", f"DELETE FROM vicidial_list WHERE list_id IN ({ph(LIST_IDS)}) AND phone_number LIKE '___55501__' "
+        "AND list_id NOT IN (SELECT list_id FROM vicidial_lists)", LIST_IDS)
     if lists:
         li = sorted(lists)
         run("leads", f"DELETE FROM vicidial_list WHERE list_id IN ({ph(li)})", li)
@@ -161,9 +166,11 @@ def ensure_entities(cur, rnd):
                     (GROUP, "ZZ Demo Client", allowed))
     else:
         cur.execute("UPDATE vicidial_user_groups SET allowed_campaigns=%s WHERE user_group=%s", (allowed, GROUP))
+    # user's request: the ZZCLIENT test client shows times in PKT too (only if it has no time zone yet)
+    cur.execute("UPDATE client_panel.client_limits SET timezone='Asia/Karachi' WHERE user_group='ZZCLIENT' AND timezone IS NULL")
     cur.execute("REPLACE INTO client_panel.client_limits (user_group, max_campaigns, max_lists, list_id_min, list_id_max, "
                 "allowed_templates, disabled, updated_at, updated_by, max_bot_lines, allow_bot_toggle, timezone) "
-                "VALUES (%s,20,40,990001,990099,%s,0,%s,%s,60,1,'Asia/Karachi')", (GROUP, TEMPLATE, now, MARK))
+                "VALUES (%s,20,40,%s,%s,%s,0,%s,%s,60,1,'Asia/Karachi')", (GROUP, LIST_MIN, LIST_MAX, TEMPLATE, now, MARK))
     cur.execute("REPLACE INTO client_panel.agent_limits (user_group, max_agents, updated_at, updated_by) VALUES (%s,40,%s,%s)",
                 (GROUP, now, MARK))
 
@@ -265,9 +272,10 @@ def ensure_entities(cur, rnd):
             called = k >= left
             st = "NEW" if not called else rnd.choice(["NA", "NI", "CALLBK", "B", "A", "SALE", "DNC"])
             rows.append((lid, phone, "1", rnd.choice(FIRST), rnd.choice(LAST), "Y" if called else "N", st,
-                         -5.0 - (n % 4), now - timedelta(days=8), 1 if called else 0, rnd.choice(["TX", "GA", "FL", "CA", "NY"])))
+                         -5.0 - (n % 4), now - timedelta(days=8), 1 if called else 0, rnd.choice(["TX", "GA", "FL", "CA", "NY"]), MARK))
         cur.executemany("INSERT INTO vicidial_list (list_id, phone_number, phone_code, first_name, last_name, called_since_last_reset, "
-                        "status, gmt_offset_now, entry_date, called_count, state) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
+                        "status, gmt_offset_now, entry_date, called_count, state, vendor_lead_code) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
 
     # users (level 1) and the demo manager (level 7)
     for i, u in enumerate(USERS):
