@@ -64,6 +64,7 @@ RA_STARTS = [str(7001 + i * 5) for i in range(10)]
 INGROUPS = sorted({ig for _, ig in RAS})
 DIDS = [("8555550142", "SOLAR_XFER"), ("8555550143", "MED_XFER"), ("8555550144", "HI_XFER")]
 CALL_TIME_CLOSED = "SEEDCLSD"
+TEMPLATE = "DEMO"
 # outcome mix of the design's Outbound Calling Report example
 OUTCOMES = [("NA", 45.7), ("NI", 25.4), ("CALLBK", 9.6), ("XFER", 3.8), ("SALE", 3.0), ("A", 5.0), ("B", 3.0),
             ("DROP", 1.2), ("DC", 3.3)]
@@ -130,6 +131,12 @@ def remove(cur):
         c = sorted(camps)
         run("campaign stats", f"DELETE FROM vicidial_campaign_stats WHERE campaign_id IN ({ph(c)})", c)
         run("campaigns", f"DELETE FROM vicidial_campaigns WHERE campaign_description=%s AND campaign_id IN ({ph(c)})", [MARK, *c])
+    run("campaign settings", f"DELETE FROM client_panel.campaign_settings WHERE updated_by=%s AND campaign_id IN ({ph(CAMP_IDS + ['T' + TEMPLATE])})",
+        [MARK, *CAMP_IDS, "T" + TEMPLATE])
+    run("template", "DELETE FROM client_panel.campaign_templates WHERE template_id=%s AND created_by=%s", [TEMPLATE, MARK])
+    run("template campaign", "DELETE FROM vicidial_campaigns WHERE campaign_id=%s AND campaign_description=%s", ["T" + TEMPLATE, MARK])
+    if n.get("template campaign"):
+        run("template campaign stats", "DELETE FROM vicidial_campaign_stats WHERE campaign_id=%s", ["T" + TEMPLATE])
     run("call time", "DELETE FROM vicidial_call_times WHERE call_time_id=%s AND call_time_comments=%s", [CALL_TIME_CLOSED, MARK])
     cur.execute("SELECT group_name FROM vicidial_user_groups WHERE user_group=%s", (GROUP,))
     g = cur.fetchone()
@@ -156,7 +163,7 @@ def ensure_entities(cur, rnd):
         cur.execute("UPDATE vicidial_user_groups SET allowed_campaigns=%s WHERE user_group=%s", (allowed, GROUP))
     cur.execute("REPLACE INTO client_panel.client_limits (user_group, max_campaigns, max_lists, list_id_min, list_id_max, "
                 "allowed_templates, disabled, updated_at, updated_by, max_bot_lines, allow_bot_toggle, timezone) "
-                "VALUES (%s,20,40,990001,990099,'',0,%s,%s,60,1,'Asia/Karachi')", (GROUP, now, MARK))
+                "VALUES (%s,20,40,990001,990099,%s,0,%s,%s,60,1,'Asia/Karachi')", (GROUP, TEMPLATE, now, MARK))
     cur.execute("REPLACE INTO client_panel.agent_limits (user_group, max_agents, updated_at, updated_by) VALUES (%s,40,%s,%s)",
                 (GROUP, now, MARK))
 
@@ -206,6 +213,33 @@ def ensure_entities(cur, rnd):
                      (" " + " ".join(igs) + " -") if igs else "", cid, MARK))
         cur.execute("INSERT IGNORE INTO vicidial_campaign_stats (campaign_id) VALUES (%s)", (cid,))
 
+    # one campaign template (an inactive copy of ZZTEST, like the owner's "save as template")
+    cur.execute("SELECT created_by FROM client_panel.campaign_templates WHERE template_id=%s", (TEMPLATE,))
+    t = cur.fetchone()
+    if t and t["created_by"] != MARK:
+        sys.exit(f"Refusing: template {TEMPLATE} exists and is not seed data.")
+    cur.execute("SELECT campaign_description FROM vicidial_campaigns WHERE campaign_id=%s", ("T" + TEMPLATE,))
+    tc = cur.fetchone()
+    if tc and tc["campaign_description"] != MARK:
+        sys.exit(f"Refusing: campaign T{TEMPLATE} exists and is not seed data.")
+    if not tc:
+        cur.execute("DROP TEMPORARY TABLE IF EXISTS seedc")
+        cur.execute("CREATE TEMPORARY TABLE seedc SELECT * FROM vicidial_campaigns WHERE campaign_id='ZZTEST'")
+        cur.execute("UPDATE seedc SET campaign_id=%s, campaign_description=%s, active='N', campaign_name='TEMPLATE Demo outbound'",
+                    ("T" + TEMPLATE, MARK))
+        cur.execute("INSERT INTO vicidial_campaigns SELECT * FROM seedc")
+        cur.execute("DROP TEMPORARY TABLE seedc")
+        cur.execute("INSERT IGNORE INTO vicidial_campaign_stats (campaign_id) VALUES (%s)", ("T" + TEMPLATE,))
+    if not t:
+        cur.execute("INSERT INTO client_panel.campaign_templates (template_id, name, source_campaign_id, notes, created_at, created_by) "
+                    "VALUES (%s,'Demo outbound','ZZTEST','Seed demo template',%s,%s)", (TEMPLATE, now, MARK))
+    for cid in CAMP_IDS + ["T" + TEMPLATE]:
+        cur.execute("SELECT updated_by FROM client_panel.campaign_settings WHERE campaign_id=%s", (cid,))
+        r = cur.fetchone()
+        if not r or r["updated_by"] == MARK:
+            cur.execute("REPLACE INTO client_panel.campaign_settings (campaign_id, locked, dial_min, dial_max, updated_at, updated_by, "
+                        "redial_min_hours, redial_max_attempts, lock_dial_statuses) VALUES (%s,0,1,2,%s,%s,2,3,0)", (cid, now, MARK))
+
     # lists and leads
     for i, lid in enumerate(LIST_IDS):
         cid = LIST_CAMPS[i % len(LIST_CAMPS)]
@@ -213,7 +247,7 @@ def ensure_entities(cur, rnd):
         r = cur.fetchone()
         if r and r["list_description"] != MARK:
             sys.exit(f"Refusing: list {lid} exists and is not seed data.")
-        on = i % 3 != 2
+        on = i % 3 != 2 or i < len(LIST_CAMPS)      # every campaign keeps at least its first list on
         if not r:
             cur.execute("INSERT INTO vicidial_lists (list_id, list_name, campaign_id, active, list_description, list_changedate) "
                         "VALUES (%s,%s,%s,%s,%s,%s)", (lid, LIST_NAMES[i % len(LIST_NAMES)], cid, "Y" if on else "N", MARK, now))
@@ -328,6 +362,12 @@ def logs(cur, rnd):
     cur.execute("SELECT server_ip FROM servers LIMIT 1")
     sip = cur.fetchone()["server_ip"]
     camp_users = {c: [u for i, u in enumerate(USERS) if USER_CAMPS[i % len(USER_CAMPS)] == c] for c in CAMP_IDS}
+    for k, c in enumerate(CAMP_IDS):
+        if not camp_users[c]:
+            camp_users[c] = [USERS[(k * 7 + j) % len(USERS)] for j in range(3)]
+    ra_users = {}
+    for (c, _), start in zip(RAS, RA_STARTS):
+        ra_users.setdefault(c, []).append(start)
     cur.execute(f"SELECT did_id, did_pattern FROM vicidial_inbound_dids WHERE did_pattern IN ({ph([d for d, _ in DIDS])})",
                 [d for d, _ in DIDS])
     did_ids = {r["did_pattern"]: r["did_id"] for r in cur.fetchall()}
@@ -355,7 +395,7 @@ def logs(cur, rnd):
                 continue
             n = (180 + (i * 137) % 640) if state in ("dialing", "noleads") else (40 + i * 3)
             n = int(n * (0.6 + 0.1 * (3 - day))) if day else n
-            users = camp_users.get(cid) or USERS[:3]
+            users = camp_users[cid]
             for _ in range(n):
                 seq += 1
                 ld = rnd.choice(pool)
@@ -364,11 +404,14 @@ def logs(cur, rnd):
                 human = st in ("NI", "CALLBK", "XFER", "SALE", "DC")
                 length = rnd.randint(30, 420) if human else (rnd.randint(0, 25) if st != "DROP" else rnd.randint(1, 4))
                 user = rnd.choice(users) if human else "VDAD"
+                by_ra = human and cid in ra_users and rnd.random() < 0.4
+                if by_ra:
+                    user = rnd.choice(ra_users[cid])     # a remote agent (AI bot) took the call
                 uid = f"SEED{seq:08d}.{i:02d}"
                 ep = int(t.timestamp())
                 vlog.append((uid, ld["lead_id"], ld["list_id"], cid, t, ep, ep + length, length, st, "1", ld["phone_number"], user,
                              "AUTO", "Y", GROUP, "CALLER" if human else "ABANDON", "MAIN", 1))
-                if human:
+                if human and not by_ra:
                     wait, dispo = rnd.randint(5, 90), rnd.randint(3, 20)
                     pause = rnd.randint(0, 60) if rnd.random() < 0.25 else 0
                     alog.append((user, sip, t - timedelta(seconds=wait + pause), ld["lead_id"], cid, ep - wait - pause, pause,

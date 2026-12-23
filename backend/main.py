@@ -3972,6 +3972,22 @@ def _copy_campaign(src_id, new_id, overrides):
         conn.close()
 
 
+def _copy_dial_range(src_id, new_id, user):
+    """A new campaign gets the owner's dial range of the template/source campaign (not its lock)."""
+    conn = get_conn(database=PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT dial_min, dial_max, redial_min_hours, redial_max_attempts FROM campaign_settings WHERE campaign_id=%s", (src_id,))
+            r = cur.fetchone()
+            if r:
+                cur.execute("INSERT INTO campaign_settings (campaign_id, locked, dial_min, dial_max, redial_min_hours, redial_max_attempts, "
+                            "updated_at, updated_by) VALUES (%s,0,%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE dial_min=VALUES(dial_min), "
+                            "dial_max=VALUES(dial_max), redial_min_hours=VALUES(redial_min_hours), redial_max_attempts=VALUES(redial_max_attempts)",
+                            (new_id, r["dial_min"], r["dial_max"], r["redial_min_hours"], r["redial_max_attempts"], datetime.now(), user))
+    finally:
+        conn.close()
+
+
 def _campaign_exists(cid):
     conn = get_conn()
     try:
@@ -4095,6 +4111,15 @@ class NewCampaignIn(BaseModel):
     list_order: str | None = None
     dial_statuses: list[str] | None = None
     user_group: str | None = None           # owner: which client gets it
+    # Client Panel v1 wizard (all optional)
+    local_call_time: str | None = None      # one of the standard call times
+    dial_level: float | None = None         # only inside the owner's range of the source campaign
+    calls_with: str | None = None           # "Remote agents (AI bots)" / "Users only" / "Remote agents + users"
+    use_list_id: int | None = None          # move one of the client's own lists (must be off) to the new campaign
+
+
+WIZARD_CALL_TIMES = {"9am-9pm", "24hours", "9am-5pm", "12pm-9pm"}
+WIZARD_CALLS_WITH = {"Remote agents (AI bots)", "Users only", "Remote agents + users"}
 
 
 def _create_campaign(ctx, src_id, body: NewCampaignIn, request, action):
@@ -4107,7 +4132,7 @@ def _create_campaign(ctx, src_id, body: NewCampaignIn, request, action):
         lim = client_limits(group)
         if lim["max_campaigns"] is not None and _count_client_campaigns(group) >= lim["max_campaigns"]:
             raise HTTPException(status_code=409, detail=f"You already have the most campaigns allowed ({lim['max_campaigns']}). Archive one you no longer use first.")
-        cid = _next_client_campaign_id(group)
+        cid = _client_api.suggest_campaign_id(name)
     else:
         cid = (body.campaign_id or "").strip().upper()
         if not re.fullmatch(r"[A-Z0-9_]{2,8}", cid):
@@ -4125,9 +4150,42 @@ def _create_campaign(ctx, src_id, body: NewCampaignIn, request, action):
         if not want or any(s not in allowed for s in want):
             raise HTTPException(status_code=400, detail="Choose at least one call result, only from the list.")
         over["dial_statuses"] = " " + " ".join(dict.fromkeys(want)) + " -"
+    src_range = all_campaign_settings().get(src_id, {})
+    if body.local_call_time:
+        if body.local_call_time not in WIZARD_CALL_TIMES:
+            raise HTTPException(status_code=400, detail="Choose calling hours from the list.")
+        over["local_call_time"] = body.local_call_time
+    if body.dial_level is not None:
+        lvl = round(float(body.dial_level), 2)
+        lo, hi = src_range.get("dial_min"), src_range.get("dial_max")
+        if not owner and (lo is None or hi is None or not (lo <= lvl <= hi)):
+            raise HTTPException(status_code=400, detail=(f"Dial speed must be between {lo:g} and {hi:g}." if lo is not None and hi is not None
+                                                         else "Your account manager has not allowed dial speed changes for this template."))
+        over["auto_dial_level"] = str(lvl)
+    if body.calls_with:
+        if body.calls_with not in WIZARD_CALLS_WITH:
+            raise HTTPException(status_code=400, detail="Choose who takes the calls from the list.")
+        over["campaign_description"] = (f"Calls with: {body.calls_with}. " + over["campaign_description"]).strip()[:255]
+    move_list = None
+    if body.use_list_id is not None:
+        move_list = get_list(str(int(body.use_list_id)))
+        if not move_list or not can_see_campaign(ctx, move_list["campaign_id"]) or \
+                (not owner and str(move_list["list_id"]) in archived_ids("list")):
+            raise HTTPException(status_code=403, detail="That list is not part of your account.")
+        if move_list["active"] == "Y":
+            raise HTTPException(status_code=409, detail="Turn the list off first, then use it for the new campaign.")
     _copy_campaign(src_id, cid, over)
     if group:
         _add_campaign_to_group(group, cid)
+    _copy_dial_range(src_id, cid, ctx["user"])
+    if move_list:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE vicidial_lists SET campaign_id=%s WHERE list_id=%s AND active='N'", (cid, move_list["list_id"]))
+        finally:
+            conn.close()
+        log_change(ctx["user"], "lists", "move", f"list={move_list['list_id']}", old=move_list["campaign_id"], new=cid, request=request)
     log_change(ctx["user"], "campaigns", action, cid, old=f"from={src_id}", new=f"{name} (off), group={group or '-'}", request=request)
     return {"ok": True, "campaign_id": cid, "campaign_name": name, "active": "N",
             "note": "The campaign is off. Add a list with leads, check the settings, then turn it on."}
@@ -5557,6 +5615,16 @@ def registered_client_groups():
             return [r["user_group"] for r in cur.fetchall() if client_registered(r["user_group"])]
     finally:
         conn.close()
+
+
+# Client Panel v1 routes (Home, Campaign, Users, Remote agents, Reports)
+try:
+    from backend import client_api as _client_api, client_reports as _client_reports
+except ImportError:          # tests import main.py as a top-level module
+    import client_api as _client_api
+    import client_reports as _client_reports
+app.include_router(_client_api.router)
+app.include_router(_client_reports.router)
 
 
 # serve the built React frontend (registered last so /api/* wins)
