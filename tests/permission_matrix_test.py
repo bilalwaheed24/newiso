@@ -12,7 +12,8 @@ sys.path.insert(0, os.path.join(APP_DIR, "backend"))
 from dotenv import load_dotenv
 load_dotenv(os.path.join(APP_DIR, ".env"))
 import main  # noqa: E402
-from panel_api_test_lib import S, sql, CREDS  # noqa: E402
+from panel_api_test_lib import S, sql, CREDS, guard_snapshot, guard_restore  # noqa: E402
+GUARD = guard_snapshot()
 
 RESULTS = []
 
@@ -61,14 +62,20 @@ OWNER_ONLY = re.compile(r"^/api/owner/|^/api/archive$")
 PW_ONLY = {"/api/me", "/api/me/password", "/api/logout"}
 
 
+HASH_PARTS = {
+    "campaigns": "select md5(group_concat(concat(campaign_id,active,auto_dial_level,campaign_name) order by campaign_id)) from vicidial_campaigns",
+    "lists": "select md5(group_concat(concat(list_id,active,campaign_id) order by list_id)) from vicidial_lists",
+    "users": "select md5(group_concat(concat(user,active,user_group,user_level) order by user)) from vicidial_users",
+    "dnc": "select concat((select count(*) from vicidial_campaign_dnc),'/',(select count(*) from vicidial_dnc))",
+    "carriers": "select md5(group_concat(concat(carrier_id,active) order by carrier_id)) from vicidial_server_carriers",
+    "pause_codes": "select count(*) from vicidial_pause_codes",
+    "scripts": "select md5(group_concat(concat(script_id,active) order by script_id)) from vicidial_scripts",
+}
+
+
 def db_hash():
-    q = ("select md5(concat_ws('|',(select group_concat(concat(campaign_id,active,auto_dial_level,campaign_name) order by campaign_id) from vicidial_campaigns),"
-         "(select group_concat(concat(list_id,active,campaign_id) order by list_id) from vicidial_lists),"
-         "(select group_concat(concat(user,active,user_group,user_level) order by user) from vicidial_users),"
-         "(select count(*) from vicidial_campaign_dnc),(select count(*) from vicidial_dnc),"
-         "(select group_concat(concat(carrier_id,active) order by carrier_id) from vicidial_server_carriers),"
-         "(select count(*) from vicidial_pause_codes),(select group_concat(concat(script_id,active) order by script_id) from vicidial_scripts)))")
-    return sql(q)
+    """One value per part, so a failure says WHAT changed (group_concat limit raised so nothing is cut off)."""
+    return {k: sql("set session group_concat_max_len=16777216; " + q) for k, q in HASH_PARTS.items()}
 
 
 def token_session(user):
@@ -122,7 +129,7 @@ for method, path, url, body, files in routes:
         st, b, _ = owner.req(method, url)
         check("owner", f"GET {url} no server error", st < 500, st)
 after = db_hash()
-check("all", "refused requests changed nothing in VICIdial", before == after, (before, after))
+check("all", "refused requests changed nothing in VICIdial", before == after, [k for k in before if before[k] != after.get(k)])
 # logout works for everyone and ends the session
 for who, s_ in (("client", client), ("agent", agent)):
     st, b, _ = s_.req("POST", "/api/logout"); check(who, "logout", st == 200, st)
@@ -146,6 +153,8 @@ finally:
     main.pass_hash_enabled = _orig
 check("anyone", "this dialer has hashing off (plain compare is valid here)", main.pass_hash_enabled() is False, "")
 
+_fixed = guard_restore(GUARD)
+check("all", "no non-test campaign or list was left changed", not _fixed, "; ".join(_fixed))
 fails = [r for r in RESULTS if not r[2]]
 print(f"== matrix: {len(RESULTS) - len(fails)} pass, {len(fails)} fail")
 sys.exit(1 if fails else 0)

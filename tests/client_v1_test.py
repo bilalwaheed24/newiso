@@ -1,0 +1,215 @@
+#!/usr/bin/env python3.11
+"""Client Panel v1: API tests for the new client routes (home, campaign page, wizard, users, remote agents, reports).
+Runs on server1 against http://127.0.0.1:8080. Uses the seed demo client (zz_demo, group ZZDEMO, ops/seed_demo.py)
+and the existing ZZCLIENT test client as "another client". Passwords come from /root/idrak-test/logins.txt and are
+never printed. Everything the test makes (a user, a list, two campaigns) is removed at the end; seed campaigns it
+toggles are put back."""
+import json, os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from panel_api_test_lib import S, sql, psql, guard_snapshot, guard_restore  # noqa: E402
+GUARD = guard_snapshot()
+
+RESULTS = []
+
+
+def check(area, who, name, ok, info=""):
+    RESULTS.append((area, who, name, bool(ok)))
+    print(f"{'PASS' if ok else 'FAIL'}  [{area}] {who}: {name}" + (f"  -- {str(info)[:200]}" if (info and not ok) else ""))
+
+
+def detail(b):
+    return b.get("detail") if isinstance(b, dict) else b
+
+
+DEMO = set((sql("select allowed_campaigns from vicidial_user_groups where user_group='ZZDEMO'") or "").split()) - {"-"}
+if not DEMO:
+    print("The seed demo is not loaded (group ZZDEMO). Run: python3.11 ops/seed_demo.py"); sys.exit(2)
+FORBIDDEN_KEYS = ("dial_prefix", "carrier", "extension", "server_ip", "conf_exten", "registration", "account_entry", "dialplan")
+made = {"campaigns": [], "users": [], "lists": []}
+
+
+def no_secret_fields(b):
+    s = json.dumps(b).lower()
+    return [k for k in FORBIDDEN_KEYS if f'"{k}' in s]
+
+
+d = S("zz_demo"); st, b, _ = d.login(); check("Login", "demo client", "zz_demo signs in as client", st == 200 and b.get("role") == "client", (st, detail(b)))
+c = S("zz_client"); st, b, _ = c.login(); check("Login", "other client", "zz_client signs in", st == 200, st)
+o = S("zz_test_admin"); st, b, _ = o.login(); check("Login", "owner", "owner signs in", st == 200, st)
+a = S("zz_test_agent"); a.login()
+
+try:
+    # ------------------------------------------------------------ Home
+    st, h, _ = d.req("GET", "/api/home")
+    ids = {x["campaign_id"] for x in h.get("campaigns", [])} if st == 200 else set()
+    check("Home", "demo client", "home loads", st == 200, st)
+    check("Home", "demo client", "only own campaigns (ZZDEMO)", ids and ids <= DEMO, ids - DEMO)
+    check("Home", "demo client", "no carrier / extension / prefix fields", not no_secret_fields(h), no_secret_fields(h))
+    states = {x["campaign_id"]: x["state"] for x in h.get("campaigns", [])}
+    check("Home", "demo client", "server-made status: off campaigns say Off", states.get("ROOF") == "off" and states.get("WATER") == "off", states)
+    check("Home", "demo client", "server-made status: outside calling hours", states.get("HVAC") == "hours", states.get("HVAC"))
+    check("Home", "demo client", "server-made status: no leads left", states.get("FINEXP") == "noleads", states.get("FINEXP"))
+    check("Home", "demo client", "totals add up", h["totals"]["calls_today"] == sum(x["calls_today"] for x in h["campaigns"]), h.get("totals"))
+    check("Home", "demo client", "time zone is the client's (Asia/Karachi)", h.get("tz") == "Asia/Karachi", h.get("tz"))
+    st, h2, _ = c.req("GET", "/api/home")
+    check("Home", "other client", "does not see ZZDEMO campaigns", st == 200 and not ({x["campaign_id"] for x in h2.get("campaigns", [])} & DEMO), st)
+    st, _, _ = a.req("GET", "/api/home"); check("Home", "agent", "agent is refused", st in (401, 403), st)
+    st, _, _ = S("anon").req("GET", "/api/home"); check("Home", "anyone", "not signed in is refused", st == 401, st)
+
+    # ------------------------------------------------------------ one campaign
+    st, ov, _ = d.req("GET", "/api/campaigns/SOLAR/overview")
+    check("Campaign", "demo client", "overview loads with 6 tiles", st == 200 and {"calls", "talked", "transfers", "callbacks", "drop_pct", "hopper"} <= set(ov.get("tiles", {})), st)
+    check("Campaign", "demo client", "overview has lists, remote agents, users, hours", st == 200 and all(k in ov for k in ("lists", "remote_agents", "users", "hours")), "")
+    check("Campaign", "demo client", "overview: no carrier / extension fields", not no_secret_fields(ov), no_secret_fields(ov))
+    for path in ("overview", "preflight", "changes"):
+        st, _, _ = d.req("GET", f"/api/campaigns/ZZTEST/{path}"); check("Campaign", "demo client", f"{path} of another client's campaign refused", st == 403, st)
+        st, _, _ = c.req("GET", f"/api/campaigns/SOLAR/{path}"); check("Campaign", "other client", f"{path} of a ZZDEMO campaign refused", st == 403, st)
+    st, pf, _ = d.req("GET", "/api/campaigns/SOLAR/preflight"); check("Campaign", "demo client", "preflight SOLAR: can start", st == 200 and pf.get("can_start") is True, pf)
+    st, pf, _ = d.req("GET", "/api/campaigns/WATER/preflight"); check("Campaign", "demo client", "preflight WATER (no list on): refused with a reason", st == 200 and pf.get("can_start") is False and pf.get("refused"), pf)
+    st, b, _ = d.req("POST", "/api/campaigns/WATER/toggle", {"active": "Y"})
+    check("Campaign", "demo client", "server refuses to start a campaign that would dial nothing", st == 409 and sql("select active from vicidial_campaigns where campaign_id='WATER'") == "N", (st, detail(b)))
+    st, b, _ = d.req("POST", "/api/campaigns/SOLAR/toggle", {"active": "N"})
+    check("Campaign", "demo client", "stop SOLAR (read back)", st == 200 and sql("select active from vicidial_campaigns where campaign_id='SOLAR'") == "N", (st, detail(b)))
+    st, b, _ = d.req("GET", "/api/verify?kind=campaign_active&item=SOLAR"); check("Campaign", "demo client", "verify reads the new value", st == 200 and b.get("value") == "N", b)
+    st, b, _ = d.req("POST", "/api/campaigns/SOLAR/toggle", {"active": "Y"})
+    check("Campaign", "demo client", "start SOLAR again", st == 200 and sql("select active from vicidial_campaigns where campaign_id='SOLAR'") == "Y", (st, detail(b)))
+    st, hist, _ = d.req("GET", "/api/campaigns/SOLAR/changes")
+    check("Campaign", "demo client", "History shows who stopped and started it", st == 200 and len(hist) >= 2 and hist[0]["who"] == "zz_demo"
+          and hist[0]["what"] == "started dialing" and hist[1]["what"] == "stopped dialing", hist[:2])
+    st, ov, _ = d.req("GET", "/api/campaigns/SOLAR/overview"); check("Campaign", "demo client", "status card 'since' shows the last start", ov.get("since", {}).get("by") == "zz_demo", ov.get("since"))
+    st, b, _ = d.req("POST", "/api/campaigns/SOLAR/dial-level", {"level": 5}); check("Settings", "demo client", "dial level outside the owner's range refused", st == 400, (st, detail(b)))
+    old_lvl = sql("select auto_dial_level from vicidial_campaigns where campaign_id='SOLAR'")
+    st, b, _ = d.req("POST", "/api/campaigns/SOLAR/dial-level", {"level": 1.5})
+    st2, v, _ = d.req("GET", "/api/verify?kind=campaign_dial_level&item=SOLAR")
+    check("Settings", "demo client", "dial level inside the range saved and verified", st == 200 and float(v.get("value")) == 1.5, (st, v))
+    d.req("POST", "/api/campaigns/SOLAR/dial-level", {"level": float(old_lvl)})
+    st, _, _ = c.req("GET", "/api/verify?kind=campaign_dial_level&item=SOLAR"); check("Settings", "other client", "verify dial level of a foreign campaign refused", st == 403, st)
+
+    # ------------------------------------------------------------ lists
+    st, lt, _ = d.req("GET", "/api/lists/table")
+    camps = {x["campaign_id"] for x in lt.get("lists", [])} if st == 200 else set()
+    check("Leads", "demo client", "lists table: only lists of own campaigns", st == 200 and camps <= DEMO and len(lt["lists"]) >= 22, (st, camps - DEMO))
+    check("Leads", "demo client", "lists table has leads left and total", st == 200 and all("leads_left" in x and "total" in x for x in lt["lists"]), "")
+    st, lt2, _ = c.req("GET", "/api/lists/table")
+    check("Leads", "other client", "does not see ZZDEMO lists", st == 200 and not any(str(x["list_id"]).startswith("9910") for x in lt2.get("lists", [])), st)
+
+    # ------------------------------------------------------------ users
+    st, ul, _ = d.req("GET", "/api/users/live")
+    names = {x["user"] for x in ul.get("users", [])} if st == 200 else set()
+    check("Users", "demo client", "users: only ZZDEMO users", st == 200 and names and all(sql(f"select user_group from vicidial_users where user='{u}'") == "ZZDEMO" for u in list(names)[:40]), st)
+    check("Users", "demo client", "users: live state and today's numbers", st == 200 and all(k in ul["users"][0] for k in ("state", "calls_today", "talk_sec_today")), "")
+    nxt = ul.get("next_user_id")
+    check("Users", "demo client", "next free user ID is free", nxt and sql(f"select count(*) from vicidial_users where user='{nxt}'") == "0", nxt)
+    st, _, _ = c.req("POST", "/api/users/8101/one-time-password"); check("Users", "other client", "new password for a ZZDEMO user refused", st == 403, st)
+    st, _, _ = d.req("POST", "/api/users/zz_client_agent1/one-time-password"); check("Users", "demo client", "new password for another client's user refused", st == 403, st)
+    st, b, _ = d.req("POST", "/api/users/quick-add", {"user": "6666", "full_name": "Taken"}); check("Users", "demo client", "quick-add with a taken ID refused", st in (400, 409), (st, detail(b)))
+    made["users"].append(nxt)
+    st, b, _ = d.req("POST", "/api/users/quick-add", {"user": nxt, "full_name": "ZZ Test Quick"})
+    pw = b.get("one_time_password", "") if isinstance(b, dict) else ""
+    check("Users", "demo client", "quick-add makes a level-1 ZZDEMO user", st == 200 and sql(f"select concat(user_level,'/',user_group) from vicidial_users where user='{nxt}'") == "1/ZZDEMO", (st, detail(b)))
+    check("Users", "demo client", "one-time password returned once, 12 chars", len(pw) == 12, "")
+    check("Users", "demo client", "the password is not in the change log", pw and psql(f"select count(*) from change_log where concat_ws(' ',old_value,new_value) like '%{pw}%'") == "0", "")
+    st, b, _ = d.req("POST", f"/api/users/{nxt}/one-time-password")
+    check("Users", "demo client", "new one-time password for own user", st == 200 and len(b.get("one_time_password", "")) == 12 and b["one_time_password"] != pw, st)
+    st, b, _ = d.req("POST", f"/api/users/{nxt}/disable"); st2, v, _ = d.req("GET", f"/api/verify?kind=user_active&item={nxt}")
+    check("Users", "demo client", "turn off own user (verified)", st == 200 and v.get("value") == "N", (st, v))
+
+    # ------------------------------------------------------------ remote agents
+    st, ra, _ = d.req("GET", "/api/remote_agents/table")
+    check("Remote agents", "demo client", "table loads, only own campaigns", st == 200 and {x["campaign_id"] for x in ra["remote_agents"]} <= DEMO and len(ra["remote_agents"]) == 10, st)
+    check("Remote agents", "demo client", "no extension / server fields", not no_secret_fields(ra), no_secret_fields(ra))
+    check("Remote agents", "demo client", "lines used and allowed", st == 200 and ra.get("max_lines") == 60 and ra["lines_used"] == sum(x["lines"] for x in ra["remote_agents"] if x["status"] == "ACTIVE"), (ra.get("lines_used"), ra.get("max_lines")))
+    st, ra2, _ = c.req("GET", "/api/remote_agents/table")
+    check("Remote agents", "other client", "does not see ZZDEMO remote agents", st == 200 and not ({x["campaign_id"] for x in ra2.get("remote_agents", [])} & DEMO), st)
+
+    # ------------------------------------------------------------ new campaign wizard
+    st, op, _ = d.req("GET", "/api/campaigns/new/options?name=Solar%20January")
+    check("Wizard", "demo client", "only the owner-allowed template (DEMO)", st == 200 and [t["template_id"] for t in op["templates"]] == ["DEMO"], op.get("templates"))
+    check("Wizard", "demo client", "ID made from the name (SOLARJAN)", op.get("suggested_id") == "SOLARJAN", op.get("suggested_id"))
+    check("Wizard", "demo client", "max campaigns shown", op.get("max_campaigns") == 20 and op.get("campaigns_used") == len(DEMO), (op.get("max_campaigns"), op.get("campaigns_used")))
+    base = {"template_id": "DEMO", "campaign_name": "ZZ Wizard Test"}
+    st, b, _ = d.req("POST", "/api/campaigns", dict(base, local_call_time="ast_custom")); check("Wizard", "demo client", "calling hours not in the list refused", st == 400, (st, detail(b)))
+    st, b, _ = d.req("POST", "/api/campaigns", dict(base, dial_level=3)); check("Wizard", "demo client", "dial speed outside the range refused", st == 400, (st, detail(b)))
+    st, b, _ = d.req("POST", "/api/campaigns", dict(base, calls_with="Everyone")); check("Wizard", "demo client", "unknown 'who takes the calls' refused", st == 400, (st, detail(b)))
+    st, b, _ = d.req("POST", "/api/campaigns", dict(base, template_id="NOPE")); check("Wizard", "demo client", "template the owner did not allow refused", st in (403, 404), (st, detail(b)))
+    st, b, _ = d.req("POST", "/api/campaigns", dict(base, campaign_id="ZZPICK")); ok_id = st != 200 or b.get("campaign_id") != "ZZPICK"
+    if st == 200:
+        made["campaigns"].append(b["campaign_id"])
+    check("Wizard", "demo client", "client cannot pick the campaign ID", ok_id, b)
+    st, nl, _ = d.req("POST", "/api/lists", {"campaign_id": "SOLAR", "list_name": "ZZ wizard list"})
+    if st == 200:
+        made["lists"].append(nl["list_id"])
+    st, b, _ = d.req("POST", "/api/campaigns", dict(base, local_call_time="9am-5pm", dial_level=1.5, calls_with="Users only", use_list_id=nl.get("list_id")))
+    cid = b.get("campaign_id") if st == 200 else None
+    if cid:
+        made["campaigns"].append(cid)
+    row = sql(f"select concat_ws('|',active,local_call_time,auto_dial_level,dial_method,dial_prefix) from vicidial_campaigns where campaign_id='{cid}'") if cid else ""
+    check("Wizard", "demo client", "campaign made OFF with the chosen hours and speed", st == 200 and row.split("|")[:3] == ["N", "9am-5pm", "1.5"], (st, detail(b), row))
+    check("Wizard", "demo client", "dial method / prefix come from the template (no real dialing)", row.split("|")[3:] == ["MANUAL", "0000"], row)
+    check("Wizard", "demo client", "the chosen list moved to the new campaign", cid and sql(f"select campaign_id from vicidial_lists where list_id={nl.get('list_id')}") == cid, "")
+    check("Wizard", "demo client", "new campaign belongs to the client", cid and f" {cid} " in " " + sql("select allowed_campaigns from vicidial_user_groups where user_group='ZZDEMO'") + " ", cid)
+    check("Wizard", "demo client", "dial range copied from the template", cid and psql(f"select concat(dial_min,'-',dial_max) from campaign_settings where campaign_id='{cid}'") in ("1.0-2.0", "1.00-2.00", "1-2"), "")
+    check("Wizard", "demo client", "creation is in the change log", cid and psql(f"select count(*) from change_log where area='campaigns' and target='{cid}' and panel_user='zz_demo'") != "0", "")
+    st, b, _ = d.req("POST", f"/api/campaigns/{cid}/copy", {"campaign_name": "ZZ Wizard Copy"})
+    if st == 200:
+        made["campaigns"].append(b["campaign_id"])
+    check("Wizard", "demo client", "copy makes another campaign, OFF", st == 200 and sql(f"select active from vicidial_campaigns where campaign_id='{b.get('campaign_id')}'") == "N", (st, detail(b)))
+    st, b, _ = c.req("POST", f"/api/campaigns/{cid}/copy", {"campaign_name": "Steal"}); check("Wizard", "other client", "copy of a foreign campaign refused", st == 403, st)
+    st, b, _ = d.req("POST", "/api/archive", {"kind": "campaign", "item_id": cid})
+    st2, h3, _ = d.req("GET", "/api/home")
+    check("Wizard", "demo client", "archive hides it from the client", st == 200 and cid not in {x["campaign_id"] for x in h3.get("campaigns", [])}, (st, detail(b)))
+    lim_before = psql("select max_campaigns from client_limits where user_group='ZZDEMO'")
+    psql("update client_limits set max_campaigns=1 where user_group='ZZDEMO'")
+    st, b, _ = d.req("POST", "/api/campaigns", dict(base, campaign_name="ZZ Over Limit"))
+    if st == 200:
+        made["campaigns"].append(b["campaign_id"])
+    psql(f"update client_limits set max_campaigns={lim_before} where user_group='ZZDEMO'")
+    check("Wizard", "demo client", "max campaigns respected", st in (403, 409), (st, detail(b)))
+
+    # ------------------------------------------------------------ reports
+    st, ri, _ = d.req("GET", "/api/client-reports")
+    rids = [r["id"] for g in ri.get("groups", []) for r in g["reports"]]
+    check("Reports", "demo client", "18 reports in 5 groups", st == 200 and len(rids) == 18 and len(ri["groups"]) == 5, len(rids))
+    bad = []
+    for rid in rids:
+        st, r, _ = d.req("GET", f"/api/client-reports/{rid}?campaign=SOLAR&q=555")
+        if st != 200 or not isinstance(r, dict) or (r.get("rows") and len(r["rows"]) > 25):
+            bad.append((rid, st))
+    check("Reports", "demo client", "every report runs for SOLAR (25 rows per page)", not bad, bad)
+    st, r, _ = d.req("GET", "/api/client-reports/out?campaign=ZZTEST"); check("Reports", "demo client", "report on another client's campaign refused", st == 403, st)
+    st, r, _ = c.req("GET", "/api/client-reports/out?campaign=SOLAR"); check("Reports", "other client", "report on a ZZDEMO campaign refused", st == 403, st)
+    st, r, _ = d.req("GET", "/api/client-reports/out?date_from=2026-01-01&date_to=2026-12-31"); check("Reports", "demo client", "more than 31 days refused", st == 400, st)
+    st, r, ct = d.req("GET", "/api/client-reports/xc?campaign=SOLAR&format=csv")
+    check("Reports", "demo client", "CSV download", st == 200 and "text/csv" in ct, (st, ct))
+    st, r, _ = d.req("GET", "/api/client-reports/xc")
+    allc = {row[2] for row in r.get("rows", [])} if st == 200 else set()
+    ig_ok = all(x in DEMO or x.endswith("_XFER") for x in allc)
+    check("Reports", "demo client", "export calls (all campaigns) shows only own campaigns / groups", st == 200 and ig_ok, allc)
+    st, r, _ = d.req("GET", "/api/client-reports/rt"); check("Reports", "demo client", "live report: no remote-agent lines or other clients", st == 200 and "R/" not in json.dumps(r), st)
+    st, _, _ = a.req("GET", "/api/client-reports/out"); check("Reports", "agent", "agent refused", st in (401, 403), st)
+finally:
+    # ------------------------------------------------------------ cleanup (only what this test made)
+    for cid in made["campaigns"]:
+        if not cid or cid in DEMO or not cid.isalnum():
+            continue
+        for t in ("vicidial_campaigns", "vicidial_campaign_stats", "vicidial_campaign_statuses", "vicidial_campaign_hotkeys",
+                  "vicidial_pause_codes", "vicidial_lead_recycle"):
+            sql(f"delete from {t} where campaign_id='{cid}'")
+        psql(f"delete from campaign_settings where campaign_id='{cid}'")
+        psql(f"delete from archived_items where kind='campaign' and item_id='{cid}'")
+        sql(f"update vicidial_user_groups set allowed_campaigns=replace(allowed_campaigns,' {cid} ',' ') where user_group='ZZDEMO'")
+    for lid in made["lists"]:
+        sql(f"delete from vicidial_list where list_id={int(lid)}"); sql(f"delete from vicidial_lists where list_id={int(lid)}")
+    for u in made["users"]:
+        if u and u.isdigit() and sql(f"select user_group from vicidial_users where user='{u}'") == "ZZDEMO" and sql(f"select user_code from vicidial_users where user='{u}'") != "SEED_DEMO":
+            sql(f"delete from vicidial_users where user='{u}'"); psql(f"delete from force_pw_change where panel_user='{u}'")
+    sql("update vicidial_campaigns set active='Y' where campaign_id='SOLAR'")
+    left = sql("select count(*) from vicidial_campaigns where campaign_name like 'ZZ Wizard%' or campaign_name='ZZ Over Limit'")
+    print(f"cleanup: test campaigns left {left}")
+
+_fixed = guard_restore(GUARD)
+check("Safety", "all", "no non-test campaign or list was left changed", not _fixed, "; ".join(_fixed))
+fails = [r for r in RESULTS if not r[3]]
+print(f"\nClient v1 API: {len(RESULTS) - len(fails)} pass / {len(fails)} fail")
+sys.exit(1 if fails else 0)

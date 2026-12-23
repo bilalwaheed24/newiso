@@ -13,6 +13,8 @@ shots = sys.argv[sys.argv.index("--shots") + 1] if "--shots" in sys.argv else No
 tok = subprocess.run([os.path.expanduser("~/server1-work/ui_token.sh"), user], capture_output=True, text=True).stdout.strip()
 assert tok, "no token"
 res, errs = [], []
+GUARD = "ssh -o BatchMode=yes root@95.217.114.112 'cd /opt/client-panel/tests && python3.11 panel_api_test_lib.py {} /root/idrak-test/ui_guard.json'"
+subprocess.run(GUARD.format("--save"), shell=True, check=True)
 
 
 def ok(name, cond, info=""):
@@ -175,6 +177,8 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
     ctx.close()
 
 ok("no JS errors", not errs, "; ".join(errs[:3]))
+g = subprocess.run(GUARD.format("--restore"), shell=True, capture_output=True, text=True)
+ok("no non-test campaign or list was left changed", g.returncode == 0, (g.stdout + g.stderr).strip())
 fails = [r for r in res if not r[1]]
 for name, good, info in res:
     print(("PASS " if good else "FAIL ") + name + (f"  [{info}]" if info not in ("", None) else ""))

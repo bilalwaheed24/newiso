@@ -7,7 +7,8 @@ import json, sys, uuid, subprocess, urllib.request, urllib.error, http.cookiejar
 
 import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from panel_api_test_lib import BASE, CREDS, S, sql, psql, as_ip  # noqa: E402
+from panel_api_test_lib import BASE, CREDS, S, sql, psql, as_ip, guard_snapshot, guard_restore  # noqa: E402
+GUARD = guard_snapshot()
 RESULTS = []
 
 
@@ -77,8 +78,9 @@ mustchg = b.get("must_change_password") if isinstance(b, dict) else None
 st, b, _ = c.req("GET", "/api/campaigns")
 ids = [x.get("campaign_id") for x in (b if isinstance(b, list) else b.get("campaigns", []))] if st == 200 else []
 check("Campaigns", "client", "sees only ZZTEST", ids == ["ZZTEST"], (st, ids))
-st, b, _ = c.req("POST", "/api/campaigns/1001/toggle", {"active": "Y"})
-check("Campaigns", "client", "cannot toggle another client's campaign 1001", st in (403, 404) and sql("select active from vicidial_campaigns where campaign_id='1001'") == "N", (st, detail(b)))
+was_1001 = sql("select active from vicidial_campaigns where campaign_id='1001'")
+st, b, _ = c.req("POST", "/api/campaigns/1001/toggle", {"active": "N" if was_1001 == "Y" else "Y"})
+check("Campaigns", "client", "cannot toggle another client's campaign 1001 (unchanged)", st in (403, 404) and sql("select active from vicidial_campaigns where campaign_id='1001'") == was_1001, (st, detail(b)))
 st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})
 check("Campaigns", "client", "can turn own campaign off", st == 200, (st, detail(b)))
 c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "Y"})
@@ -87,8 +89,9 @@ check("Campaigns", "client", "dial level above owner max (5 > 2) refused", st in
 st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/dial-level", {"level": 2})
 check("Campaigns", "client", "dial level inside range (2) accepted", st == 200, (st, detail(b)))
 o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": True, "dial_min": 1, "dial_max": 2})
-st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N"})
-check("Campaigns", "client", "locked campaign cannot be toggled", st in (403, 409, 423) and sql("select active from vicidial_campaigns where campaign_id='ZZTEST'") == "Y", (st, detail(b)))
+was_zz = sql("select active from vicidial_campaigns where campaign_id='ZZTEST'")
+st, b, _ = c.req("POST", "/api/campaigns/ZZTEST/toggle", {"active": "N" if was_zz == "Y" else "Y"})
+check("Campaigns", "client", "locked campaign cannot be toggled (unchanged)", st in (403, 409, 423) and sql("select active from vicidial_campaigns where campaign_id='ZZTEST'") == was_zz, (st, detail(b)))
 o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": False, "dial_min": 1, "dial_max": 2})
 
 st, b, _ = c.req("GET", "/api/realtime?campaign=1001")
@@ -185,8 +188,9 @@ for who, sess in (("owner", o), ("client", c)):
     check("B2 Lists", who, "turn own list on (read back)", st == 200 and sql("select active from vicidial_lists where list_id=99901") == "Y", (st, detail(b)))
     st, b, _ = sess.req("POST", "/api/lists/99901/active", {"active": "N"})
     check("B2 Lists", who, "turn own list off (read back)", st == 200 and sql("select active from vicidial_lists where list_id=99901") == "N", (st, detail(b)))
-st, b, _ = c.req("POST", "/api/lists/998/active", {"active": "Y"})
-check("B2 Lists", "client", "other client's list 998 refused", st == 403 and sql("select active from vicidial_lists where list_id=998") == "N", (st, detail(b)))
+was_998 = sql("select active from vicidial_lists where list_id=998")
+st, b, _ = c.req("POST", "/api/lists/998/active", {"active": "N" if was_998 == "Y" else "Y"})
+check("B2 Lists", "client", "other client's list 998 refused (unchanged)", st == 403 and sql("select active from vicidial_lists where list_id=998") == was_998, (st, detail(b)))
 st, b, _ = c.req("POST", "/api/lists/99901/active", {"active": "maybe"}); check("B2 Lists", "client", "bad value refused", st == 400, (st, detail(b)))
 o.req("PUT", "/api/owner/campaign-settings", {"campaign_id": "ZZTEST", "locked": True, "dial_min": 1, "dial_max": 2})
 st, b, _ = c.req("POST", "/api/lists/99901/active", {"active": "Y"}); check("B2 Lists", "client", "list of a locked campaign refused", st == 403, (st, detail(b)))
@@ -356,7 +360,7 @@ sql(f"update vicidial_campaigns set campaign_name='{n_}', campaign_description='
 
 # ------------------------------------------------------------------ M2: client limits + client creates a list
 psql("delete from client_limits where user_group='ZZOTHER'"); zz_reset()
-sql("delete from vicidial_lists where list_id between 990000 and 990010"); 
+sql("delete from vicidial_lists where list_id between 990000 and 990010 and campaign_id='ZZTEST' and list_name like 'ZZ %'"); 
 st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "No range yet"})
 check("M2 New list", "client", "without an owner list-number range: refused", st == 403, (st, detail(b)))
 st, b, _ = c.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {"max_lists": 50}); check("M2 Limits", "client", "client cannot set limits", st == 403, (st, detail(b)))
@@ -379,7 +383,7 @@ st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "x
 st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "Own number", "list_id": 5}); check("M2 New list", "client", "client cannot pick its own number (range is used up, so refused)", st != 200 or b.get("list_id") != 5, (st, detail(b)))
 st, b, _ = o.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "ZZ Owner list", "list_id": 990010}); check("M2 New list", "owner", "owner creates list with a chosen number", st == 200 and b.get("list_id") == 990010, (st, detail(b)))
 st, b, _ = o.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "Dup", "list_id": 990010}); check("M2 New list", "owner", "used number refused", st == 409, (st, detail(b)))
-sql("delete from vicidial_lists where list_id between 990000 and 990010")
+sql("delete from vicidial_lists where list_id between 990000 and 990010 and campaign_id='ZZTEST' and list_name like 'ZZ %'")
 psql("delete from client_limits where user_group='ZZOTHER'"); zz_reset()
 
 
@@ -392,7 +396,7 @@ def m3_cleanup():
 m3_cleanup()
 mgr_pw = "Mgr" + uuid.uuid4().hex[:12]
 newc = {"user_group": "ZZNEW", "group_name": "ZZ New Client", "allowed_campaigns": ["ZZTEST"], "max_agents": 2, "max_campaigns": 1,
-        "max_lists": 5, "list_id_min": 991000, "list_id_max": 991009, "allowed_templates": [], "timezone": "Asia/Karachi",
+        "max_lists": 5, "list_id_min": 992000, "list_id_max": 992009, "allowed_templates": [], "timezone": "Asia/Karachi",
         "manager": {"user": "zz_new_mgr", "full_name": "ZZ New Manager", "password": mgr_pw}}
 st, b, _ = c.req("POST", "/api/owner/clients", newc); check("M3 New client", "client", "client cannot create clients", st == 403, (st, detail(b)))
 st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "timezone": None, "max_lists": None}); check("C3 Wizard", "owner", "every limit and the time zone must be filled in", st == 400 and "time zone" in detail(b) and "max lists" in detail(b) and sql("select count(*) from vicidial_user_groups where user_group='ZZNEW'") == "0", (st, detail(b)))
@@ -403,7 +407,7 @@ st, b, _ = o.req("POST", "/api/owner/clients", {**newc, "manager": {**newc["mana
 st, b, _ = o.req("POST", "/api/owner/clients", newc)
 ok = (st == 200 and sql("select allowed_campaigns from vicidial_user_groups where user_group='ZZNEW'") == "ZZTEST -"
       and sql("select concat(user_level,'/',user_group,'/',active) from vicidial_users where user='zz_new_mgr'") == "7/ZZNEW/Y"
-      and psql("select concat(max_lists,'/',list_id_min,'-',list_id_max) from client_limits where user_group='ZZNEW'") == "5/991000-991009"
+      and psql("select concat(max_lists,'/',list_id_min,'-',list_id_max) from client_limits where user_group='ZZNEW'") == "5/992000-992009"
       and psql("select max_agents from agent_limits where user_group='ZZNEW'") == "2")
 check("M3 New client", "owner", "one step: group + campaigns + limits + manager (level 7)", ok, (st, detail(b)))
 check("M3 New client", "owner", "manager must change password at first sign-in", psql("select count(*) from force_pw_change where panel_user='zz_new_mgr'") == "1", "")
@@ -505,7 +509,7 @@ def t4_cleanup():
     sql("update vicidial_campaigns set campaign_script='' where campaign_id='ZZTEST'")
     sql("delete from vicidial_campaigns where campaign_id='ZZOTHC'"); sql("delete from vicidial_campaign_stats where campaign_id='ZZOTHC'")
     sql("delete from vicidial_scripts where script_id in ('ZZSCR1','ZZSHR','ZZONLY') or script_id like 'ZZCLIE_S%' or script_id like 'OWN_S%'")
-    sql("delete from vicidial_lists where list_id between 990000 and 990009")
+    sql("delete from vicidial_lists where list_id between 990000 and 990009 and campaign_id='ZZTEST' and list_name like 'ZZ %'")
     psql("delete from archived_items where kind='script' or item_id between '990000' and '990009'"); zz_reset()
 t4_cleanup()
 sql("insert into vicidial_scripts (script_id,script_name,script_text,active,user_group) values ('ZZSCR1','ZZ client script','Hello',  'Y','ZZCLIENT'),('ZZSHR','ZZ shared script','Shared text','Y','---ALL---'),('ZZONLY','ZZ other only','Other','Y','---ALL---')")
@@ -842,6 +846,8 @@ sql("delete from vicidial_pause_codes where campaign_id='ZZTEST' and pause_code 
 sql("delete from vicidial_users where user in ('zz_client_agent2','zz_client_agent3','zz_client_agent4')")
 psql("delete from force_pw_change where panel_user like 'zz_client_agent%'")
 sql(f"update vicidial_campaigns set active='{orig_active or 'Y'}', auto_dial_level='0' where campaign_id='ZZTEST'")
+_fixed = guard_restore(GUARD)
+check("Safety", "all", "no non-test campaign or list was left changed", not _fixed, "; ".join(_fixed))
 fails = [r for r in RESULTS if not r[3]]
 print(f"\n== {len(RESULTS) - len(fails)} pass, {len(fails)} fail")
 json.dump(RESULTS, open("/root/idrak-test/b1_results.json", "w"), indent=1)

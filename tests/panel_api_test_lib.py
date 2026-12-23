@@ -1,7 +1,7 @@
 """Shared helpers for the panel API tests (run on the panel server as root).
 Test passwords are read from PANEL_TEST_LOGINS (default /root/idrak-test/logins.txt: user=password lines),
 which lives only on the test server and never in the repo."""
-import json, os, uuid, subprocess, urllib.request, urllib.error
+import json, os, re, sys, uuid, subprocess, urllib.request, urllib.error
 
 BASE = "http://127.0.0.1:8080"
 APP_DIR = os.environ.get("PANEL_APP_DIR", "/opt/client-panel")
@@ -30,6 +30,40 @@ def sql(q):
 
 def psql(q):
     return subprocess.run(["mysql", "-N", "-B", "client_panel", "-e", q], capture_output=True, text=True).stdout.strip()
+
+
+# ---------------------------------------------------------------- safety guard
+# Tests may only change ZZ* test objects and the seed demo (ZZDEMO). The guard remembers the on/off state
+# of every OTHER campaign and list when a suite starts; at the end anything that changed is put back and
+# reported as a failure, so no test can ever leave a real campaign or list on.
+GUARD_SQL = ("select concat('campaign|',c.campaign_id,'|',c.active) from vicidial_campaigns c "
+             "where c.campaign_id not like 'ZZ%' and ifnull(c.campaign_description,'') not like '%SEED_DEMO%' "
+             "and c.campaign_id not in (select concat('T',template_id) from client_panel.campaign_templates where created_by='SEED_DEMO') "
+             "union all select concat('list|',l.list_id,'|',l.active) from vicidial_lists l "
+             "left join vicidial_campaigns c on c.campaign_id=l.campaign_id "
+             "where ifnull(l.campaign_id,'') not like 'ZZ%' and ifnull(l.list_description,'') <> 'SEED_DEMO' "
+             "and ifnull(c.campaign_description,'') not like '%SEED_DEMO%'")
+
+
+def guard_snapshot():
+    return dict(tuple(x.rsplit("|", 1)) for x in sql(GUARD_SQL).splitlines() if x.count("|") == 2)
+
+
+def guard_restore(before):
+    """Put back any non-test campaign/list whose on/off changed; returns a list of what was put back."""
+    now = guard_snapshot()
+    fixed = []
+    for key, old in before.items():
+        if key in now and now[key] != old and old in ("Y", "N"):
+            kind, ident = key.split("|", 1)
+            if kind == "campaign" and re.fullmatch(r"[A-Za-z0-9_-]{1,20}", ident):
+                sql(f"update vicidial_campaigns set active='{old}' where campaign_id='{ident}'")
+            elif kind == "list" and ident.isdigit():
+                sql(f"update vicidial_lists set active='{old}' where list_id={int(ident)}")
+            else:
+                continue
+            fixed.append(f"{key}: {now[key]} -> {old}")
+    return fixed
 
 
 class S:
@@ -72,3 +106,13 @@ class S:
         return self.req("POST", "/api/login", {"username": user, "password": pw or CREDS[user]}, headers=headers)
 
 
+
+
+if __name__ == "__main__":   # used by the browser checks that run on the laptop:  --save FILE  /  --restore FILE
+    import json as _j
+    if sys.argv[1:2] == ["--save"]:
+        _j.dump(guard_snapshot(), open(sys.argv[2], "w"))
+    elif sys.argv[1:2] == ["--restore"]:
+        fixed = guard_restore(_j.load(open(sys.argv[2])))
+        print("GUARD put back: " + "; ".join(fixed) if fixed else "GUARD ok: no non-test campaign or list changed")
+        sys.exit(1 if fixed else 0)
