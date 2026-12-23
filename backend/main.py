@@ -719,6 +719,11 @@ def toggle_campaign(campaign_id: str, body: ToggleIn, request: Request,
     # locked campaigns can only be toggled by the owner
     if ctx["role"] != "owner" and all_campaign_settings().get(campaign_id, {}).get("locked"):
         raise HTTPException(status_code=403, detail="This campaign is locked by the owner")
+    # Client Panel v1: a client may not start a campaign that would dial nothing (no list on / no leads left)
+    if ctx["role"] != "owner" and new == "Y" and _client_api is not None:
+        pf = _client_api.campaign_preflight(campaign_id, ctx)
+        if not pf["can_start"]:
+            raise HTTPException(status_code=409, detail=pf["refused"])
     conn = get_conn()
     try:
         with conn.cursor() as cur:
