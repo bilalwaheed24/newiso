@@ -93,6 +93,35 @@ def ph(seq):
     return ",".join(["%s"] * len(seq))
 
 
+# --------------------------------------------------------------------------- history
+PANEL_DB = os.environ.get("PANEL_DB", "client_panel")
+OWNER_DEMO = "zz_test_admin"   # a level-9 test login: shown to the client as "Account manager"
+
+
+def history(cur):
+    """A few days of History for the demo campaigns (change_log rows with source='seed'; --remove deletes them)."""
+    cur.execute(f"DELETE FROM {PANEL_DB}.change_log WHERE source='seed'")
+    now = datetime.now().replace(microsecond=0)
+    l = {c: [x for x, cc in zip(LIST_IDS, (LIST_CAMPS * 3)[:len(LIST_IDS)]) if cc == c] for c in LIST_CAMPS}
+    rows = []
+    for i, cid in enumerate(LIST_CAMPS):
+        first = l[cid][0] if l[cid] else None
+        base = now - timedelta(days=3, hours=i)
+        rows += [
+            (base, MANAGER, "campaigns", "create_from_template", cid, f"from=T{TEMPLATE}", "N"),
+            (base + timedelta(minutes=20), OWNER_DEMO, "lists", "move", f"list={first}", "", cid),
+            (base + timedelta(minutes=35), MANAGER, "leads", "import", f"list={first}", "", "added=1200"),
+            (base + timedelta(minutes=40), MANAGER, "lists", "toggle", f"list={first}", "N", "Y"),
+            (base + timedelta(hours=1), MANAGER, "campaigns", "dial_level", cid, "1", "1.5"),
+            (now - timedelta(days=1, hours=i), MANAGER, "campaigns", "toggle", cid, "Y", "N"),
+            (now - timedelta(hours=2 + i % 5, minutes=7 * i % 50), MANAGER, "campaigns", "toggle", cid, "N", "Y"),
+        ]
+    for at, who, area, action, target, old, new in rows:
+        cur.execute(f"INSERT INTO {PANEL_DB}.change_log (changed_at, panel_user, area, action, target, old_value, new_value, "
+                    "client_ip, source) VALUES (%s,%s,%s,%s,%s,%s,%s,'seed','seed')", (at, who, area, action, target, old, new))
+    return len(rows)
+
+
 # --------------------------------------------------------------------------- remove
 def remove(cur):
     camps = owned(cur, f"SELECT campaign_id FROM vicidial_campaigns WHERE campaign_description=%s AND campaign_id IN ({ph(CAMP_IDS)})",
@@ -107,6 +136,7 @@ def remove(cur):
         cur.execute(sql, args)
         n[label] = n.get(label, 0) + cur.rowcount
 
+    run("history", f"DELETE FROM {PANEL_DB}.change_log WHERE source='seed'", [])
     run("call log", "DELETE FROM vicidial_log WHERE uniqueid LIKE 'SEED%%' AND user_group=%s", [GROUP])
     run("closer log", "DELETE FROM vicidial_closer_log WHERE uniqueid LIKE 'SEED%%' AND user_group=%s", [GROUP])
     run("did log", "DELETE FROM vicidial_did_log WHERE uniqueid LIKE 'SEED%%'", [])
@@ -504,6 +534,7 @@ def main():
                 rnd = random.Random(datetime.now().strftime("%Y%m%d"))
                 ensure_entities(cur, rnd)
                 out = logs(cur, rnd)
+                out["history"] = history(cur)
                 out["signed in"] = live_agents(cur)
         c.commit()
     except BaseException:

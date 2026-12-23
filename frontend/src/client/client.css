@@ -252,3 +252,21 @@
   .cp-steps .n { font-size: 11px; }
 }
 .cp-scroll, .cp-card, .cp-field, .cp-search { position: relative; }
+
+.cp-value { min-height: 44px; display: flex; align-items: center; padding: 0 12px; border-radius: 10px; background: #F8FAFC;
+  border: 1px solid var(--line); font-size: 15px; font-weight: 600; color: var(--ink); }
+.p-nobody, .p-speed0 { background: #FEF3C7; color: #92400E; } .p-nobody i, .p-speed0 i { background: #F59E0B; }
+/* reports list (design: Most used + groups as cards) */
+.cp-rep-h { margin: 0 0 12px; font-size: 16px; color: var(--ink2); }
+.cp-rep-top { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.cp-rep-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.cp-rep-card { text-align: left; min-height: 92px; padding: 16px; border-radius: 14px; border: 1px solid var(--line); background: #fff;
+  cursor: pointer; display: flex; flex-direction: column; gap: 6px; }
+.cp-rep-card .t { font-size: 15px; font-weight: 700; color: var(--ink); }
+.cp-rep-card .d { font-size: 13px; color: var(--muted); }
+.cp-rep-card.top { min-height: 110px; padding: 18px; border-color: #BFDBFE; background: #EFF4FF; }
+.cp-rep-card.top .t { font-size: 16px; color: var(--blue-dark); }
+.cp-rep-card.top .d { color: var(--ink2); }
+.cp-table.rep td { white-space: nowrap; }
+@media (max-width: 1000px) { .cp-rep-top { grid-template-columns: repeat(2, minmax(0, 1fr)); } .cp-rep-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .cp-rep-top, .cp-rep-grid { grid-template-columns: minmax(0, 1fr); } }

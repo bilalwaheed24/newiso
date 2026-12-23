@@ -34,6 +34,8 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
     menu = ".cp-tabbar button" if mobile else ".cp-nav nav button"
     names = [b.inner_text().strip() for b in pg.query_selector_all(menu)]
     ok("menu has the 6 client items", len(names) == 6, ", ".join(names))
+    if mobile:
+        ok("mobile tabs use the design names", names == ["Home", "Campaigns", "Leads", "Users", "Remote", "Reports"], names)
     ok("owner/old items hidden", not any(x in " ".join(names) for x in ("Inbound", "DNC", "Scripts", "Pause", "Real-time", "Owner")))
     ok("times shown once", pg.locator("text=/Times in/").count() >= 1)
 
@@ -63,7 +65,9 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
         nxt = pg.locator("nav.cp-pager button", has_text="Next").first
         if nxt.count() and nxt.is_enabled():
             before = pg.inner_text(".cp-foot >> nth=0")
-            nxt.click(); pg.wait_for_timeout(400)
+            nxt.click()
+            try: pg.wait_for_function("() => /Page 2/.test(document.querySelector('.cp-foot')?.innerText || '')", timeout=20000)
+            except Exception: pass
             after = pg.inner_text(".cp-foot >> nth=0")
             ok(f"{label}: pager goes to page 2", "Page 2" in after and before != after, after.replace("\n", " ")[:80])
         else:
@@ -103,7 +107,12 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
             if b.count():
                 b.click(); cancel_dialog("Campaign list on/off")
         if tab == "Settings":
-            ok("Campaign settings: caller ID read-only", pg.locator("#st-cid").is_disabled())
+            ok("Campaign settings: caller ID shown read-only", pg.locator("input#st-cid").count() == 0 and pg.locator(".cp-value").count() >= 2,
+               pg.locator(".cp-value").all_inner_texts())
+            ok("Campaign settings: every value filled in", all(v.strip() and v.strip() != "—" for v in pg.locator(".cp-value").all_inner_texts()), pg.locator(".cp-value").all_inner_texts())
+        if tab == "History":
+            txt = pg.inner_text(".cp-card")
+            ok("Campaign history: no 'None'", "None" not in txt, txt[:120])
     shot("campaign")
 
     # Campaigns + wizard
@@ -163,15 +172,22 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
 
     # Reports
     go(5, "h1:text-is('Reports')")
-    n = pg.locator(".cp-rep-item").count()
-    ok("Reports: 18 reports in 5 groups", n == 18 and pg.locator(".cp-rep-group").count() == 5, f"{n} reports")
-    pg.locator(".cp-rep-item", has_text="Outbound Calling Report").click()
-    pg.wait_for_selector(".cp-rep-out .cp-table", timeout=30000); pg.wait_for_timeout(800)
-    ok("Reports: outbound report shows tiles", pg.locator(".cp-rep-out .cp-tile").count() >= 3)
+    n = pg.locator(".cp-rep-card").count()
+    ok("Reports list: Most used (4) + 18 reports in 5 groups", n == 22 and pg.locator(".cp-rep-card.top").count() == 4, f"{n} cards")
+    ok("Reports list: no sideways scroll", wide() <= 1, wide())
+    pg.locator(".cp-rep-card.top", has_text="Outbound Calling Report").click()
+    pg.wait_for_selector(".cp-table.rep", timeout=30000); pg.wait_for_timeout(800)
+    ok("Reports: report opens full width (list hidden)", pg.locator(".cp-rep-card").count() == 0)
+    chips = pg.locator("[aria-label=Dates] .cp-chip").all_inner_texts()
+    ok("Reports: date presets", chips == ["Today", "Yesterday", "Last 7 days", "This month"], chips)
+    ok("Reports: tiles and chart", pg.locator(".cp-tile").count() >= 3 and pg.locator(".cp-bars").count() == 1)
     ok("Reports: CSV button", pg.locator("button", has_text="Download CSV").count() == 1)
+    pg.locator("[aria-label=Dates] .cp-chip", has_text="Last 7 days").click(); pg.wait_for_timeout(2500)
+    ok("Reports: Last 7 days picked", pg.locator("[aria-label=Dates] .cp-chip.on").inner_text() == "Last 7 days")
+    pg.locator("button", has_text="Email me daily").click(); cancel_dialog("Reports email me daily")
     ok("Reports: no sideways scroll", wide() <= 1, wide())
-    pg.locator(".cp-rep-item", has_text="Export Calls").click() if not mobile else (pg.locator(".cp-crumb button").click(), pg.locator(".cp-rep-item", has_text="Export Calls").click())
-    pg.wait_for_timeout(2500)
+    pg.locator(".cp-crumb button").click(); pg.wait_for_timeout(500)
+    pg.locator(".cp-rep-card", has_text="Export Calls").click(); pg.wait_for_selector(".cp-table.rep", timeout=30000); pg.wait_for_timeout(1500)
     pager("Reports export calls")
     shot("reports")
     ctx.close()

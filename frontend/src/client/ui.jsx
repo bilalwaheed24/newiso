@@ -1,7 +1,7 @@
 // Shared pieces of the Client Panel screens: pills, chips, search, pager, dialogs, "Saving…" check.
 import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { api } from "../api";
-import { verifyApplied, fmtTs } from "../components/common";
+import { verifyApplied, fmtWhen, tsMs } from "../components/common";
 
 export const PAGE = 25;
 export const num = (n) => (n == null ? "—" : Number(n).toLocaleString("en-US"));
@@ -11,12 +11,12 @@ export function dur(sec) {
 }
 export function mmss(fromIso) {
   if (!fromIso) return "";
-  const t = Date.parse(String(fromIso).replace(" ", "T"));
+  const t = tsMs(fromIso);
   if (Number.isNaN(t)) return "";
   const s = Math.max(0, Math.round((Date.now() - t) / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
-export const when = (s) => fmtTs(s);
+export const when = (s) => fmtWhen(s);
 
 export function Pill({ kind, children }) {
   return <span className={`cp-pill p-${kind}`}><i aria-hidden="true" />{children}</span>;

@@ -4,13 +4,12 @@ import { api } from "../api";
 import { Pill, Confirm, useSaving, useData, Tile, num, dur, mmss, when, downloadFile, useTable, TableFoot, Chips, Search } from "./ui";
 import { raText } from "./Home";
 
-const STATE_CARD = { dialing: "on", noleads: "noleads", hours: "hours", off: "" };
+const STATE_CARD = { dialing: "on", noleads: "noleads", hours: "hours", off: "", nobody: "noleads", speed0: "noleads" };
 const USER_WORDS = { call: "On a call", ready: "Waiting for a call", pause: "On a break", off: "Not signed in", turned_off: "Turned off" };
 
 function sinceText(since) {
   if (!since) return "";
-  const t = when(since.at);
-  return since.value === "Y" ? `Since ${t} · started by ${since.by}` : `Stopped at ${t} by ${since.by}`;
+  return `${since.value === "Y" ? "Started" : "Stopped"} ${when(since.at)} by ${since.by}`;
 }
 
 export function Campaign({ id, tab: tab0, go, auth }) {
@@ -260,6 +259,18 @@ function UsersTab({ c, go }) {
   );
 }
 
+function Value({ label, value, note, id }) {
+  return (
+    <div className="cp-field">
+      <span className="cp-label" id={id}>{label}</span>
+      <div className="cp-value" aria-labelledby={id}>{value}</div>
+      {note && <span className="h">{note}</span>}
+    </div>
+  );
+}
+
+const SPEED_WORD = (v) => (v <= 0 ? "not dialing" : v <= 1 ? "slow" : v >= 2 ? "fast" : "normal");
+
 function SettingsTab({ c, load }) {
   const [meta, setMeta] = useState(null);
   const [level, setLevel] = useState(String(c.dial_level));
@@ -270,7 +281,7 @@ function SettingsTab({ c, load }) {
   const id = c.campaign_id;
   const fetchMeta = useCallback(async () => {
     const [list, hours, redial] = await Promise.all([
-      api("/api/campaigns"), api(`/api/campaigns/${encodeURIComponent(id)}/calling-hours`).catch(() => null),
+      api("/api/campaigns").catch(() => []), api(`/api/campaigns/${encodeURIComponent(id)}/calling-hours`).catch(() => null),
       api(`/api/campaigns/${encodeURIComponent(id)}/redial`).catch(() => null)]);
     const me = list.find((x) => x.campaign_id === id) || {};
     setMeta({ dmin: me.dial_min, dmax: me.dial_max, locked: me.locked, hours, redial });
@@ -279,26 +290,32 @@ function SettingsTab({ c, load }) {
   }, [id]);
   useEffect(() => { fetchMeta(); }, [fetchMeta]);
   if (!meta) return <div className="cp-muted">Loading…</div>;
+  const cur = Number(c.dial_level) || 0;
   const steps = [];
   if (meta.dmin != null && meta.dmax != null) for (let v = meta.dmin; v <= meta.dmax + 1e-9; v += 0.5) steps.push(Math.round(v * 10) / 10);
   const lim = meta.redial && meta.redial.limits;
-  const canRedial = meta.redial && meta.redial.editable && lim;
-  const hoursText = meta.hours ? (() => {
-    const all = meta.hours.days.map((d) => d.text);
-    return all.every((x) => x === all[0]) ? `${all[0] === "All day" ? "All day" : all[0]} every day, customer's local time` : meta.hours.days.map((d) => `${d.day.slice(0, 3)} ${d.text}`).join(" · ");
-  })() : "—";
-  const speedWord = (v) => (v <= 1 ? "slow" : v >= 2 ? "fast" : "normal");
+  const canRedial = !!(meta.redial && meta.redial.editable && lim);
+  const activeRules = meta.redial ? meta.redial.rules.filter((r) => r.active) : [];
+  const curTries = activeRules.length ? Math.max(...activeRules.map((r) => r.attempts)) : 0;
+  const days = meta.hours && meta.hours.days && meta.hours.days.length ? meta.hours.days : null;
+  const hoursText = days ? (days.every((d) => d.text === days[0].text)
+    ? `${days[0].text === "All day" ? "All day" : days[0].text.replace(" - ", " – ")}, every day`
+    : days.map((d) => `${d.day.slice(0, 3)} ${d.text}`).join(" · ")) : "Not set — ask your account manager";
+  const cid = (c.caller_id || "").trim();
+  const cidText = !cid || /^0+$/.test(cid) ? "Not set yet (the carrier's number is shown)" : cid;
+  const triesText = !meta.redial ? "—" : curTries
+    ? `Up to ${curTries} more time${curTries > 1 ? "s" : ""} (${activeRules.map((r) => r.label.toLowerCase()).join(", ")})`
+    : "No — each number is called once";
   const save = () => {
     const changes = [];
-    if (Number(level) !== Number(c.dial_level)) changes.push(`dial speed ${c.dial_level} → ${level}`);
-    const curTries = meta.redial ? Math.max(0, ...meta.redial.rules.filter((r) => r.active).map((r) => r.attempts)) : 0;
-    if (canRedial && Number(tries) !== curTries) changes.push(Number(tries) ? `call the same number again up to ${tries} times` : "do not call the same number again");
+    if (Number(level) !== cur) changes.push(`dial speed ${cur} → ${level}`);
+    if (canRedial && Number(tries) !== curTries) changes.push(Number(tries) ? `call the same number again up to ${tries} times` : "call each number once");
     if (!changes.length) { setMsg({ ok: true, text: "Nothing changed." }); return; }
     setAsk({
       title: `Save settings for ${c.campaign_name}?`, ok: "Save settings",
       text: `This changes: ${changes.join("; ")}. It takes effect within a minute, also while the campaign is dialing.`,
       run: async () => {
-        if (Number(level) !== Number(c.dial_level)) {
+        if (Number(level) !== cur) {
           await api(`/api/campaigns/${encodeURIComponent(id)}/dial-level`, { method: "POST", body: { level: Number(level) } });
           sv.run("lvl", "Dial speed", "campaign_dial_level", id, (v) => Number(v) === Number(level));
         }
@@ -312,44 +329,39 @@ function SettingsTab({ c, load }) {
       },
     });
   };
+  const canChange = (steps.length || canRedial) && !meta.locked;
   return (
     <section className="cp-card" style={{ display: "flex", flexDirection: "column", gap: 18, maxWidth: 640 }}>
       <h2 style={{ margin: 0 }}>Settings</h2>
       {meta.locked && <div className="cp-info">Your account manager has locked this campaign. Settings can't be changed now.</div>}
-      <div className="cp-field">
-        <label htmlFor="st-level">Dial speed</label>
-        {steps.length ? (
-          <select id="st-level" value={level} onChange={(e) => setLevel(e.target.value)} disabled={meta.locked}>
-            {!steps.includes(Number(c.dial_level)) && <option value={c.dial_level}>{c.dial_level} – now</option>}
-            {steps.map((v) => <option key={v} value={v}>{v} – {speedWord(v)}</option>)}
+      {steps.length && !meta.locked ? (
+        <div className="cp-field">
+          <label htmlFor="st-level">Dial speed</label>
+          <select id="st-level" value={level} onChange={(e) => setLevel(e.target.value)}>
+            {!steps.includes(cur) && <option value={cur}>{cur} – {SPEED_WORD(cur)} (now, outside your range)</option>}
+            {steps.map((v) => <option key={v} value={v}>{v} – {SPEED_WORD(v)}{v === cur ? " (now)" : ""}</option>)}
           </select>
-        ) : <input id="st-level" value={c.dial_level} disabled />}
-        <span className="h">{steps.length ? `Your account allows ${meta.dmin} to ${meta.dmax}.` : "Your account manager sets the dial speed for this campaign."}</span>
-      </div>
-      <div className="cp-field">
-        <label htmlFor="st-hours">Calling hours</label>
-        <input id="st-hours" value={hoursText} disabled />
-        <span className="h">Calls only go out inside these hours. To change them, ask your account manager.</span>
-      </div>
-      <div className="cp-field">
-        <label htmlFor="st-tries">Call the same number again</label>
-        {canRedial ? (
-          <select id="st-tries" value={tries} onChange={(e) => setTries(e.target.value)} disabled={meta.locked}>
+          <span className="h">Your account allows {meta.dmin} to {meta.dmax}.{cur <= 0 ? " At 0 the campaign does not dial: pick a speed." : ""}</span>
+        </div>
+      ) : <Value id="st-level" label="Dial speed" value={`${cur} – ${SPEED_WORD(cur)}`}
+          note={meta.dmin != null ? `Your account allows ${meta.dmin} to ${meta.dmax}.` : "Set by your account manager."} />}
+      <Value id="st-hours" label="Calling hours" value={hoursText}
+        note="Customer's local time. Calls only go out inside these hours. To change them, ask your account manager." />
+      {canRedial && !meta.locked ? (
+        <div className="cp-field">
+          <label htmlFor="st-tries">Call the same number again</label>
+          <select id="st-tries" value={tries} onChange={(e) => setTries(e.target.value)}>
             <option value="0">No, call each number once</option>
             {Array.from({ length: lim.max_attempts }, (_, i) => i + 1).map((n) => (
-              <option key={n} value={n}>At most {n} more time{n > 1 ? "s" : ""} (busy, no answer, machine)</option>))}
+              <option key={n} value={n}>Up to {n} more time{n > 1 ? "s" : ""} (busy, no answer, machine)</option>))}
           </select>
-        ) : <input id="st-tries" value="Set by your account manager" disabled />}
-        {canRedial && <span className="h">At least {lim.min_hours} hour{lim.min_hours !== 1 ? "s" : ""} between two calls to the same number.</span>}
-      </div>
-      <div className="cp-field">
-        <label htmlFor="st-cid">Caller ID shown to customers</label>
-        <input id="st-cid" value={c.caller_id || "—"} disabled />
-        <span className="h">Set by your account manager.</span>
-      </div>
+          <span className="h">At least {lim.min_hours} hour{lim.min_hours !== 1 ? "s" : ""} between two calls to the same number. Your account allows up to {lim.max_attempts}.</span>
+        </div>
+      ) : <Value id="st-tries" label="Call the same number again" value={triesText} note="Set by your account manager." />}
+      <Value id="st-cid" label="Caller ID shown to customers" value={cidText} note="Set by your account manager." />
       {sv.notes}
       {msg && <div className={msg.ok ? "cp-ok" : "cp-err"} role="status">{msg.text}</div>}
-      <div><button type="button" className="cp-btn" disabled={meta.locked} onClick={save}>Save settings</button></div>
+      {canChange && <div><button type="button" className="cp-btn" onClick={save}>Save settings</button></div>}
       <Confirm ask={ask} onClose={() => setAsk(null)} />
     </section>
   );
@@ -366,7 +378,7 @@ function HistoryTab({ id }) {
     <section className="cp-card">
       <h2>What changed</h2>
       {shown.map((e, i) => (
-        <div key={i} className="cp-hist"><div className="cp-muted" style={{ fontSize: 14 }}>{when(e.at)}</div><div><b>{e.who}</b> {e.what}</div></div>
+        <div key={i} className="cp-hist"><div className="cp-muted" style={{ fontSize: 14 }}>{when(e.at)}</div><div><b>{e.who}</b> {e.what}.</div></div>
       ))}
       {!data.length && <div className="cp-muted">Nothing has changed yet.</div>}
       {pages > 1 && <div className="cp-foot" style={{ padding: "12px 0 0" }}><span>{data.length} changes</span>

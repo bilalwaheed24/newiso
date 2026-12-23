@@ -50,6 +50,10 @@ try:
     check("Home", "demo client", "server-made status: off campaigns say Off", states.get("ROOF") == "off" and states.get("WATER") == "off", states)
     check("Home", "demo client", "server-made status: outside calling hours", states.get("HVAC") == "hours", states.get("HVAC"))
     check("Home", "demo client", "server-made status: no leads left", states.get("FINEXP") == "noleads", states.get("FINEXP"))
+    check("Home", "demo client", "never 'Dialing' with nobody to take calls or dial speed 0",
+          all((x["users_signed_in"] + x["remote_agents_on"]) > 0 and x["dial_level"] > 0 for x in h["campaigns"] if x["state"] in ("dialing", "noleads")),
+          [x["campaign_id"] for x in h["campaigns"] if x["state"] == "dialing" and x["users_signed_in"] + x["remote_agents_on"] == 0])
+    check("Home", "demo client", "'nobody to take calls' state is used", any(x["state"] == "nobody" for x in h["campaigns"]), states)
     check("Home", "demo client", "totals add up", h["totals"]["calls_today"] == sum(x["calls_today"] for x in h["campaigns"]), h.get("totals"))
     check("Home", "demo client", "time zone is the client's (Asia/Karachi)", h.get("tz") == "Asia/Karachi", h.get("tz"))
     st, h2, _ = c.req("GET", "/api/home")
@@ -74,9 +78,14 @@ try:
     st, b, _ = d.req("GET", "/api/verify?kind=campaign_active&item=SOLAR"); check("Campaign", "demo client", "verify reads the new value", st == 200 and b.get("value") == "N", b)
     st, b, _ = d.req("POST", "/api/campaigns/SOLAR/toggle", {"active": "Y"})
     check("Campaign", "demo client", "start SOLAR again", st == 200 and sql("select active from vicidial_campaigns where campaign_id='SOLAR'") == "Y", (st, detail(b)))
+    check("Campaign", "demo client", "stop/start are in the change log (marked as test)",
+          psql("select count(*) from change_log where target='SOLAR' and action='toggle' and panel_user='zz_demo' and source='test' and changed_at > now() - interval 5 minute") != "0" and int(psql("select count(*) from change_log where target='SOLAR' and action='toggle' and panel_user='zz_demo' and source='test' and changed_at > now() - interval 5 minute")) >= 2, "")
     st, hist, _ = d.req("GET", "/api/campaigns/SOLAR/changes")
-    check("Campaign", "demo client", "History shows who stopped and started it", st == 200 and len(hist) >= 2 and hist[0]["who"] == "zz_demo"
-          and hist[0]["what"] == "started dialing" and hist[1]["what"] == "stopped dialing", hist[:2])
+    recent_test = [h for h in hist if h["who"] in ("zz_demo", "You") and h["what"] in ("started dialing", "stopped dialing") and h["at"] >= sql("select date_sub(now(), interval 5 minute)")]
+    check("Campaign", "demo client", "History hides test-suite changes", st == 200 and not recent_test, recent_test[:2])
+    st, hz, _ = c.req("GET", "/api/campaigns/ZZTEST/changes")
+    bad = [h["text"] for h in hz if "None" in h["text"] or "→ " in h["text"] and h["text"].endswith("→ ")] if st == 200 else ["error"]
+    check("Campaign", "other client", "History: plain sentences, no 'None'", st == 200 and not bad, bad[:3])
     st, ov, _ = d.req("GET", "/api/campaigns/SOLAR/overview"); check("Campaign", "demo client", "status card 'since' shows the last start", ov.get("since", {}).get("by") == "zz_demo", ov.get("since"))
     st, b, _ = d.req("POST", "/api/campaigns/SOLAR/dial-level", {"level": 5}); check("Settings", "demo client", "dial level outside the owner's range refused", st == 400, (st, detail(b)))
     old_lvl = sql("select auto_dial_level from vicidial_campaigns where campaign_id='SOLAR'")
@@ -100,6 +109,8 @@ try:
     check("Users", "demo client", "users: only ZZDEMO users", st == 200 and names and all(sql(f"select user_group from vicidial_users where user='{u}'") == "ZZDEMO" for u in list(names)[:40]), st)
     check("Users", "demo client", "users: live state and today's numbers", st == 200 and all(k in ul["users"][0] for k in ("state", "calls_today", "talk_sec_today")), "")
     nxt = ul.get("next_user_id")
+    st, ulc, _ = c.req("GET", "/api/users/live"); n2 = ulc.get("next_user_id") if st == 200 else None
+    check("Users", "other client", "next free user ID: numeric and free", n2 and n2.isdigit() and sql(f"select count(*) from vicidial_users where user='{n2}'") == "0", n2)
     check("Users", "demo client", "next free user ID is free", nxt and sql(f"select count(*) from vicidial_users where user='{nxt}'") == "0", nxt)
     st, _, _ = c.req("POST", "/api/users/8101/one-time-password"); check("Users", "other client", "new password for a ZZDEMO user refused", st == 403, st)
     st, _, _ = d.req("POST", "/api/users/zz_client_agent1/one-time-password"); check("Users", "demo client", "new password for another client's user refused", st == 403, st)
@@ -188,6 +199,17 @@ try:
     check("Reports", "demo client", "export calls (all campaigns) shows only own campaigns / groups", st == 200 and ig_ok, allc)
     st, r, _ = d.req("GET", "/api/client-reports/rt"); check("Reports", "demo client", "live report: no remote-agent lines or other clients", st == 200 and "R/" not in json.dumps(r), st)
     st, _, _ = a.req("GET", "/api/client-reports/out"); check("Reports", "agent", "agent refused", st in (401, 403), st)
+    st, r, _ = d.req("GET", "/api/client-reports/out?campaign=SOLAR")
+    check("Reports", "demo client", "outbound report has calls-per-hour chart", st == 200 and r.get("chart") and sum(x["calls"] for x in r["chart"]["hours"]) == r["totals"].get("calls"), (r.get("chart") or {}).get("title"))
+    st, b, _ = d.req("POST", "/api/client-reports/out/email-daily", {"on": True, "email": "not-an-email"}); check("Email daily", "demo client", "bad email refused", st == 400, st)
+    st, b, _ = d.req("POST", "/api/client-reports/rt/email-daily", {"on": True, "email": "demo@example.com"}); check("Email daily", "demo client", "live report cannot be emailed", st == 400, st)
+    st, b, _ = d.req("POST", "/api/client-reports/out/email-daily", {"on": True, "email": "demo@example.com", "campaign": "ZZTEST"}); check("Email daily", "demo client", "other client's campaign refused", st == 403, st)
+    st, b, _ = d.req("POST", "/api/client-reports/out/email-daily", {"on": True, "email": "demo@example.com", "campaign": "SOLAR"})
+    st2, s2, _ = d.req("GET", "/api/client-reports/email-daily")
+    check("Email daily", "demo client", "saved and listed (sending not on yet)", st == 200 and s2["subscriptions"].get("out", {}).get("email") == "demo@example.com" and s2["sending"] is False, s2)
+    st, b, _ = d.req("POST", "/api/client-reports/out/email-daily", {"on": False}); st2, s2, _ = d.req("GET", "/api/client-reports/email-daily")
+    check("Email daily", "demo client", "turned off again", st == 200 and "out" not in s2["subscriptions"], s2)
+    st2, s3, _ = c.req("GET", "/api/client-reports/email-daily"); check("Email daily", "other client", "sees only own subscriptions", "out" not in s3.get("subscriptions", {}), s3)
 finally:
     # ------------------------------------------------------------ cleanup (only what this test made)
     for cid in made["campaigns"]:
@@ -205,6 +227,7 @@ finally:
         if u and u.isdigit() and sql(f"select user_group from vicidial_users where user='{u}'") == "ZZDEMO" and sql(f"select user_code from vicidial_users where user='{u}'") != "SEED_DEMO":
             sql(f"delete from vicidial_users where user='{u}'"); psql(f"delete from force_pw_change where panel_user='{u}'")
     sql("update vicidial_campaigns set active='Y' where campaign_id='SOLAR'")
+    psql("delete from panel_settings where skey like 'mail:zz_demo:%'")
     left = sql("select count(*) from vicidial_campaigns where campaign_name like 'ZZ Wizard%' or campaign_name='ZZ Over Limit'")
     print(f"cleanup: test campaigns left {left}")
 

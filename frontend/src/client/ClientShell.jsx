@@ -25,7 +25,7 @@ const ICON = {
 const NAV = [
   ["home", "Home"], ["campaigns", "Campaigns"], ["leads", "Leads"], ["users", "Users"], ["remote", "Remote agents"], ["reports", "Reports"],
 ];
-const SHORT = { remote: "Agents" };
+const SHORT = { remote: "Remote" };
 
 function Icon({ k }) {
   return <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{ICON[k]}</svg>;

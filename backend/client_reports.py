@@ -12,8 +12,11 @@ import sys
 from datetime import datetime, date, timedelta
 
 import pymysql
-from fastapi import APIRouter, Depends, HTTPException
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
+from pydantic import BaseModel
 
 M = sys.modules.get("backend.main") or sys.modules["main"]
 router = APIRouter()
@@ -567,10 +570,101 @@ RUN = {"rt": r_rt, "rtc": r_rtc, "out": r_out, "int": r_int, "in": r_in, "did": 
        "time": r_time, "ts": r_ts, "team": r_team, "lists": r_lists, "cb": r_cb, "search": r_search, "xc": r_xc, "xl": r_xl, "rec": r_rec}
 
 
+MOST_USED = ["out", "perf", "cb", "rec"]
+CHARTS = {"out": "Calls per hour", "int": "Calls per hour", "in": "Calls in per hour"}
+
+
+def _chart(report_id, c, tz):
+    """Calls per hour of the day in the client's time zone, summed over the chosen days."""
+    if report_id == "in":
+        if not c.ingroups:
+            return []
+        rows = _q("SELECT DATE_FORMAT(call_date, '%%Y-%%m-%%d %%H') h, COUNT(*) n FROM vicidial_closer_log "
+                  f"WHERE call_date >= %s AND call_date <= %s AND campaign_id IN ({_ph(c.ingroups)}) GROUP BY h",
+                  [c.begin, c.end, *c.ingroups])
+    else:
+        cs, cp = c.camp_sql()
+        rows = _q("SELECT DATE_FORMAT(call_date, '%%Y-%%m-%%d %%H') h, COUNT(*) n FROM vicidial_log "
+                  "WHERE call_date >= %s AND call_date <= %s" + cs + " GROUP BY h", [c.begin, c.end, *cp])
+    srv, disp = ZoneInfo(M.SERVER_TZ), ZoneInfo(tz)
+    by = {}
+    for r in rows:
+        h = datetime.strptime(r["h"], "%Y-%m-%d %H").replace(tzinfo=srv).astimezone(disp).hour
+        by[h] = by.get(h, 0) + int(r["n"])
+    if not by:
+        return []
+    lo, hi = min(by), max(by)
+    return [{"hour": h, "label": f"{(h % 12) or 12}{'a' if h < 12 else 'p'}", "calls": by.get(h, 0)} for h in range(lo, hi + 1)]
+
+
 @router.get("/api/client-reports")
 def reports_index(ctx: dict = Depends(M.require_ctx)):
     return {"groups": [{"name": g, "reports": [{"id": rid, "name": n, "desc": d} for rid, n, d, _ in items]} for g, items in GROUPS],
+            "most_used": MOST_USED, "today": date.today().isoformat(), "live": ["rt", "rtc"],
             "dates": "Days follow the dialer's clock (" + M.SERVER_TZ + "), like VICIdial's own reports."}
+
+
+# ---- "Email me daily": saved per user and report in panel_settings (no new table or grant needed).
+# Sending is a separate daily job that is NOT turned on yet (decision for the owner: mail server, sender).
+def _sub_key(user, rid):
+    return f"mail:{user}:{rid}"[:40]
+
+
+class EmailDailyIn(BaseModel):
+    on: bool = True
+    email: str = ""
+    campaign: str = ""
+
+
+@router.get("/api/client-reports/email-daily")
+def email_daily_list(ctx: dict = Depends(M.require_ctx)):
+    conn = M.get_conn(database=M.PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT skey, svalue FROM panel_settings WHERE skey LIKE %s", (f"mail:{ctx['user']}:%",))
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    out = {}
+    for r in rows:
+        if r["svalue"]:
+            camp, _, email = r["svalue"].partition("|")
+            out[r["skey"].rsplit(":", 1)[1]] = {"campaign": camp or None, "email": email}
+    conn = M.get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT email FROM vicidial_users WHERE user=%s", (ctx["user"],))
+            r = cur.fetchone()
+    finally:
+        conn.close()
+    return {"subscriptions": out, "default_email": (r or {}).get("email") or "",
+            "sending": False, "note": "Saved. Daily emails start once your account manager turns on email sending."}
+
+
+@router.post("/api/client-reports/{report_id}/email-daily")
+def email_daily_set(report_id: str, body: EmailDailyIn, request: Request, ctx: dict = Depends(M.require_ctx)):
+    if report_id not in REPORTS or report_id in ("rt", "rtc", "search"):
+        raise HTTPException(status_code=400, detail="This report cannot be emailed.")
+    email = (body.email or "").strip()
+    if body.on and not re.fullmatch(r"[^@\s|]{1,40}@[A-Za-z0-9.-]{1,40}\.[A-Za-z]{2,10}", email):
+        raise HTTPException(status_code=400, detail="Type a valid email address.")
+    if body.campaign:
+        Ctx(ctx, body.campaign, "", "", "")          # 403 if the campaign is not the client's
+    value = f"{body.campaign}|{email}" if body.on else ""
+    if len(value) > 100:
+        raise HTTPException(status_code=400, detail="That email address is too long.")
+    conn = M.get_conn(database=M.PANEL_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO panel_settings (skey, svalue, updated_at, updated_by) VALUES (%s,%s,NOW(),%s) "
+                        "ON DUPLICATE KEY UPDATE svalue=VALUES(svalue), updated_at=NOW(), updated_by=VALUES(updated_by)",
+                        (_sub_key(ctx["user"], report_id), value, ctx["user"]))
+    finally:
+        conn.close()
+    M.log_change(ctx["user"], "reports", "email_daily", report_id, new=(f"on: {body.campaign or 'all'} to {email}" if body.on else "off"),
+                 request=request)
+    return {"ok": True, "report": report_id, "on": body.on, "sending": False,
+            "note": "Saved. Daily emails start once your account manager turns on email sending."}
 
 
 @router.get("/api/client-reports/{report_id}")
@@ -603,4 +697,5 @@ def report_run(report_id: str, ctx: dict = Depends(M.require_ctx), campaign: str
             "tiles": [{"label": a, "value": b} for a, b in res.get("tiles", []) if a],
             "columns": res.get("columns", []), "rows": rows[(page - 1) * PAGE: page * PAGE], "total_rows": len(rows),
             "page": page, "pages": pages, "totals": res.get("totals", {}), "note": res.get("note"),
-            "times": res.get("times")}
+            "times": res.get("times"),
+            "chart": ({"title": CHARTS[report_id], "hours": _chart(report_id, c, M.display_tz(ctx))} if report_id in CHARTS else None)}

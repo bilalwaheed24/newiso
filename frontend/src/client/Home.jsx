@@ -9,6 +9,9 @@ const FILTERS = [
 ];
 const match = (c) => `${c.campaign_name} ${c.campaign_id}`;
 
+// short words for the phone cards (the full sentence is in aria-label and on the campaign page)
+const MOBILE_WORD = { dialing: "Dialing", noleads: "No leads", hours: "Waiting", off: "Off", nobody: "No one on", speed0: "Speed 0" };
+
 export function raText(c) {
   if (!c.remote_agents) return "—";
   return c.remote_agents_on ? `${c.remote_agents_on} · ${c.remote_agent_lines} lines` : `${c.remote_agents} off`;
@@ -102,7 +105,7 @@ export function Home({ go, openCampaign }) {
                 <div className="l">{c.state === "off" ? "Off" : `${num(c.calls_today)} calls · ${num(c.leads_left)} leads left`}</div>
               </div>
               <button type="button" className={`cp-mopen cp-pill p-${c.state}`} onClick={() => openCampaign(c.campaign_id)}
-                aria-label={`Open ${c.campaign_name}: ${c.status}`}><i aria-hidden="true" />{c.status.split(" · ")[0]} ›</button>
+                aria-label={`Open ${c.campaign_name}: ${c.status}`}><i aria-hidden="true" />{MOBILE_WORD[c.state] || c.status.split(" · ")[0]} ›</button>
             </div>
           ))}
           {!mobileRows.length && <div className="cp-muted">You have no campaigns yet.</div>}

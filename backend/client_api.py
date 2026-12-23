@@ -24,7 +24,8 @@ XFER_STATUSES = ("XFER", "RAXFER")
 LIVE_WORDS = {"INCALL": "call", "QUEUE": "call", "CLOSER": "call", "DISPO": "call",
               "READY": "ready", "PAUSED": "pause"}
 STATUS_WORDS = {"dialing": "Dialing", "noleads": "Dialing · no leads left",
-                "hours": "Waiting · outside calling hours", "off": "Off"}
+                "hours": "Waiting · outside calling hours", "off": "Off",
+                "nobody": "On · nobody to take calls", "speed0": "On · dial speed is 0"}
 
 
 def _ph(seq):
@@ -140,12 +141,17 @@ def _offsets(cur, list_ids):
     return [r["gmt_offset_now"] for r in cur.fetchall() if r["gmt_offset_now"] is not None]
 
 
-def campaign_state(c, left, inside):
-    """The one status rule used everywhere (rule 3)."""
+def campaign_state(c, left, inside, takers=1):
+    """The one status rule used everywhere (rule 3). "Dialing" only when calls can really go out:
+    on, inside calling hours, dial speed above 0, someone (user or remote agent) to take the calls."""
     if c["active"] != "Y":
         return "off"
     if not inside:
         return "hours"
+    if (M._to_float(c.get("auto_dial_level")) or 0) <= 0:
+        return "speed0"
+    if takers <= 0:
+        return "nobody"
     if left <= 0:
         return "noleads"
     return "dialing"
@@ -207,15 +213,19 @@ def _campaign_bundle(ctx, campaign_id=None):
         my_lists = [l for l in lists if l["campaign_id"] == cid]
         left = sum(_left_in_list(counts, l["list_id"], ds) for l in my_lists if l["active"] == "Y")
         inside = _inside(cts.get(c["local_call_time"]), offsets.get(cid))
-        state = campaign_state(c, left, inside)
         st = stats.get(cid, {"calls": 0, "xfer": 0})
         my_ras = [r for r in ras if r["campaign_id"] == cid]
         on_ras = [r for r in my_ras if r["status"] == "ACTIVE"]
+        state = campaign_state(c, left, inside, takers=len(live.get(cid, [])) + len(on_ras))
         # needs attention: dialing with no leads, or less than ~1 hour of leads at today's pace
         hours_running = max(0.25, (now - first_call[cid]).total_seconds() / 3600) if cid in first_call else None
         per_hour = st["calls"] / hours_running if hours_running else 0
         attention = None
-        if c["active"] == "Y":
+        if state == "speed0":
+            attention = "is on, but its dial speed is 0"
+        elif state == "nobody":
+            attention = "is on, but nobody is signed in and no remote agent is on"
+        elif c["active"] == "Y":
             if left == 0:
                 attention = "has no leads left"
             elif per_hour and left < per_hour:
@@ -345,7 +355,9 @@ def campaign_overview(campaign_id: str, ctx: dict = Depends(require_ctx)):
     ras = [_ra_public(a, r["active"], calls_by_ra) for a in r["_ras"]]
     return {
         **_public(r), "tz": tz, "day": date.today().isoformat(),
-        "since": ({"at": _iso(lt["changed_at"]), "by": lt["panel_user"], "value": lt["new_value"]} if lt else None),
+        "since": ({"at": _iso(lt["changed_at"]), "value": lt["new_value"],
+                   "by": "Account manager" if ctx["role"] != "owner" and lt["panel_user"] in _owner_users() else lt["panel_user"]}
+                  if lt else None),
         "caller_id": r["_c"].get("campaign_cid"),
         "tiles": {"calls": int(t["calls"] or 0), "talked": talked, "transfers": int(t["xfer"] or 0),
                   "callbacks": int(t["cb"] or 0), "drop_pct": round(drops * 100.0 / talked, 1) if talked else 0.0,
@@ -407,27 +419,49 @@ def campaign_preflight(campaign_id: str, ctx: dict = Depends(require_ctx)):
 
 
 @router.get("/api/campaigns/{campaign_id}/changes")
-def campaign_changes(campaign_id: str, ctx: dict = Depends(require_ctx), limit: int = 50):
-    """History tab: change log for the campaign, its lists, remote agents and settings."""
+def campaign_changes(campaign_id: str, ctx: dict = Depends(require_ctx), limit: int = 200):
+    """History tab: what changed on the campaign, its lists and remote agents, in plain sentences.
+    Changes made by the automated test suites (source='test') and security events are left out."""
     r = _one(ctx, campaign_id)
-    targets = [campaign_id] + [f"list={l['list_id']}" for l in r["_lists"]] + [str(l["list_id"]) for l in r["_lists"]] \
-        + [f"list:{l['list_id']}" for l in r["_lists"]] + [f"bot={a['user_start']}" for a in r["_ras"]]
+    targets = [campaign_id] + [f"list={l['list_id']}" for l in r["_lists"]] + [f"bot={a['user_start']}" for a in r["_ras"]]
     conn = M.get_conn(database=M.PANEL_DB)
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT changed_at, panel_user, area, action, target, old_value, new_value FROM change_log "
-                        f"WHERE area NOT IN ('security') AND (target IN ({_ph(targets)}) OR target LIKE %s) "
-                        "ORDER BY id DESC LIMIT %s", (*targets, campaign_id + "/%", max(1, min(int(limit), 200))))
+                        f"WHERE area NOT IN ('security','reports') AND (source IS NULL OR source <> 'test') "
+                        f"AND (target IN ({_ph(targets)}) OR (area='lists' AND action='move' AND new_value=%s)) "
+                        "ORDER BY id DESC LIMIT %s", (*targets, campaign_id, max(1, min(int(limit), 500))))
             rows = cur.fetchall()
     finally:
         conn.close()
     owner_users = _owner_users()
+    names = _full_names({x["panel_user"] for x in rows} - owner_users)
     out = []
     for x in rows:
         who = x["panel_user"]
-        out.append({"at": _iso(x["changed_at"]), "who": "Account manager" if who in owner_users and ctx["role"] != "owner" else who,
-                    "what": _change_words(x)})
+        if who == ctx["user"]:
+            who = "You"
+        elif who in owner_users and ctx["role"] != "owner":
+            who = "Account manager"
+        else:
+            who = names.get(who) or who
+        what = _change_words(x, campaign_id)
+        if what:
+            out.append({"at": _iso(x["changed_at"]), "who": who, "what": what, "text": f"{who} {what}"})
     return out
+
+
+def _full_names(users):
+    users = sorted(u for u in users if u)
+    if not users:
+        return {}
+    conn = M.get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT user, full_name FROM vicidial_users WHERE user IN ({_ph(users)})", users)
+            return {r["user"]: (r["full_name"] or "").strip() for r in cur.fetchall()}
+    finally:
+        conn.close()
 
 
 def _owner_users():
@@ -440,22 +474,76 @@ def _owner_users():
         conn.close()
 
 
-def _change_words(x):
-    a, t, o, n = x["action"], x["target"] or "", x["old_value"], x["new_value"]
-    lid = re.sub(r"\D", "", t) if "list" in t or x["area"] == "lists" else ""
-    if x["area"] == "campaigns" and a == "toggle":
-        return "started dialing" if n == "Y" else "stopped dialing"
-    if x["area"] == "campaigns" and a in ("dial_level", "dial-level"):
-        return f"changed dial speed {o} → {n}"
-    if x["area"] == "lists" and a in ("toggle", "active"):
-        return ("turned on" if n == "Y" else "turned off") + f" list {lid}"
-    if x["area"] == "lists" and a == "reset":
-        return f"made list {lid} ready to call again"
-    if x["area"] == "leads" and a in ("import", "upload"):
-        return f"uploaded leads to list {lid or t}" + (f" ({n})" if n else "")
-    if x["area"] in ("remote_agents", "bots"):
-        return f"changed remote agent {t}: {o or '—'} → {n or '—'}"
-    return f"{a.replace('_', ' ')} {t}" + (f": {o} → {n}" if o is not None or n is not None else "")
+def _v(v):
+    """A value for a sentence: never 'None'."""
+    return "" if v is None or str(v).strip() in ("", "None", "NULL") else str(v).strip()
+
+
+_RA_WORDS = {"ACTIVE": "on", "INACTIVE": "off"}
+
+
+def _change_words(x, cid):
+    """One plain sentence (without the person) for a change-log row; '' if it should not be shown."""
+    area, a, t = x["area"], x["action"], x["target"] or ""
+    o, n = _v(x["old_value"]), _v(x["new_value"])
+    lid = re.sub(r"\D", "", t) if t.startswith("list") else ""
+    bot = t.split("=", 1)[1] if t.startswith("bot=") else ""
+    if area == "campaigns":
+        if a == "toggle":
+            return "started dialing" if n == "Y" else "stopped dialing"
+        if a in ("dial_level", "dial-level"):
+            return f"changed the dial speed from {o} to {n}" if o else f"set the dial speed to {n}"
+        if a in ("create_from_template", "create"):
+            m = re.search(r"from=T?(\w+)", o)
+            return "made this campaign" + (f" from template {m.group(1)}" if m else "") + " (off)"
+        if a == "copy":
+            return "made this campaign as a copy" + (f" of {o.split('=', 1)[1]}" if o.startswith("from=") else "") + " (off)"
+        if a == "script":
+            return f"set the script to {n}" if n else "removed the script"
+        if a == "settings":
+            return "changed which call results are dialed again" if "dial_statuses" in (o + n) else "changed the campaign settings"
+    if area == "archive" and a == "campaign":
+        return "archived this campaign (it is off and hidden)"
+    if area == "archive" and a == "list":
+        return f"archived list {t}"
+    if area == "lists":
+        if a in ("toggle", "active"):
+            return ("turned on" if n == "Y" else "turned off") + f" list {lid}"
+        if a == "reset":
+            m = re.match(r"(\d+)", n)
+            return f"made list {lid} ready to call again" + (f" ({int(m.group(1)):,} leads)" if m else "")
+        if a == "move":
+            if n == cid:
+                return f"moved list {lid} to this campaign"
+            return f"moved list {lid} to campaign {n}" if n else f"moved list {lid}"
+        if a == "create":
+            return f"made list {lid} (off)"
+        if a == "copy":
+            return f"made list {lid} as a copy" + (f" of list {o.split('=', 1)[1]}" if o.startswith("from=") else "") + " (no leads, off)"
+    if area == "leads":
+        if a in ("import", "upload"):
+            m = re.search(r"added=(\d+)", n) or re.match(r"(\d+)", n)
+            return f"uploaded {int(m.group(1)):,} leads to list {lid}" if m else f"uploaded leads to list {lid}"
+        if a == "add_one":
+            return f"added one lead to list {lid}"
+        return ""
+    if area == "remote_agents":
+        if a == "status":
+            return f"turned remote agent {bot} {_RA_WORDS.get(n, n.lower())}"
+        if a == "lines":
+            return f"changed remote agent {bot} from {o} to {n} lines" if o else f"set remote agent {bot} to {n} lines"
+    if area == "redial" and a == "set":
+        return "changed how often the same number is called again"
+    if area == "dnc":
+        return "added a number to Do Not Call" if a == "add" else "removed a number from Do Not Call"
+    if area == "owner":
+        return {"campaign_settings": "changed what you may change on this campaign (dial speed range, lock)",
+                "lock_dial_statuses": "locked which call results are dialed again",
+                "redial_limits": "changed the limits for calling a number again",
+                "template_create": "made a template from this campaign"}.get(a, "")
+    if area == "pause_codes":
+        return {"add": "added a break reason", "edit": "changed a break reason", "delete": "removed a break reason"}.get(a, "")
+    return ""
 
 
 # --------------------------------------------------------------------------- lists
@@ -534,12 +622,19 @@ def users_live(ctx: dict = Depends(require_ctx)):
 def _next_user_id(cur, ctx):
     gp = [] if ctx["role"] == "owner" else [ctx["user_group"]]
     cur.execute("SELECT user FROM vicidial_users" + ("" if ctx["role"] == "owner" else " WHERE user_group=%s"), gp)
-    nums = [int(r["user"]) for r in cur.fetchall() if re.fullmatch(r"\d{3,9}", r["user"] or "")]
-    n = (max(nums) + 1) if nums else 8101
+    ids = [r["user"] for r in cur.fetchall() if re.fullmatch(r"\d{3,9}", r["user"] or "")]
+    if ids:                       # the client's own numbering, keeping its width (e.g. 0042 -> 0043)
+        top = max(ids, key=int)
+        n, width = int(top) + 1, len(top)
+    else:                         # no numeric users yet: the next number after every numeric agent ID on the dialer
+        cur.execute("SELECT user FROM vicidial_users WHERE user REGEXP '^[0-9]{3,6}$' AND user_level < 7")
+        allnum = [int(r["user"]) for r in cur.fetchall()]
+        n, width = (max(allnum) + 1 if allnum else 8101), 0
     for _ in range(500):
-        cur.execute("SELECT 1 FROM vicidial_users WHERE user=%s", (str(n),))
+        cand = str(n).zfill(width)
+        cur.execute("SELECT 1 FROM vicidial_users WHERE user=%s", (cand,))
         if not cur.fetchone():
-            return str(n)
+            return cand
         n += 1
     return None
 
