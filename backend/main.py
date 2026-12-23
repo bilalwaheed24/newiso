@@ -132,8 +132,21 @@ def set_auth_cookie(response: Response, token: str):
 _login_fails = {}  # ip -> (count, first_fail_epoch)
 
 
+TRUSTED_PROXIES = {"127.0.0.1", "::1"}
+
+
 def _client_ip(request):
-    return request.client.host if (request and request.client) else "unknown"
+    """The real client IP. The panel sits behind Apache on 127.0.0.1, so trust X-Forwarded-For
+    only when the direct peer is the local proxy, and take the last hop Apache appended."""
+    if not (request and request.client):
+        return "unknown"
+    peer = request.client.host
+    xff = request.headers.get("x-forwarded-for", "")
+    if peer in TRUSTED_PROXIES and xff:
+        hop = xff.split(",")[-1].strip()
+        if re.fullmatch(r"[0-9a-fA-F:.]{3,45}", hop):
+            return hop
+    return peer
 
 
 def login_locked(ip):
@@ -147,15 +160,19 @@ def login_locked(ip):
     return count >= LOGIN_MAX_FAILS
 
 
-def login_record_fail(ip):
-    count, first = _login_fails.get(ip, (0, time.time()))
+def login_record_fail(key):
+    """Count a failure for an IP or "user:<name>" key; True when this failure starts a lockout."""
+    count, first = _login_fails.get(key, (0, time.time()))
     if time.time() - first > LOGIN_LOCK_SECS:
         count, first = 0, time.time()
-    _login_fails[ip] = (count + 1, first)
+    _login_fails[key] = (count + 1, first)
+    return count + 1 == LOGIN_MAX_FAILS
 
 
-def login_reset(ip):
+def login_reset(ip, user=None):
     _login_fails.pop(ip, None)
+    if user:
+        _login_fails.pop("user:" + user.lower(), None)
 
 
 def security_log(action, target, request, detail=None):
@@ -164,7 +181,10 @@ def security_log(action, target, request, detail=None):
     log_change("-", "security", action, target, new=detail, request=request)
 
 
-app = FastAPI(title="VICIdial Client Panel", version="0.2.0")
+# API docs are off unless PANEL_API_DOCS=1 (they list every route to anyone, signed in or not).
+_DOCS = os.environ.get("PANEL_API_DOCS", "0") == "1"
+app = FastAPI(title="VICIdial Client Panel", version="0.9.0",
+              docs_url="/docs" if _DOCS else None, redoc_url=None, openapi_url="/openapi.json" if _DOCS else None)
 
 
 @app.exception_handler(HTTPException)
@@ -204,6 +224,25 @@ CLIENT_MIN_LEVEL = int(os.getenv("CLIENT_MIN_LEVEL", "7"))
 # Routes an agent, or anyone who must change their password first, may still call.
 _PW_ONLY_PATHS = {"/api/me", "/api/me/password", "/api/logout"}
 ALL_CAMPAIGNS_TOKEN = "-ALL-CAMPAIGNS-"
+# Groups that are never a client, whatever their settings.
+NON_CLIENT_GROUPS = {"ADMIN", "---ALL---"}
+# VICIdial system in-groups: never shown to a client.
+SYSTEM_INGROUPS = {"AGENTDIRECT", "AGENTDIRECT_CHAT", "localtransfer"}
+
+
+def client_registered(user_group):
+    """A client group is one the owner set up (it has a client_limits row)."""
+    if not user_group or user_group in NON_CLIENT_GROUPS:
+        return False
+    try:
+        conn = get_conn(database=PANEL_DB)
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 AS x FROM client_limits WHERE user_group=%s", (user_group,))
+            r = cur.fetchone()
+        conn.close()
+        return bool(r)
+    except Exception:
+        return False
 
 
 def fetch_user(username: str):
@@ -233,7 +272,8 @@ def get_user_ctx(username: str):
         return None
     lvl = int(row.get("user_level") or 0)
     role = "owner" if lvl >= OWNER_LEVEL else ("client" if lvl >= CLIENT_MIN_LEVEL else "agent")
-    allowed = None  # None == all campaigns
+    allowed = None  # None == all campaigns (owner only)
+    blocked = None
     if role == "agent":
         allowed = set()  # agents see no campaign data in the panel
     elif role != "owner":
@@ -249,12 +289,16 @@ def get_user_ctx(username: str):
                 g = cur.fetchone()
         finally:
             conn.close()
-        if g and g.get("allowed_campaigns"):
-            tokens = g["allowed_campaigns"].split()
-            if ALL_CAMPAIGNS_TOKEN in tokens:
-                allowed = None
-            else:
-                allowed = {t for t in tokens if t and t != "-"}
+        tokens = ((g or {}).get("allowed_campaigns") or "").split()
+        grp = row.get("user_group") or ""
+        if grp in NON_CLIENT_GROUPS or ALL_CAMPAIGNS_TOKEN in tokens:
+            # a client login must never inherit "all campaigns"
+            blocked = (f"This login is in group {grp}, which can see all campaigns, so it cannot be used as a "
+                       "client login. Ask the owner to move it into a client group.")
+        elif not client_registered(grp):
+            blocked = (f"Group {grp} is not set up as a client yet. Ask the owner to add it in Owner area -> Clients.")
+        else:
+            allowed = {t for t in tokens if t and t != "-"}
     return {
         "user": row["user"],
         "full_name": row.get("full_name") or row["user"],
@@ -262,6 +306,7 @@ def get_user_ctx(username: str):
         "user_group": row.get("user_group"),
         "role": role,
         "allowed": allowed,
+        "blocked": blocked,
     }
 
 
@@ -271,6 +316,8 @@ def require_ctx(request: Request) -> dict:
     ctx = get_user_ctx(user)
     if not ctx:
         raise HTTPException(status_code=401, detail="User no longer active")
+    if ctx.get("blocked") and request.url.path != "/api/logout":
+        raise HTTPException(status_code=403, detail=ctx["blocked"])
     if request.url.path not in _PW_ONLY_PATHS:
         # enforced on the server, not only in the browser
         if must_change_password(ctx["user"]):
@@ -428,8 +475,9 @@ def campaign_sql(ctx: dict, col: str = "campaign_id"):
 @app.post("/api/login")
 def login(body: LoginIn, request: Request, response: Response):
     ip = _client_ip(request)
-    if login_locked(ip):
-        security_log("login_locked", body.username, request, detail=f"ip={ip}")
+    uname = (body.username or "").strip()[:40]
+    if login_locked(ip) or login_locked("user:" + uname.lower()):
+        security_log("login_locked", uname, request, detail=f"ip={ip}")
         raise HTTPException(status_code=429,
                             detail="Too many failed attempts. Please wait a few minutes and try again.")
     conn = get_conn()
@@ -444,13 +492,18 @@ def login(body: LoginIn, request: Request, response: Response):
     finally:
         conn.close()
     if not row:
-        login_record_fail(ip)
-        security_log("login_failed", body.username, request, detail=f"ip={ip}")
+        for key in (ip, "user:" + uname.lower()):
+            if login_record_fail(key):
+                security_log("lockout_started", uname, request, detail=f"{'ip' if key == ip else 'user'} locked for {LOGIN_LOCK_SECS // 60} min")
+        security_log("login_failed", uname, request, detail=f"ip={ip}")
         raise HTTPException(status_code=401, detail="Wrong username or password, or this account is turned off.")
-    login_reset(ip)
+    ctx = get_user_ctx(row["user"])
+    if ctx and ctx.get("blocked"):
+        security_log("login_refused", row["user"], request, detail=f"group={ctx['user_group']}")
+        raise HTTPException(status_code=403, detail=ctx["blocked"])
+    login_reset(ip, row["user"])
     set_auth_cookie(response, make_token(row["user"]))
     record_login(row["user"], request)
-    ctx = get_user_ctx(row["user"])
     return {"user": ctx["user"], "full_name": ctx["full_name"],
             "user_level": ctx["user_level"], "role": ctx["role"],
             "user_group": ctx["user_group"],
@@ -3357,6 +3410,9 @@ class ClientLimitsIn(BaseModel):
 def owner_set_client_limits(user_group: str, body: ClientLimitsIn, request: Request, ctx: dict = Depends(require_ctx)):
     if ctx["role"] != "owner":
         raise HTTPException(status_code=403, detail="Only the owner can change this.")
+    if user_group in NON_CLIENT_GROUPS or group_campaigns(user_group) is None:
+        raise HTTPException(status_code=400, detail=f"Group {user_group} can see all campaigns, so it cannot be a client. "
+                                                    "Give it a fixed list of campaigns in VICIdial first.")
     for k in ("max_campaigns", "max_lists", "max_bot_lines"):
         v = getattr(body, k)
         if v is not None and not (0 <= v <= 1000):
@@ -4380,7 +4436,7 @@ def client_ingroups(ctx):
             for r in cur.fetchall():
                 if can_see_campaign(ctx, r["campaign_id"]) and r["campaign_id"] not in arch:
                     ids |= {t for t in (r["closer_campaigns"] or "").split() if t and t != "-"}
-            return ids
+            return {i for i in ids if i not in SYSTEM_INGROUPS and not i.startswith("AGENTDIRECT")}
     finally:
         conn.close()
 

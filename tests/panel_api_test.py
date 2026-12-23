@@ -5,57 +5,20 @@ Passwords are read from /root/idrak-test/logins.txt and never printed.
 Everything it creates is removed at the end (leads, DNC rows, users, settings)."""
 import json, sys, uuid, subprocess, urllib.request, urllib.error, http.cookiejar
 
-BASE = "http://127.0.0.1:8080"
-CREDS = dict(l.strip().split("=", 1) for l in open("/root/idrak-test/logins.txt") if "=" in l)
+import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from panel_api_test_lib import BASE, CREDS, S, sql, psql  # noqa: E402
 RESULTS = []
 
 
-def sql(q):
-    return subprocess.run(["mysql", "-N", "-B", "asterisk", "-e", q], capture_output=True, text=True).stdout.strip()
+ZZ_RESET = ("insert into client_limits (user_group, disabled) values ('ZZCLIENT', 0) on duplicate key update "
+            "max_campaigns=NULL, max_lists=NULL, list_id_min=NULL, list_id_max=NULL, allowed_templates=NULL, "
+            "max_bot_lines=NULL, disabled=0")
 
 
-def psql(q):
-    return subprocess.run(["mysql", "-N", "-B", "client_panel", "-e", q], capture_output=True, text=True).stdout.strip()
-
-
-class S:
-    def __init__(self, who):
-        self.who = who
-        self.op = urllib.request.build_opener()
-        self.cookie = None   # the panel cookie is Secure; we talk plain http to 127.0.0.1, so keep it by hand
-
-    def req(self, method, path, body=None, form=None, files=None):
-        data, headers = None, {}
-        if body is not None:
-            data = json.dumps(body).encode(); headers["Content-Type"] = "application/json"
-        if files is not None:
-            b = uuid.uuid4().hex; parts = []
-            for k, v in (form or {}).items():
-                parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
-            for k, (fn, content) in files.items():
-                parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fn}"\r\nContent-Type: text/csv\r\n\r\n'.encode() + content + b"\r\n")
-            parts.append(f"--{b}--\r\n".encode())
-            data = b"".join(parts); headers["Content-Type"] = f"multipart/form-data; boundary={b}"
-        if self.cookie:
-            headers["Cookie"] = self.cookie
-        r = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
-        try:
-            with self.op.open(r, timeout=60) as resp:
-                for sc in resp.headers.get_all("Set-Cookie") or []:
-                    if sc.startswith("panel_token="):
-                        self.cookie = sc.split(";", 1)[0]
-                raw = resp.read(); ct = resp.headers.get("Content-Type", "")
-                return resp.status, (json.loads(raw) if "json" in ct else raw.decode(errors="replace")), ct
-        except urllib.error.HTTPError as e:
-            raw = e.read()
-            try:
-                return e.code, json.loads(raw), ""
-            except Exception:
-                return e.code, raw.decode(errors="replace")[:200], ""
-
-    def login(self, user=None, pw=None):
-        user = user or self.who
-        return self.req("POST", "/api/login", {"username": user, "password": pw or CREDS[user]})
+def zz_reset():
+    """ZZCLIENT stays a registered client group; only its limits go back to 'not set'."""
+    psql(ZZ_RESET)
 
 
 def check(area, who, name, ok, info=""):
@@ -107,6 +70,7 @@ for p, area in [("/api/realtime", "Real-time"), ("/api/realtime?campaign=ZZTEST"
 st, b, ct = o.req("GET", "/api/reports/export"); check("Reports", "owner", "CSV export downloads", st == 200 and ("csv" in ct or "," in str(b)[:200]), (st, ct))
 
 # ------------------------------------------------------------------ client
+zz_reset()
 c = S("zz_client")
 st, b, _ = c.login(); check("Login", "client", "login works, role=client", st == 200 and b.get("role") == "client", (st, detail(b)))
 mustchg = b.get("must_change_password") if isinstance(b, dict) else None
@@ -391,7 +355,7 @@ sql(f"update vicidial_campaigns set campaign_name='{n_}', campaign_description='
 
 
 # ------------------------------------------------------------------ M2: client limits + client creates a list
-psql("delete from client_limits where user_group in ('ZZCLIENT','ZZOTHER')")
+psql("delete from client_limits where user_group='ZZOTHER'"); zz_reset()
 sql("delete from vicidial_lists where list_id between 990000 and 990010"); 
 st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "No range yet"})
 check("M2 New list", "client", "without an owner list-number range: refused", st == 403, (st, detail(b)))
@@ -416,7 +380,7 @@ st, b, _ = c.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "O
 st, b, _ = o.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "ZZ Owner list", "list_id": 990010}); check("M2 New list", "owner", "owner creates list with a chosen number", st == 200 and b.get("list_id") == 990010, (st, detail(b)))
 st, b, _ = o.req("POST", "/api/lists", {"campaign_id": "ZZTEST", "list_name": "Dup", "list_id": 990010}); check("M2 New list", "owner", "used number refused", st == 409, (st, detail(b)))
 sql("delete from vicidial_lists where list_id between 990000 and 990010")
-psql("delete from client_limits where user_group in ('ZZCLIENT','ZZOTHER')")
+psql("delete from client_limits where user_group='ZZOTHER'"); zz_reset()
 
 
 # ------------------------------------------------------------------ M3: new client in one step, turn client off/on
@@ -469,7 +433,7 @@ def t12_cleanup():
             sql(f"delete from {t} where campaign_id='{cid}'")
     psql("delete from campaign_templates where template_id in ('ZZT','ZZT2')")
     sql("update vicidial_user_groups set allowed_campaigns=' ZZTEST -' where user_group='ZZCLIENT'")
-    psql("delete from client_limits where user_group='ZZCLIENT'")
+    zz_reset()
 t12_cleanup()
 st, b, _ = c.req("POST", "/api/owner/templates", {"template_id": "ZZT", "name": "x", "source_campaign_id": "ZZTEST"}); check("T1 Templates", "client", "client cannot create templates", st == 403, (st, detail(b)))
 st, b, _ = c.req("GET", "/api/owner/templates"); check("T1 Templates", "client", "client cannot list template internals", st == 403, (st, detail(b)))
@@ -540,7 +504,7 @@ def t4_cleanup():
     sql("delete from vicidial_campaigns where campaign_id='ZZOTHC'"); sql("delete from vicidial_campaign_stats where campaign_id='ZZOTHC'")
     sql("delete from vicidial_scripts where script_id in ('ZZSCR1','ZZSHR','ZZONLY') or script_id like 'ZZCLIE_S%' or script_id like 'OWN_S%'")
     sql("delete from vicidial_lists where list_id between 990000 and 990009")
-    psql("delete from archived_items where kind='script' or item_id between '990000' and '990009'"); psql("delete from client_limits where user_group='ZZCLIENT'")
+    psql("delete from archived_items where kind='script' or item_id between '990000' and '990009'"); zz_reset()
 t4_cleanup()
 sql("insert into vicidial_scripts (script_id,script_name,script_text,active,user_group) values ('ZZSCR1','ZZ client script','Hello',  'Y','ZZCLIENT'),('ZZSHR','ZZ shared script','Shared text','Y','---ALL---'),('ZZONLY','ZZ other only','Other','Y','---ALL---')")
 sql("update vicidial_campaigns set campaign_script='ZZSHR' where campaign_id='ZZTEST'")
@@ -606,7 +570,7 @@ n2_cleanup()
 def n3_cleanup():
     sql("delete from vicidial_remote_agents where user_start in ('zz_bot1','zz_bot_other')")
     o.req("PUT", "/api/owner/clients/ZZCLIENT/limits", {})
-    psql("delete from client_limits where user_group='ZZCLIENT'")
+    zz_reset()
 n3_cleanup()
 sql("insert into vicidial_remote_agents (user_start,number_of_lines,server_ip,conf_exten,status,campaign_id) values ('zz_bot1',2,'95.217.114.112','0000','INACTIVE','ZZTEST'),('zz_bot_other',1,'95.217.114.112','0000','INACTIVE','1001')")
 bot = int(sql("select remote_agent_id from vicidial_remote_agents where user_start='zz_bot1'"))
@@ -683,6 +647,41 @@ st, b, _ = c.req("PUT", "/api/owner/carrier-apply", {"on": True}); check("C1 Car
 check("C1 Carriers", "owner", "bot trunk carriers unchanged", sql("select md5(group_concat(concat_ws('|',carrier_id,active,account_entry,dialplan_entry,registration_string) order by carrier_id)) from vicidial_server_carriers where carrier_id in ('idrak99','idrakmanual')") == bot_rows_before, "")
 c1_cleanup()
 
+
+# ------------------------------------------------------------------ A: client scoping, wrong-group logins, lockout
+r = S("zz_test_rpt"); st, b, _ = r.login()
+check("A1 Scope", "rpt (group ADMIN)", "client-role login in an all-campaigns group is refused with a clear message", st == 403 and "ADMIN" in detail(b) and not r.cookie, (st, detail(b)))
+psql("delete from client_limits where user_group='ZZCLIENT'")
+st, b, _ = S("zz_client").login(); check("A1 Scope", "client", "login refused while its group is not set up as a client", st == 403 and "not set up as a client" in detail(b), (st, detail(b)))
+st, b, _ = c.req("GET", "/api/campaigns"); check("A1 Scope", "client", "existing session refused too while group is not a client", st == 403, st)
+zz_reset()
+st, b, _ = c.req("GET", "/api/campaigns"); check("A1 Scope", "client", "back again once the owner registers the group", st == 200 and [x["campaign_id"] for x in b] == ["ZZTEST"], (st, b))
+st, b, _ = o.req("PUT", "/api/owner/clients/agents/limits", {"max_lists": 1}); check("A1 Scope", "owner", "a group that sees all campaigns cannot be made a client", st == 400, (st, detail(b)))
+st, b, _ = o.req("PUT", "/api/owner/clients/ADMIN/limits", {"max_lists": 1}); check("A1 Scope", "owner", "ADMIN cannot be made a client", st == 400, (st, detail(b)))
+st, b, _ = c.req("GET", "/api/lists"); check("A4 Scope", "client", "orphan lists 998/999 never shown", st == 200 and not any(str(l["list_id"]) in ("998", "999") for l in b), [l["list_id"] for l in b] if st == 200 else st)
+st, b, _ = c.req("GET", "/api/inbound"); check("A4 Scope", "client", "no system in-groups", st == 200 and not any(w in json.dumps(b) for w in ("AGENTDIRECT", "localtransfer")), str(b)[:120])
+st, b, _ = c.req("GET", "/api/dnc?scope=global"); check("A3 DNC", "client", "global DNC refused", st == 403, st)
+st, b, _ = c.req("GET", "/api/dnc?campaign_id=1001"); check("A3 DNC", "client", "other campaign's DNC refused", st == 403, st)
+st, b, _ = c.req("POST", "/api/dnc", {"scope": "global", "phone": "5550100777"}); check("A3 DNC", "client", "adding to global DNC refused", st == 403 and sql("select count(*) from vicidial_dnc where phone_number='5550100777'") == "0", st)
+st, b, _ = c.req("GET", "/api/user_groups"); check("A2 Users", "client", "only its own group is offered", st == 200 and b == [{"user_group": "ZZCLIENT"}], b)
+o.req("PUT", "/api/owner/agent-limits", {"user_group": "ZZCLIENT", "max_agents": 50})
+st, b, _ = c.req("POST", "/api/users", {"user": "zz_client_agent5", "password": "Zz" + uuid.uuid4().hex[:12], "full_name": "ZZ A2", "user_level": 9, "user_group": "ADMIN"})
+check("A2 Users", "client", "asking for group ADMIN / level 9 still creates a level-1 agent in ZZCLIENT", st == 200 and sql("select concat(user_group,'/',user_level) from vicidial_users where user='zz_client_agent5'") == "ZZCLIENT/1", (st, detail(b)))
+sql("delete from vicidial_users where user='zz_client_agent5'"); psql("delete from force_pw_change where panel_user='zz_client_agent5'")
+# A5: per-user and per-IP lockout (fake client IPs through the trusted local proxy header)
+probe = "zz_lock_" + uuid.uuid4().hex[:6]
+for i in range(5):
+    S(probe).req("POST", "/api/login", {"username": probe, "password": "wrong"}, headers={"X-Forwarded-For": f"203.0.113.{10 + i}"})
+st, b, _ = S(probe).req("POST", "/api/login", {"username": probe, "password": "wrong"}, headers={"X-Forwarded-For": "203.0.113.99"})
+check("A5 Lockout", "anyone", "5 failures on one username lock it even from a new IP", st == 429, st)
+ipx = f"198.51.100.{uuid.uuid4().int % 200 + 1}"
+for i in range(5):
+    S("x").req("POST", "/api/login", {"username": f"zz_ipprobe{i}", "password": "wrong"}, headers={"X-Forwarded-For": ipx})
+st, b, _ = S("zz_client").login(headers={"X-Forwarded-For": ipx}); check("A5 Lockout", "anyone", "5 failures from one IP lock that IP, even for a right password", st == 429, st)
+st, b, _ = S("zz_client").login(headers={"X-Forwarded-For": "198.51.100.250"}); check("A5 Lockout", "client", "other IPs are not affected", st == 200, st)
+st, b, _ = o.req("GET", f"/api/owner/change-log?area=security&page_size=50")
+txt = json.dumps(b)
+check("A5 Lockout", "owner", "lockout and the real client IP are in the change log", "lockout_started" in txt and probe in txt and ipx in txt, "")
 
 # ------------------------------------------------------------------ B4: getting started
 st, b, _ = c.req("GET", "/api/getting-started")
