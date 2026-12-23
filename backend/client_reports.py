@@ -48,6 +48,7 @@ GROUPS = [
 ]
 REPORTS = {rid: {"name": n, "desc": d, "source": s, "group": g} for g, items in GROUPS for rid, n, d, s in items}
 PAGE = 25
+EXTRA_REPORT_IDS = set()   # the VICIdial-style reports (client_reports_vici) that may be emailed daily
 
 
 def _ph(seq):
@@ -643,7 +644,7 @@ def email_daily_list(ctx: dict = Depends(M.require_ctx)):
 
 @router.post("/api/client-reports/{report_id}/email-daily")
 def email_daily_set(report_id: str, body: EmailDailyIn, request: Request, ctx: dict = Depends(M.require_ctx)):
-    if report_id not in REPORTS or report_id in ("rt", "rtc", "search"):
+    if (report_id not in REPORTS and report_id not in EXTRA_REPORT_IDS) or report_id in ("rt", "rtc", "wb", "search"):
         raise HTTPException(status_code=400, detail="This report cannot be emailed.")
     email = (body.email or "").strip()
     if body.on and not re.fullmatch(r"[^@\s|]{1,40}@[A-Za-z0-9.-]{1,40}\.[A-Za-z]{2,10}", email):

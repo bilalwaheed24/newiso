@@ -170,25 +170,58 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
     pager("Remote agents")
     shot("remote")
 
-    # Reports
-    go(5, "h1:text-is('Reports')")
-    n = pg.locator(".cp-rep-card").count()
-    ok("Reports list: Most used (4) + 18 reports in 5 groups", n == 22 and pg.locator(".cp-rep-card.top").count() == 4, f"{n} cards")
-    ok("Reports list: no sideways scroll", wide() <= 1, wide())
-    pg.locator(".cp-rep-card.top", has_text="Outbound Calling Report").click()
-    pg.wait_for_selector(".cp-table.rep", timeout=30000); pg.wait_for_timeout(800)
-    ok("Reports: report opens full width (list hidden)", pg.locator(".cp-rep-card").count() == 0)
-    chips = pg.locator("[aria-label=Dates] .cp-chip").all_inner_texts()
-    ok("Reports: date presets", chips == ["Today", "Yesterday", "Last 7 days", "This month"], chips)
-    ok("Reports: tiles and chart", pg.locator(".cp-tile").count() >= 3 and pg.locator(".cp-bars").count() == 1)
-    ok("Reports: CSV button", pg.locator("button", has_text="Download CSV").count() == 1)
-    pg.locator("[aria-label=Dates] .cp-chip", has_text="Last 7 days").click(); pg.wait_for_timeout(2500)
-    ok("Reports: Last 7 days picked", pg.locator("[aria-label=Dates] .cp-chip.on").inner_text() == "Last 7 days")
-    pg.locator("button", has_text="Email me daily").click(); cancel_dialog("Reports email me daily")
+    # Reports (VICIdial style)
+    go(5, ".cp-vr-pane h1")
+    pg.wait_for_selector(".cp-vr-out pre", timeout=30000); pg.wait_for_timeout(500)
+    if mobile:
+        ok("Reports: phone shows a report picker", pg.locator(".cp-vr-pick").count() == 1)
+        pg.locator(".cp-vr-pick").click(); pg.wait_for_timeout(300)
+    groups = pg.locator(".cp-vr-group .h").all_inner_texts()
+    ok("Reports menu: VICIdial's 5 groups", [g.upper() for g in groups] == ["REAL-TIME REPORTS", "INBOUND AND OUTBOUND CALLING REPORTS", "AGENT REPORTS",
+                                                                     "TIME CLOCK REPORTS", "OTHER REPORTS AND LINKS"], groups)
+    ok("Reports menu: report links + variant links, no dropdown", pg.locator(".cp-vr-item").count() >= 36 and pg.locator(".cp-vr-item button.sub").count() >= 10
+       and pg.locator(".cp-vr-menu select").count() == 0, pg.locator(".cp-vr-item").count())
+    if mobile:
+        pg.locator(".cp-vr-pick").click(); pg.wait_for_timeout(300)
+    ok("Reports: Outbound Calling Report opens first", "Outbound Calling Report" in pg.inner_text(".cp-vr-pane h1"))
+    out = pg.inner_text(".cp-vr-out pre")
+    ok("Reports TEXT: VICIdial sections", all(f"---------- {t}" in out for t in ("TOTALS", "HUMAN ANSWERS", "DROPS", "NO ANSWERS", "CALL STATUS STATS", "AGENT STATS")))
+    ok("Reports TEXT: ASCII tables", "+-" in out and "| STATUS" in out)
+    ok("Reports options: dates, campaigns + lists boxes, VICIdial options, archived, SUBMIT",
+       pg.locator("input[aria-label='From date']").count() == 1 and pg.locator(".cp-vr-opts select[multiple]").count() == 2
+       and all(pg.locator(f"#vr-{x}").count() == 1 for x in ("rollover", "shift", "graph", "display"))
+       and pg.locator(".cp-vr-opts .arch input").count() == 1 and pg.locator("button", has_text="SUBMIT").count() == 1)
+    ok("Reports options: no carrier stats for clients", pg.locator("text=/Carrier Stats/i").count() == 0)
+    url0 = pg.url
+    camp = pg.locator("select[aria-labelledby=l-campaigns] option").nth(1)
+    cid = camp.get_attribute("value")
+    pg.locator("select[aria-labelledby=l-campaigns]").select_option([cid])
+    pg.locator("button", has_text="SUBMIT").click()
+    pg.wait_for_selector(".cp-ok", timeout=30000)
+    ok("Reports SUBMIT: no page reload, URL in sync", pg.url != url0 and "report=out" in pg.url and f"campaigns={cid}" in pg.url and errs == [], pg.url)
+    pg.select_option("#vr-display", "HTML"); pg.wait_for_timeout(600)
+    ok("Reports HTML: sections with their own DOWNLOAD", pg.locator(".cp-vr-sec").count() >= 8
+       and pg.locator(".cp-vr-sec .h button", has_text="DOWNLOAD").count() == pg.locator(".cp-vr-sec").count())
     ok("Reports: no sideways scroll", wide() <= 1, wide())
-    pg.locator(".cp-crumb button").click(); pg.wait_for_timeout(500)
-    pg.locator(".cp-rep-card", has_text="Export Calls").click(); pg.wait_for_selector(".cp-table.rep", timeout=30000); pg.wait_for_timeout(1500)
-    pager("Reports export calls")
+    pg.reload(); pg.wait_for_selector(".cp-vr-sec", timeout=30000)
+    ok("Reports: a link with ?report= opens the same report and options", "Outbound Calling Report" in pg.inner_text(".cp-vr-pane h1")
+       and pg.locator("select[aria-labelledby=l-campaigns]").evaluate("s => [...s.selectedOptions].map(o => o.value)") == [cid])
+    pg.locator("button", has_text="EMAIL DAILY").click(); cancel_dialog("Reports email daily")
+    if mobile:
+        pg.locator(".cp-vr-pick").click(); pg.wait_for_timeout(300)
+    pg.locator(".cp-vr-item button[aria-label='Inbound Report - v2']").click()
+    pg.wait_for_selector(".cp-vr-sec", timeout=30000)
+    ok("Reports: variant link opens (Inbound Report - v2)", "Inbound Report - v2" in pg.inner_text(".cp-vr-pane h1")
+       and pg.locator("select[aria-labelledby=l-ingroups]").count() == 1 and pg.locator("select[aria-labelledby=l-campaigns]").count() == 0)
+    if mobile:
+        pg.locator(".cp-vr-pick").click(); pg.wait_for_timeout(300)
+    pg.locator(".cp-vr-item button", has_text="Real-Time Main Report").click(); pg.wait_for_timeout(1500)
+    ok("Reports: Real-Time shows only Campaigns + Refresh", pg.locator("#vr-refresh").count() == 1 and pg.locator("input[aria-label='From date']").count() == 0
+       and pg.locator(".cp-vr-opts select[multiple]").count() == 1)
+    if mobile:
+        pg.locator(".cp-vr-pick").click(); pg.wait_for_timeout(300)
+    pg.locator(".cp-vr-item button", has_text="User Timeclock Report").click(); pg.wait_for_timeout(800)
+    ok("Reports: a report the panel cannot read yet says why", "read access" in pg.inner_text(".cp-vr-pane"))
     shot("reports")
     ctx.close()
 

@@ -5642,10 +5642,13 @@ def registered_client_groups():
 # Client Panel v1 routes (Home, Campaign, Users, Remote agents, Reports)
 try:
     from backend import client_api as _client_api, client_reports as _client_reports
+    from backend import client_reports_vici as _client_reports_vici
 except ImportError:          # tests import main.py as a top-level module
     import client_api as _client_api
     import client_reports as _client_reports
+    import client_reports_vici as _client_reports_vici
 app.include_router(_client_api.router)
+app.include_router(_client_reports_vici.router)
 app.include_router(_client_reports.router)
 
 

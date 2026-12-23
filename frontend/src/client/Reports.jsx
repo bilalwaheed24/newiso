@@ -1,146 +1,272 @@
-// Reports: list first (Most used + 5 groups); a report opens full width with Campaign, date presets,
-// Download CSV and "Email me daily". VICIdial's reports, for the client's own campaigns only.
-import React, { useState, useEffect, useCallback } from "react";
+// Reports, VICIdial style: the report links on the left in VICIdial's 5 groups (variants as small links),
+// the chosen report's VICIdial options on the right, SUBMIT (no page reload), Display as TEXT / HTML.
+// The URL keeps the report and its options (?report=out&campaigns=...). Client's own data only (checked on the server).
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { api } from "../api";
-import { Head, Search, Tile, Pager, useData, downloadFile, Confirm, num } from "./ui";
+import { useData, downloadFile, Confirm } from "./ui";
 
-const NO_DATES = new Set(["rt", "rtc", "lists", "search", "xl"]);
-const ASKS_Q = new Set(["search", "rec"]);
-const NO_EMAIL = new Set(["rt", "rtc", "search"]);
-const PERIODS = [["today", "Today"], ["yesterday", "Yesterday"], ["7d", "Last 7 days"], ["month", "This month"]];
+const OLD_IDS = { perf: "apd", ast: "asd", time: "atd", ts: "uts", team: "tpd", lists: "lcs", int: "outint", st: "out", search: "csl" };
+const NO_EMAIL = new Set(["rt", "rtc", "wb"]);
+const MULTI = {
+  camp: ["campaigns", "Campaigns:", "-- ALL CAMPAIGNS --"], lists: ["lists", "Lists: (optional)", "-- ALL LISTS --"],
+  ig: ["ingroups", "Inbound Groups:", "-- ALL INBOUND GROUPS --"], did: ["dids", "DIDs:", "-- ALL DIDS --"],
+  ugroup: ["ugroups", "User Groups:", "-- ALL USER GROUPS --"], statuses: ["statuses", "Statuses:", "-- ALL STATUSES --"],
+};
+const ONE = {
+  drop: ["rollover", "Include Drop Rollover", [["N", "NO"], ["Y", "YES"]]], shift: ["shift", "Shift", [["ALL", "ALL"], ["AM", "AM"], ["PM", "PM"]]],
+  graph: ["graph", "Bottom Graph", [["N", "NO"], ["Y", "YES"]]], interval: ["interval", "Interval", [["15", "15 MIN"], ["30", "30 MIN"], ["60", "60 MIN"]]],
+  refresh: ["refresh", "Refresh", [["4", "4 SEC"], ["10", "10 SEC"], ["20", "20 SEC"], ["60", "1 MIN"]]],
+};
+const DEF = { refresh: "10" };
+const KEYS = ["report", "sub", "date_from", "date_to", "campaigns", "lists", "ingroups", "dids", "ugroups", "statuses", "user", "rollover", "shift", "graph",
+  "interval", "refresh", "archived", "phone", "display"];
 
-function shift(day, n) {
-  const d = new Date(`${day}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
+function readUrl() {
+  const p = new URLSearchParams(window.location.search);
+  const o = {};
+  KEYS.forEach((k) => { if (p.get(k) != null) o[k] = p.get(k); });
+  return o;
 }
-function range(today, p) {
-  if (p === "yesterday") return [shift(today, -1), shift(today, -1)];
-  if (p === "7d") return [shift(today, -6), today];
-  if (p === "month") return [`${today.slice(0, 8)}01`, today];
-  return [today, today];
+
+function pad(t, n) { t = String(t); return t.length >= n ? t : t + " ".repeat(n - t.length); }
+function ascii(cols, rows) {
+  const w = cols.map((c, i) => Math.max(String(c).length, ...rows.map((r) => String(r[i] ?? "").length)) + 2);
+  const line = "+" + w.map((x) => "-".repeat(x)).join("+") + "+";
+  const row = (r) => "|" + r.map((c, i) => " " + pad(c ?? "", w[i] - 1)).join("|") + "|";
+  return [line, row(cols), line, ...rows.map(row), line].join("\n");
+}
+function asText(res) {
+  const head = `${res.name}:  ${res.generated}` + (res.time_range ? `\n\nTime range: ${res.time_range}` : "");
+  return head + "\n\n" + res.sections.map((x) => `---------- ${x.title}\n` + (
+    x.kind === "kv" ? x.kv.map(([k, v]) => pad(`${k}:`, 48) + v).join("\n")
+      : x.kind === "table" ? (x.rows.length ? ascii(x.cols, x.rows) : "(no rows)") + (x.all ? `\n(first ${x.shown} of ${x.all} rows: DOWNLOAD has every row)` : "")
+        : x.note)).join("\n\n");
+}
+
+function useWide() {
+  const q = "(min-width: 900px)";
+  const [w, setW] = useState(() => window.matchMedia(q).matches);
+  useEffect(() => {
+    const m = window.matchMedia(q);
+    const h = () => setW(m.matches);
+    m.addEventListener("change", h);
+    return () => m.removeEventListener("change", h);
+  }, []);
+  return w;
 }
 
 export function Reports({ campaign: camp0, report: rep0 }) {
-  const idx = useData("/api/client-reports");
-  const home = useData("/api/home");
+  const opt = useData("/api/client-reports/vici/options");
   const subs = useData("/api/client-reports/email-daily");
-  const [q, setQ] = useState("");
-  const [sel, setSel] = useState(rep0 || null);
-  if (idx.err) return <div className="cp-err" role="alert">{idx.err}</div>;
-  if (!idx.data) return <div className="cp-muted">Loading…</div>;
-  const all = idx.data.groups.flatMap((g) => g.reports.map((r) => ({ ...r, group: g.name })));
-  const cur = all.find((r) => r.id === sel);
-  if (cur) {
-    return <ReportView key={cur.id} r={cur} index={idx.data} camps={home.data ? home.data.campaigns : []} camp0={camp0}
-      subs={subs} onBack={() => { setSel(null); window.scrollTo(0, 0); }} />;
-  }
-  const qq = q.trim().toLowerCase();
-  const hit = (r) => !qq || `${r.name} ${r.desc}`.toLowerCase().includes(qq);
-  const groups = idx.data.groups.map((g) => ({ ...g, reports: g.reports.filter(hit) })).filter((g) => g.reports.length);
-  const top = qq ? [] : idx.data.most_used.map((id) => all.find((r) => r.id === id)).filter(Boolean);
-  const open = (id) => { setSel(id); window.scrollTo(0, 0); };
+  const url = useMemo(readUrl, []);
+  const first = url.report || OLD_IDS[rep0] || rep0 || "out";
+  const [sel, setSel] = useState({ id: first, sub: url.report ? url.sub || "" : "" });
+  const [f, setF] = useState(() => ({ ...url, ...(camp0 && !url.report ? { campaigns: camp0 } : {}) }));
+  const [menuOpen, setMenuOpen] = useState(false);
+  const wide = useWide();
+  if (opt.err) return <div className="cp-err" role="alert">{opt.err}</div>;
+  if (!opt.data) return <div className="cp-muted">Loading…</div>;
+  const all = opt.data.menu.flatMap((g) => g.reports.map((r) => ({ ...r, group: g.name })));
+  const r = all.find((x) => x.id === sel.id) || all.find((x) => x.id === "out");
+  const open = (id, sub = "") => { setSel({ id, sub }); setMenuOpen(false); if (!wide) window.scrollTo(0, 0); };
+  const menu = opt.data.menu.map((g) => (
+    <div key={g.name} className="cp-vr-group">
+      <div className="h">{g.name}</div>
+      {g.reports.map((x) => {
+        const on = x.id === r.id;
+        return (
+          <div key={x.id} className={`cp-vr-item ${on ? "on" : ""}`}>
+            <button type="button" aria-current={on && !sel.sub ? "page" : undefined} className={on && !sel.sub ? "cur" : ""}
+              onClick={() => open(x.id)}>{x.name}</button>
+            {x.subs.map((v) => (
+              <React.Fragment key={v}><span aria-hidden="true" className="dash">-</span>
+                <button type="button" className={`sub ${on && sel.sub === v ? "cur" : ""}`} aria-current={on && sel.sub === v ? "page" : undefined}
+                  aria-label={`${x.name} - ${v}`} onClick={() => open(x.id, v)}>{v}</button></React.Fragment>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  ));
   return (
-    <>
-      <Head title="Reports" sub="The same reports as in VICIdial, for your campaigns only. Pick one to open it." />
-      <div><Search value={q} onChange={setQ} placeholder="Search reports" id="rep-q" /></div>
-      {top.length > 0 && (
-        <section aria-label="Most used">
-          <h2 className="cp-rep-h">Most used</h2>
-          <div className="cp-rep-top">
-            {top.map((r) => <button key={r.id} type="button" className="cp-rep-card top" onClick={() => open(r.id)}><div className="t">{r.name}</div><div className="d">{r.desc}</div></button>)}
-          </div>
-        </section>
-      )}
-      {groups.map((g) => (
-        <section key={g.name} aria-label={g.name}>
-          <h2 className="cp-rep-h">{g.name}</h2>
-          <div className="cp-rep-grid">
-            {g.reports.map((r) => <button key={r.id} type="button" className="cp-rep-card" onClick={() => open(r.id)}><div className="t">{r.name}</div><div className="d">{r.desc}</div></button>)}
-          </div>
-        </section>
-      ))}
-      {!groups.length && <div className="cp-card cp-muted" style={{ textAlign: "center" }}>No report matches.</div>}
-    </>
+    <div className="cp-vr">
+      <nav className="cp-vr-menu" aria-label="Reports">
+        {wide ? <><div className="t">Reports</div>{menu}</> : <>
+          <button type="button" className="cp-vr-pick" aria-expanded={menuOpen} onClick={() => setMenuOpen((x) => !x)}>
+            <span>Report: <b>{r.name}{sel.sub ? ` - ${sel.sub}` : ""}</b></span><span aria-hidden="true">{menuOpen ? "▴" : "▾"}</span></button>
+          {menuOpen && menu}
+        </>}
+      </nav>
+      <ReportPane key={`${r.id}|${sel.sub}`} r={r} sub={sel.sub} o={opt.data} f={f} setF={setF} subs={subs} />
+    </div>
   );
 }
 
-function ReportView({ r, index, camps, camp0, subs, onBack }) {
-  const live = index.live.includes(r.id);
-  const [camp, setCamp] = useState(camp0 || "");
-  const [period, setPeriod] = useState("today");
-  const [term, setTerm] = useState("");
-  const [page, setPage] = useState(1);
+function ReportPane({ r, sub, o, f, setF, subs }) {
+  const fields = r.fields;
+  const live = o.live.includes(r.id);
+  const today = o.today;
+  const v = (k, d = "") => (f[k] != null && f[k] !== "" ? f[k] : d);
+  const set = (k, val) => setF((x) => ({ ...x, [k]: val }));
   const [res, setRes] = useState(null);
   const [err, setErr] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [ask, setAsk] = useState(null);
+  const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState("");
-  const [from, to] = range(index.today, period);
-  const qs = useCallback((extra = "") => `campaign=${encodeURIComponent(camp)}&date_from=${from}&date_to=${to}&q=${encodeURIComponent(term)}${extra}`, [camp, from, to, term]);
-  const run = useCallback(async (p = 1) => {
-    setLoading(true); setErr("");
-    try { setRes(await api(`/api/client-reports/${r.id}?${qs(`&page=${p}`)}`)); setPage(p); } catch (e) { setErr(e.message); }
-    setLoading(false);
-  }, [r.id, qs]);
-  useEffect(() => { if (!ASKS_Q.has(r.id)) run(1); else setRes(null); }, [camp, period]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [ask, setAsk] = useState(null);
+  const display = v("display", "TEXT");
+  const users = o.users;
+
+  const params = useCallback(() => {
+    const p = new URLSearchParams();
+    if (sub) p.set("sub", sub);
+    if (fields.includes("dates")) { p.set("date_from", v("date_from", today)); p.set("date_to", v("date_to", v("date_from", today))); }
+    if (fields.includes("day")) p.set("date_from", v("date_from", today));
+    Object.entries(MULTI).forEach(([k, [name]]) => { if (fields.includes(k) && v(name)) p.set(name, v(name)); });
+    Object.entries(ONE).forEach(([k, [name]]) => { if (fields.includes(k) && v(name)) p.set(name, v(name)); });
+    if (fields.includes("user")) p.set("user", v("user", users[0] ? users[0].id : ""));
+    if (fields.includes("phone") && v("phone")) p.set("phone", v("phone"));
+    if (fields.includes("archived") && v("archived") === "Y") p.set("archived", "Y");
+    return p;
+  }, [f, sub, fields]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const run = useCallback(async (quiet) => {
+    const p = params();
+    const u = new URLSearchParams(p); u.set("report", r.id); if (display !== "TEXT") u.set("display", display);
+    window.history.replaceState(null, "", `${window.location.pathname}?${u.toString()}`);
+    if (r.unavailable) { setRes(null); return; }
+    if (!quiet) setBusy(true);
+    setErr("");
+    try {
+      const x = await api(`/api/client-reports/vici/${r.id}?${p.toString()}`);
+      setRes(x);
+      if (!quiet) setToast(`Report updated at ${new Date().toLocaleTimeString("en-US")} (no page reload).`);
+    } catch (e) { setErr(e.message); }
+    setBusy(false);
+  }, [params, r.id, r.unavailable, display]);
+
+  useEffect(() => { run(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {   // keep the display choice in the URL too
+    const u = new URLSearchParams(window.location.search);
+    if (display === "TEXT") u.delete("display"); else u.set("display", display);
+    window.history.replaceState(null, "", `${window.location.pathname}?${u.toString()}`);
+  }, [display]);
   useEffect(() => {
-    if (!live) return undefined;
-    const h = setInterval(() => run(page), 5000);
+    if (!live || r.unavailable) return undefined;
+    const h = setInterval(() => run(true), Number(v("refresh", DEF.refresh)) * 1000);
     return () => clearInterval(h);
-  }, [live, page, run]);
-  const sub = subs.data && subs.data.subscriptions[r.id];
-  const campName = camp ? ((camps.find((c) => c.campaign_id === camp) || {}).campaign_name || camp) : "all your campaigns";
+  }, [live, run]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!toast) return undefined; const t = setTimeout(() => setToast(""), 5000); return () => clearTimeout(t); }, [toast]);
+
+  const csv = (section) => downloadFile(`/api/client-reports/vici/${r.id}?${params().toString()}&format=csv${section != null ? `&section=${section}` : ""}`);
+  const subd = subs.data && subs.data.subscriptions[r.id];
+  const firstCamp = v("campaigns").split(",")[0] || "";
   const emailIt = () => {
-    if (sub) {
-      setAsk({
-        title: "Stop the daily email?", ok: "Stop emails", tone: "red",
-        text: `${r.name} will no longer be emailed to ${sub.email}.`,
-        run: async () => { await api(`/api/client-reports/${r.id}/email-daily`, { method: "POST", body: { on: false } }); subs.load(); setToast("Daily email stopped."); },
-      });
-      return;
-    }
-    setAsk({ email: true });
+    if (subd) {
+      setAsk({ title: "Stop the daily email?", ok: "Stop emails", tone: "red", text: `${r.name} will no longer be emailed to ${subd.email}.`,
+        run: async () => { await api(`/api/client-reports/${r.id}/email-daily`, { method: "POST", body: { on: false } }); subs.load(); setToast("Daily email stopped."); } });
+    } else setAsk({ email: true });
   };
+  const camps = v("campaigns") ? v("campaigns").split(",") : [];
+  const BOXOPTS = {
+    camp: o.campaigns.map((c) => [c.id, `${c.id} - ${c.name}`]),
+    lists: o.lists.filter((l) => !camps.length || camps.includes(l.campaign)).map((l) => [l.id, `${l.id} - ${l.name}`]),
+    ig: o.ingroups.map((x) => [x, x]), did: o.dids.map((x) => [x, x]), ugroup: o.ugroups.map((x) => [x, x]),
+    statuses: o.statuses.map((s) => [s.id, `${s.id} - ${s.name}`]),
+  };
+  const title = r.name + (sub ? ` - ${sub}` : "");
+  const text = useMemo(() => (res && !res.unavailable ? asText(res) : ""), [res]);
+  const refreshWord = (ONE.refresh[2].find(([id]) => id === v("refresh", DEF.refresh)) || ["", "10 SEC"])[1].toLowerCase();
   return (
-    <>
-      <div className="cp-crumb"><button type="button" onClick={onBack}>Reports</button> / {r.group}</div>
-      <div className="cp-head" style={{ marginTop: -4 }}>
-        <div><h1 className="cp-h1">{r.name}</h1><p className="cp-sub">{r.desc}</p></div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {!NO_EMAIL.has(r.id) && <button type="button" className="cp-btn2" onClick={emailIt}>{sub ? "Emailed daily ✓" : "Email me daily"}</button>}
-          <button type="button" className="cp-btn" disabled={!res || res.unavailable} onClick={() => downloadFile(`/api/client-reports/${r.id}?${qs("&format=csv")}`)}>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5M4 20h16" /></svg>Download CSV</button>
+    <div className="cp-vr-pane">
+      <div className="cp-vr-top">
+        <h1 className="cp-h1">{title}</h1>
+        <div className="cp-vr-links">
+          <button type="button" className="cp-link" disabled={!res || !!res.unavailable} onClick={() => csv(null)}>DOWNLOAD</button>
+          {!NO_EMAIL.has(r.id) && !r.unavailable && <><span aria-hidden="true">|</span>
+            <button type="button" className="cp-link" onClick={emailIt}>{subd ? "EMAILED DAILY ✓" : "EMAIL DAILY"}</button></>}
         </div>
       </div>
-      <section className="cp-card cp-row" aria-label="Filters" style={{ padding: "16px 18px" }}>
-        <div className="cp-field" style={{ flex: "1 1 200px" }}><label htmlFor="rc">Campaign</label>
-          <select id="rc" value={camp} onChange={(e) => setCamp(e.target.value)}>
-            <option value="">All my campaigns</option>
-            {camps.map((c) => <option key={c.campaign_id} value={c.campaign_id}>{c.campaign_name}</option>)}</select></div>
-        {!NO_DATES.has(r.id) && (
-          <div className="cp-field"><span className="cp-label">Dates</span>
-            <div className="cp-chips" role="group" aria-label="Dates">
-              {PERIODS.map(([id, label]) => <button key={id} type="button" className={`cp-chip ${period === id ? "on" : ""}`} aria-pressed={period === id} onClick={() => setPeriod(id)}>{label}</button>)}
-            </div></div>
+      <p className="cp-sub cp-vr-desc">{r.desc}</p>
+      <section className="cp-vr-opts" aria-label="Report options">
+        {(fields.includes("dates") || fields.includes("day")) && (
+          <div className="col"><span className="lab">{fields.includes("day") ? "Date:" : "Dates:"}</span>
+            <input type="date" aria-label={fields.includes("day") ? "Date" : "From date"} value={v("date_from", today)} max={today}
+              onChange={(e) => set("date_from", e.target.value)} />
+            {fields.includes("dates") && <><span className="to">to</span>
+              <input type="date" aria-label="To date" value={v("date_to", v("date_from", today))} max={today} onChange={(e) => set("date_to", e.target.value)} /></>}
+          </div>
         )}
-        {ASKS_Q.has(r.id) && <>
-          <div className="cp-field" style={{ flex: "1 1 200px" }}><label htmlFor="rf-term">{r.id === "rec" ? "Phone number (optional)" : "Phone or name"}</label>
-            <input id="rf-term" value={term} onChange={(e) => setTerm(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") run(1); }} /></div>
-          <button type="button" className="cp-btn" onClick={() => run(1)}>Find</button>
-        </>}
-        {live && <div style={{ color: "var(--green)", fontWeight: 600, fontSize: 14, alignSelf: "center" }}>● Live · updates every 5 seconds</div>}
+        {Object.entries(MULTI).filter(([k]) => fields.includes(k)).map(([k, [name, label, allText]]) => (
+          <div key={k} className="col"><span className="lab" id={`l-${name}`}>{label}</span>
+            <select multiple size={5} aria-labelledby={`l-${name}`} value={v(name) ? v(name).split(",") : ["--ALL--"]}
+              onChange={(e) => {
+                const vals = [...e.target.selectedOptions].map((x) => x.value).filter((x) => x !== "--ALL--");
+                set(name, vals.join(","));
+                if (name === "campaigns") set("lists", "");
+              }}>
+              <option value="--ALL--">{allText}</option>
+              {BOXOPTS[k].map(([id, t]) => <option key={id} value={id}>{t}</option>)}
+            </select></div>
+        ))}
+        {fields.includes("user") && (
+          <div className="col"><label className="lab" htmlFor="vr-user">User:</label>
+            <select id="vr-user" value={v("user", users[0] ? users[0].id : "")} onChange={(e) => set("user", e.target.value)}>
+              {users.map((u) => <option key={u.id} value={u.id}>{u.id} - {u.name}</option>)}</select></div>
+        )}
+        {fields.includes("phone") && (
+          <div className="col"><label className="lab" htmlFor="vr-phone">Phone number (optional):</label>
+            <input id="vr-phone" value={v("phone")} onChange={(e) => set("phone", e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") run(); }} /></div>
+        )}
+        <div className="grid">
+          {Object.entries(ONE).filter(([k]) => fields.includes(k)).map(([k, [name, label, opts]]) => (
+            <div key={k} className="col"><label className="lab" htmlFor={`vr-${name}`}>{label}:</label>
+              <select id={`vr-${name}`} value={v(name, DEF[name] || opts[0][0])} onChange={(e) => set(name, e.target.value)}>
+                {opts.map(([id, t]) => <option key={id} value={id}>{t}</option>)}</select></div>
+          ))}
+          <div className="col"><label className="lab" htmlFor="vr-display">Display as:</label>
+            <select id="vr-display" value={display} onChange={(e) => set("display", e.target.value)}>
+              <option value="TEXT">TEXT</option><option value="HTML">HTML</option></select></div>
+        </div>
+        <div className="go">
+          {fields.includes("archived") && <label className="arch"><input type="checkbox" checked={v("archived") === "Y"}
+            onChange={(e) => set("archived", e.target.checked ? "Y" : "")} /> Search archived data</label>}
+          <button type="button" className="cp-btn" onClick={() => run()} disabled={busy || !!r.unavailable}>{busy ? "Working…" : "SUBMIT"}</button>
+        </div>
       </section>
       {toast && <div className="cp-ok" role="status">{toast}</div>}
       {err && <div className="cp-err" role="alert">{err}</div>}
-      {loading && !res && <div className="cp-muted">Loading…</div>}
+      {r.unavailable && <div className="cp-info" role="status">{r.unavailable}</div>}
       {res && res.unavailable && <div className="cp-info" role="status">{res.note}</div>}
-      {res && !res.unavailable && <ReportBody res={res} page={page} onPage={run} dates={!NO_DATES.has(r.id) && index.dates} />}
-      {ask && !ask.email && <Confirm ask={ask} onClose={() => setAsk(null)} />}
-      {ask && ask.email && (
-        <EmailDialog r={r} camp={camp} campName={campName} defaultEmail={(subs.data && subs.data.default_email) || ""}
-          onClose={() => setAsk(null)} onDone={(note) => { setAsk(null); subs.load(); setToast(note); }} />
+      {live && !r.unavailable && <div className="cp-live">● Live · updates every {refreshWord}</div>}
+      {!res && !err && !r.unavailable && <div className="cp-muted">Loading…</div>}
+      {res && !res.unavailable && display === "TEXT" && (
+        <section className="cp-vr-out" aria-label="Report output"><pre>{text}</pre></section>
       )}
-    </>
+      {res && !res.unavailable && display === "HTML" && <>
+        <pre className="cp-vr-head">{`${res.name}:  ${res.generated}${res.time_range ? `\nTime range: ${res.time_range}` : ""}`}</pre>
+        {res.sections.map((x, i) => <Section key={`${x.title}${i}`} x={x} onDownload={() => csv(i)} />)}
+      </>}
+      <p className="cp-muted small">Same report as VICIdial {r.file} · only your campaigns, lists, inbound groups, numbers and users ·
+        days follow the dialer's clock ({o.server_tz}).</p>
+      {ask && !ask.email && <Confirm ask={ask} onClose={() => setAsk(null)} />}
+      {ask && ask.email && <EmailDialog r={r} camp={firstCamp} defaultEmail={(subs.data && subs.data.default_email) || ""}
+        campName={firstCamp || "all your campaigns"} onClose={() => setAsk(null)} onDone={(note) => { setAsk(null); subs.load(); setToast(note); }} />}
+    </div>
+  );
+}
+
+function Section({ x, onDownload }) {
+  return (
+    <section className="cp-vr-sec" aria-label={x.title}>
+      <div className="h"><h2>---------- {x.title}</h2><button type="button" className="cp-link small" onClick={onDownload}>DOWNLOAD</button></div>
+      {x.kind === "kv" && <div className="kv">{x.kv.map(([k, val]) => <div key={k}><span>{k}:</span><b>{val}</b></div>)}</div>}
+      {x.kind === "table" && (x.rows.length ? <div className="cp-scroll"><table className="cp-vr-table">
+        <thead><tr>{x.cols.map((c, i) => <th key={i} scope="col">{c}</th>)}</tr></thead>
+        <tbody>{x.rows.map((row, i) => <tr key={i} className={x.total && i === x.rows.length - 1 ? "tot" : ""}>{row.map((c, j) => <td key={j}>{c}</td>)}</tr>)}</tbody>
+      </table></div> : <div className="note">No rows.</div>)}
+      {x.kind === "table" && x.all && <div className="note">Showing the first {x.shown.toLocaleString("en-US")} of {x.all.toLocaleString("en-US")} rows. DOWNLOAD has every row.</div>}
+      {x.kind === "note" && <div className="note">{x.note}</div>}
+    </section>
   );
 }
 
@@ -159,56 +285,5 @@ function EmailDialog({ r, camp, campName, defaultEmail, onClose, onDone }) {
       after: <span className="cp-field" style={{ display: "flex" }}><label htmlFor="em">Send to</label>
         <input id="em" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" /></span> }}
       onClose={onClose} />
-  );
-}
-
-const ID_COL = /\b(id|list|lead|phone|user|ext|extension|did)\b/i;
-
-function Cell({ v, col }) {
-  if (v && typeof v === "object" && v.recording_id) {
-    return <audio controls preload="none" src={`/api/recording/${v.recording_id}`} style={{ height: 36, maxWidth: 220 }} aria-label="Play recording" />;
-  }
-  return <>{typeof v === "number" && !ID_COL.test(col || "") ? num(v) : v ?? "—"}</>;
-}
-
-function Chart({ chart }) {
-  if (!chart || !chart.hours.length) return null;
-  const max = Math.max(1, ...chart.hours.map((h) => h.calls));
-  return (
-    <section className="cp-card">
-      <h2 style={{ fontSize: 16 }}>{chart.title} <span className="cp-muted" style={{ fontWeight: 400 }}>(your time)</span></h2>
-      <div className="cp-bars" role="img" aria-label={`${chart.title}: ${chart.hours.map((h) => `${h.label} ${h.calls}`).join(", ")}`}>
-        {chart.hours.map((h) => (
-          <div key={h.hour}><span>{num(h.calls)}</span><div className="bar" style={{ height: `${Math.round((h.calls / max) * 110)}px` }} /><span>{h.label}</span></div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-function ReportBody({ res, page, onPage, dates }) {
-  const tiles = res.tiles.filter((t) => t.label);
-  return (
-    <>
-      {tiles.length > 0 && <section className={`cp-tiles ${tiles.length === 3 ? "three" : ""}`}>{tiles.map((t) => <Tile key={t.label} label={t.label} value={t.value} />)}</section>}
-      <Chart chart={res.chart} />
-      {res.note && <div className="cp-muted">{res.note}</div>}
-      <section className="cp-card flush">
-        <div className="cp-scroll">
-          <table className="cp-table rep">
-            <thead><tr>{res.columns.map((c) => <th key={c}>{c}</th>)}</tr></thead>
-            <tbody>
-              {res.rows.map((r, i) => <tr key={i}>{r.map((v, j) => <td key={j}><Cell v={v} col={res.columns[j]} /></td>)}</tr>)}
-              {!res.rows.length && <tr><td colSpan={Math.max(1, res.columns.length)} className="empty">Nothing in this report for these filters.</td></tr>}
-            </tbody>
-          </table>
-        </div>
-        <div className="cp-foot">
-          <span>Showing {res.total_rows > 25 ? `${(page - 1) * 25 + 1}–${Math.min(page * 25, res.total_rows)} of ${num(res.total_rows)}` : `${num(res.total_rows)} of ${num(res.total_rows)}`} rows · same numbers as VICIdial's own report for these dates{res.times === "server" ? " · times in dialer time" : ""}</span>
-          <Pager page={res.page} pages={res.pages} onPage={onPage} />
-        </div>
-      </section>
-      {dates && <div className="cp-muted">{dates}</div>}
-    </>
   );
 }

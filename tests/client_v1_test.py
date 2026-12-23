@@ -210,6 +210,69 @@ try:
     st, b, _ = d.req("POST", "/api/client-reports/out/email-daily", {"on": False}); st2, s2, _ = d.req("GET", "/api/client-reports/email-daily")
     check("Email daily", "demo client", "turned off again", st == 200 and "out" not in s2["subscriptions"], s2)
     st2, s3, _ = c.req("GET", "/api/client-reports/email-daily"); check("Email daily", "other client", "sees only own subscriptions", "out" not in s3.get("subscriptions", {}), s3)
+
+    # ------------------------------------------------------------ reports, VICIdial style (client_reports_vici)
+    st, vo, _ = d.req("GET", "/api/client-reports/vici/options")
+    names = [g["name"] for g in vo.get("menu", [])] if st == 200 else []
+    vids = [r["id"] for g in vo.get("menu", []) for r in g["reports"]] if st == 200 else []
+    check("VICIdial reports", "demo client", "VICIdial's 5 groups with the report list", names == ["Real-Time Reports", "Inbound and Outbound Calling Reports",
+          "Agent Reports", "Time Clock Reports", "Other Reports and Links"] and len(vids) >= 36, (names, len(vids)))
+    check("VICIdial reports", "demo client", "option boxes hold only own campaigns, lists, users", st == 200
+          and {x["id"] for x in vo["campaigns"]} <= DEMO | set(made["campaigns"]) and all(x["campaign"] in DEMO for x in vo["lists"]) and vo["ugroups"] == ["ZZDEMO"]
+          and not no_secret_fields(vo), (len(vo.get("campaigns", [])), vo.get("ugroups")))
+    u1 = vo["users"][0]["id"] if st == 200 and vo["users"] else ""
+    bad = []
+    for g in vo.get("menu", []):
+        for r in g["reports"]:
+            st, x, _ = d.req("GET", f"/api/client-reports/vici/{r['id']}?user={u1}")
+            if st != 200 or (not x.get("unavailable") and not x.get("sections")) or (bool(r["unavailable"]) != bool(x.get("unavailable"))) or no_secret_fields(x):
+                bad.append((r["id"], st))
+    check("VICIdial reports", "demo client", "every report runs or says why it cannot", not bad, bad)
+    day = sql("select curdate()")
+    for cid in ("SOLAR", "MEDADV"):
+        st, x, _ = d.req("GET", f"/api/client-reports/vici/out?campaigns={cid}")
+        B = f"call_date >= '{day} 00:00:00' and call_date <= '{day} 23:59:59' and campaign_id='{cid}'"
+        ha = sql(f"select group_concat(concat(char(39),status,char(39))) from (select status from vicidial_statuses where human_answered='Y' "
+                 f"union select status from vicidial_campaign_statuses where human_answered='Y' and campaign_id='{cid}') x")
+        want = [int(sql(f"select count(*) from vicidial_log where {B}")), int(sql(f"select count(*) from vicidial_log where {B} and status IN({ha})")),
+                int(sql(f"select count(*) from vicidial_log where {B} and status='DROP' and (length_in_sec <= 6000 or length_in_sec is null)")),
+                int(sql(f"select count(*) from vicidial_log where {B} and status IN('B','DC','N') and (length_in_sec <= 60 or length_in_sec is null)"))]
+        t = x.get("totals", {}) if st == 200 else {}
+        got = [t.get("calls"), t.get("human_answered"), t.get("drops"), t.get("na_manual")]
+        check("VICIdial reports", "demo client", f"Outbound Calling Report totals = VICIdial's AST_VDADstats SQL ({cid})", got == want, (got, want))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/in?ingroups=SOLAR_XFER")
+    B = f"call_date >= '{day} 00:00:00' and call_date <= '{day} 23:59:59' and campaign_id='SOLAR_XFER'"
+    want = [int(sql(f"select count(*) from vicidial_closer_log where {B}")),
+            int(sql(f"select count(*) from vicidial_closer_log where {B} and status NOT IN('DROP','XDROP','HXFER','QVMAIL','HOLDTO','LIVE','QUEUE','TIMEOT','AFTHRS','NANQUE','IQNANQ','INBND','MAXCAL')")),
+            int(sql(f"select count(*) from vicidial_closer_log where {B} and status IN('DROP','XDROP') and (length_in_sec <= 49999 or length_in_sec is null)"))]
+    t = x.get("totals", {}) if st == 200 else {}
+    check("VICIdial reports", "demo client", "Inbound Report totals = VICIdial's AST_CLOSERstats SQL (SOLAR_XFER)", [t.get("calls"), t.get("answered"), t.get("drops")] == want,
+          ([t.get("calls"), t.get("answered"), t.get("drops")], want))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/out")
+    secs = [y["title"] for y in x.get("sections", [])]
+    check("VICIdial reports", "demo client", "Outbound report has VICIdial's sections", secs[:4] == ["TOTALS", "HUMAN ANSWERS", "DROPS", "NO ANSWERS"]
+          and "CALL STATUS STATS" in secs and "AGENT STATS" in secs, secs)
+    st, x, _ = d.req("GET", "/api/client-reports/vici/out?shift=AM&rollover=Y&graph=Y")
+    check("VICIdial reports", "demo client", "shift / rollover / bottom graph options work", st == 200 and x["time_range"].endswith("15:14:59")
+          and x["sections"][-1]["title"].startswith("TIME STATS"), x.get("time_range"))
+    for q, why in (("campaigns=ZZTEST", "another client's campaign"), ("lists=99901", "another client's list"), ("ingroups=AGENTDIRECT", "a group outside the account"),
+                   ("ugroups=ZZCLIENT", "another user group"), ("user=zz_test_admin", "a user outside the account"), ("statuses=A%27B", "a bad status")):
+        st, x, _ = d.req("GET", f"/api/client-reports/vici/out?{q}")
+        check("VICIdial reports", "demo client", f"{why} refused", st in (400, 403), st)
+    st, x, _ = c.req("GET", "/api/client-reports/vici/out?campaigns=SOLAR"); check("VICIdial reports", "other client", "ZZDEMO campaign refused", st == 403, st)
+    st, x, _ = a.req("GET", "/api/client-reports/vici/options"); check("VICIdial reports", "agent", "agent refused", st in (401, 403), st)
+    st, x, ct = d.req("GET", "/api/client-reports/vici/out?campaigns=SOLAR&format=csv")
+    check("VICIdial reports", "demo client", "DOWNLOAD whole report as CSV", st == 200 and "text/csv" in ct and "---------- TOTALS" in str(x), (st, ct))
+    st, x, ct = d.req("GET", "/api/client-reports/vici/out?campaigns=SOLAR&format=csv&section=4")
+    check("VICIdial reports", "demo client", "DOWNLOAD one section as CSV", st == 200 and "HANGUP REASON" in str(x) and "TOTALS" not in str(x), st)
+    st, x, _ = d.req("GET", "/api/client-reports/vici/out?archived=Y")
+    check("VICIdial reports", "demo client", "archived data: says which table it needs", st == 200 and x.get("unavailable") and "archive" in x.get("note", ""), x.get("note"))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/tc")
+    check("VICIdial reports", "demo client", "timeclock report says it needs read access", st == 200 and x.get("unavailable") and "vicidial_timeclock_log" in x["note"], x.get("note"))
+    st, b, _ = d.req("POST", "/api/client-reports/apd/email-daily", {"on": True, "email": "demo@example.com", "campaign": "SOLAR"})
+    check("Email daily", "demo client", "a VICIdial-style report can be emailed daily", st == 200, (st, detail(b)))
+    st, b, _ = d.req("POST", "/api/client-reports/wb/email-daily", {"on": True, "email": "demo@example.com"}); check("Email daily", "demo client", "live whiteboard cannot be emailed", st == 400, st)
+    d.req("POST", "/api/client-reports/apd/email-daily", {"on": False})
 finally:
     # ------------------------------------------------------------ cleanup (only what this test made)
     for cid in made["campaigns"]:

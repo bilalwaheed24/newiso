@@ -33,8 +33,12 @@ function Icon({ k }) {
 
 export function ClientShell({ auth, onLogout }) {
   // view: {name, id?, tab?}
-  const [view, setView] = useState({ name: "home" });
-  const go = useCallback((name, extra = {}) => { setView({ name, ...extra }); window.scrollTo(0, 0); }, []);
+  // a link like ?report=out&campaigns=SOLAR opens Reports with those options
+  const [view, setView] = useState(() => (new URLSearchParams(window.location.search).has("report") ? { name: "reports" } : { name: "home" }));
+  const go = useCallback((name, extra = {}) => {
+    if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
+    setView({ name, ...extra }); window.scrollTo(0, 0);
+  }, []);
   const openCampaign = useCallback((id, tab) => go("campaign", { id, tab }), [go]);
   const section = view.name === "campaign" ? "campaigns" : view.name;
   const client = auth.group_name || auth.user_group;
