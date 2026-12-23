@@ -270,3 +270,23 @@ table.mini th, table.mini td { padding: 7px 9px; font-size: 12px; white-space: n
   font-size: 12px; max-height: 260px; overflow: auto; white-space: pre; }
 .plain-list { list-style: none; padding: 0; margin: 6px 0; }
 .plain-list li { padding: 2px 0; }
+
+/* v0.9: header with user, role, client and time zone (D8); pending state (B5) */
+.top-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+.top-bar .menu-toggle { margin-bottom: 0; }
+.who { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.who .role-tag { margin-left: 0; }
+.client-tag { padding: 1px 8px; border-radius: 999px; font-size: 12px; background: rgba(16,185,129,.16); color: #10b981; font-weight: 600; }
+.tz-tag { font-size: 12px; }
+.pending-msg { margin: 8px 0; padding: 8px 10px; border-radius: 6px; background: rgba(234,179,8,.12); color: #ca8a04; }
+.warn-row td { background: rgba(234,179,8,.06); }
+.check-list { list-style: none; padding: 0; margin: 6px 0; }
+.check-list li { padding: 3px 0; }
+.check-list .fix { margin-left: 22px; font-size: 12px; }
+.hint { font-size: 12px; margin-top: 4px; }
+.btn-link { background: none; border: none; color: var(--accent); padding: 0; cursor: pointer; text-decoration: underline; font: inherit; }
+/* v0.9: action cells keep table layout but wrap their buttons; long warnings and open editors wrap */
+td.actions { display: table-cell; white-space: normal !important; min-width: 170px; }
+td.actions > * { margin: 2px 4px 2px 0; }
+.warn-row td, table.mini td[colspan] { white-space: normal !important; }
+.check-list .fix { margin-left: 18px; }

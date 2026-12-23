@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api } from "./api";
+import { AuthCtx, setTimeZones, tzShort } from "./components/common";
 import { Calls } from "./screens/Calls";
 import { Campaigns } from "./screens/Campaigns";
 import { Dnc } from "./screens/Dnc";
@@ -27,7 +28,7 @@ function Shell({ auth, onLogout }) {
     { key: "dnc", label: "DNC" },
     { key: "pause", label: "Pause reasons" },
     { key: "scripts", label: "Scripts" },
-    { key: "remote", label: "Remote agents" },
+    { key: "remote", label: "Bots" },
     { key: "reports", label: "Reports" },
     { key: "agentstats", label: "Agent stats" },
     { key: "users", label: "Users" },
@@ -45,16 +46,20 @@ function Shell({ auth, onLogout }) {
           ))}
         </nav>
         <div className="sidebar-foot">
-          <div className="muted" style={{ marginBottom: 6 }}>
-            {auth.full_name || auth.user}
-            {auth.role && <span className={`role-tag ${auth.role}`}>
-              {auth.role === "owner" ? "Owner" : auth.role === "agent" ? "Agent" : "Client"}</span>}
-          </div>
           <button className="btn-ghost" onClick={onLogout}>Sign out</button>
         </div>
       </aside>
+      <AuthCtx.Provider value={{ ...auth, go }}>
       <main className="content">
-        <button className="menu-toggle" onClick={() => setMenuOpen((o) => !o)} aria-label="Menu">☰</button>
+        <header className="top-bar">
+          <button className="menu-toggle" onClick={() => setMenuOpen((o) => !o)} aria-label="Menu">☰</button>
+          <div className="who" data-testid="who">
+            <b>{auth.full_name || auth.user}</b> <span className="muted">({auth.user})</span>
+            <span className={`role-tag ${auth.role}`}>{auth.role === "owner" ? "Owner" : "Client manager"}</span>
+            {auth.role !== "owner" && <span className="client-tag">Client: {auth.group_name || auth.user_group} ({auth.user_group})</span>}
+            <span className="muted tz-tag" title={`Times are shown in ${auth.display_tz}. The dialer itself runs on ${auth.server_tz}.`}>🕒 {auth.display_tz} ({tzShort(auth.display_tz)})</span>
+          </div>
+        </header>
         {view === "campaigns" && <Campaigns auth={auth} onLogout={onLogout} onGo={go} />}
         {view === "realtime" && <Realtime auth={auth} onLogout={onLogout} />}
         {view === "inbound" && <Inbound onLogout={onLogout} />}
@@ -68,8 +73,9 @@ function Shell({ auth, onLogout }) {
         {view === "agentstats" && <AgentStats onLogout={onLogout} />}
         {view === "users" && <Users auth={auth} onLogout={onLogout} />}
         {view === "owner" && auth.role === "owner" && <Owner onLogout={onLogout} />}
-        <div className="muted foot">VICIdial Client Panel · v0.8</div>
+        <div className="muted foot">VICIdial Client Panel · v0.9</div>
       </main>
+      </AuthCtx.Provider>
     </div>
   );
 }
@@ -107,7 +113,8 @@ export default function App() {
       </div>
     );
   }
+  if (auth) setTimeZones(auth.display_tz, auth.server_tz);
   return auth
     ? <Shell auth={auth} onLogout={onLogout} />
-    : <Login key={loginKey} onLogin={setAuth} />;
+    : <Login key={loginKey} onLogin={(r) => api("/api/me").then(setAuth).catch(() => setAuth(r))} />;
 }

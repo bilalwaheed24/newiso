@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api, apiForm } from "../api";
-import { ConfirmModal, ListSwitch, DownloadBtn, ChangeNote } from "../components/common";
+import { ConfirmModal, ListSwitch, DownloadBtn, ChangeNote, useApplyStatus, fmtTs } from "../components/common";
 
 // ---- B2: edit one lead (name, phone, status) ----
 export function LeadEdit({ lead, onSaved, onCancel, onLogout }) {
@@ -126,7 +126,7 @@ export function LeadSearch({ onLogout }) {
                           </tr></thead><tbody>
                             {history[r.lead_id].map((h, i) => (
                               <tr key={i}>
-                                <td>{h.call_date}</td>
+                                <td>{fmtTs(h.call_date)}</td>
                                 <td><span className={`badge ${h.src === "IN" ? "on" : "off"}`}>{h.src}</span></td>
                                 <td className="muted">{h.campaign_id}</td>
                                 <td>{h.status} <span className="muted">{h.status_name}</span></td>
@@ -247,6 +247,18 @@ export function Leads({ onLogout, auth }) {
   const [lists, setLists] = useState(null);
   const [askReset, setAskReset] = useState(null);
   const [askArch, setAskArch] = useState(null);
+  const [verify, applyNode] = useApplyStatus();
+  const isOwner = auth && auth.role === "owner";
+  const [camps, setCamps] = useState([]);
+  const [askMove, setAskMove] = useState(null);   // {l, campaign_id}
+  useEffect(() => { if (isOwner) api("/api/campaigns").then(setCamps).catch(() => {}); }, [isOwner]);
+  const doMove = async () => {
+    const { l, campaign_id } = askMove; setAskMove(null); setErr(""); setResetMsg("");
+    try {
+      await api(`/api/owner/lists/${l.list_id}/campaign`, { method: "POST", body: { campaign_id } });
+      setResetMsg(`List ${l.list_id} now belongs to campaign ${campaign_id} (still off).`); loadLists();
+    } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
+  };
   const copyList = async (l) => {
     const name = window.prompt(`Name for the copy of ${l.list_name}:`, `${l.list_name} copy`.slice(0, 30));
     if (!name) return;
@@ -326,11 +338,16 @@ export function Leads({ onLogout, auth }) {
       <h1 className="page-title">Leads</h1>
       <ChangeNote />
       {resetMsg && <div className="ok-msg">{resetMsg}</div>}
+      {applyNode}
+      {askMove && <ConfirmModal title={`Move list ${askMove.l.list_id} to campaign ${askMove.campaign_id}?`}
+        message="The list and its leads then belong to that campaign (and its client). The list stays off until it is turned on."
+        confirmLabel="Move list" onCancel={() => setAskMove(null)} onConfirm={doMove} />}
       {askArch && <ConfirmModal title={`Archive list "${askArch.list_name}"?`}
-        message="The list is turned off and hidden. Its leads are kept and stay in your reports. Only your account manager can bring it back."
+        message={isOwner ? "The list is turned off and hidden from the client. Its leads are kept. You can restore it in Owner area → Archived."
+          : "The list is turned off and hidden. Its leads are kept and stay in your reports. Only your account manager can bring it back."}
         confirmLabel="Archive" onCancel={() => setAskArch(null)} onConfirm={() => { const l = askArch; setAskArch(null); doArchive(l); }} />}
       {askReset && <ConfirmModal title={`Call every lead in "${askReset.list_name}" again?`}
-        message="All leads in this list become ready to be called again, also the ones already called today. You can do this once a day per list."
+        message="Every lead in this list can be called again, also the ones already called today. Lead outcomes (status) stay as they are; only the 'called since last reset' mark is cleared, so the hopper picks them up again. You can do this once a day per list."
         confirmLabel="Reset list" onCancel={() => setAskReset(null)}
         onConfirm={() => { const l = askReset; setAskReset(null); doReset(l); }} />}
 
@@ -339,7 +356,7 @@ export function Leads({ onLogout, auth }) {
           <h2 className="sub">Your lists</h2>
           <DownloadBtn filename="lists.csv" rows={lists || []}
             columns={[{ key: "list_id", label: "List ID" }, { key: "list_name", label: "List name" },
-              { key: "campaign_id", label: "Campaign" }, { key: "active", label: "Active" },
+              { key: "campaign_id", label: "Campaign" }, { key: "active", label: "On (Y/N)" },
               { key: "total_leads", label: "Total" }, { key: "new_leads", label: "New" },
               { key: "last_call_date", label: "Last call" }]} />
         </div>
@@ -354,17 +371,28 @@ export function Leads({ onLogout, auth }) {
                 {lists.map((l) => (
                   <tr key={l.list_id}>
                     <td>{l.list_id} · {l.list_name}
-                      {l.warning && !l.campaign_missing && <span className="warn" title={l.warning}> ⚠</span>}</td>
+                      {l.warning && !l.campaign_missing && <div className="muted hint" title="The hopper is the queue of leads ready to dial for this campaign.">ⓘ {l.warning}</div>}</td>
                     <td className={l.campaign_missing ? "warn" : "muted"}>
                       {l.campaign_missing
-                        ? <span title={l.warning}>⚠ {l.campaign_id} (missing)</span>
+                        ? <span title={`Campaign ${l.campaign_id} does not exist any more, so nobody can dial this list and clients never see it. Move it to a real campaign or archive it.`}>⚠ {l.campaign_id} (campaign missing)</span>
                         : <span>{l.campaign_name} ({l.campaign_id})</span>}</td>
-                    <td><ListSwitch list={l} onLogout={onLogout} onError={setErr}
+                    <td><ListSwitch list={l} onLogout={onLogout} onError={setErr} onVerify={verify}
                       onChanged={(id, next) => setLists((ls) => ls.map((x) => (x.list_id === id ? { ...x, active: next } : x)))} /></td>
                     <td className="num">{l.total_leads}</td>
                     <td className="num">{l.new_leads}</td>
-                    <td className="muted">{l.last_call_date || "—"}</td>
-                    <td><button className="btn-ghost" onClick={() => setAskReset(l)} title="Make every lead in this list callable again">Reset</button><button className="btn-ghost" onClick={() => copyList(l)} title="New list with the same settings, without leads">Copy</button><button className="btn-ghost" onClick={() => setAskArch(l)}>Archive</button></td>
+                    <td className="muted">{l.last_call_date ? fmtTs(l.last_call_date) : "—"}</td>
+                    <td className="actions">
+                      <button type="button" className="btn-ghost" onClick={() => setAskReset(l)} title="Make every lead in this list callable again">Reset</button>
+                      <button type="button" className="btn-ghost" onClick={() => copyList(l)} title="New list with the same settings, without leads">Copy</button>
+                      <button type="button" className="btn-ghost" onClick={() => setAskArch(l)} title="Turn off and hide this list (leads are kept)">Archive</button>
+                      {isOwner && l.campaign_missing && (
+                        <select aria-label={`Move list ${l.list_id} to a campaign`} value="" disabled={l.active === "Y"}
+                          title={l.active === "Y" ? "Turn the list off first" : "Move this list to a real campaign"}
+                          onChange={(e) => e.target.value && setAskMove({ l, campaign_id: e.target.value })}>
+                          <option value="">Move to…</option>
+                          {camps.map((c) => <option key={c.campaign_id} value={c.campaign_id}>{c.campaign_name} ({c.campaign_id})</option>)}
+                        </select>)}
+                    </td>
                   </tr>
                 ))}
                 {lists.length === 0 && <tr><td colSpan={7} className="muted">No lists yet. Create one with New list below, then upload a CSV.</td></tr>}
@@ -396,7 +424,7 @@ export function Leads({ onLogout, auth }) {
           <div className="list-stats">
             <span><b>{selected.total_leads}</b> leads</span>
             <span><b>{selected.new_leads}</b> new</span>
-            <span>list {selected.active === "Y" ? "active" : "inactive"}</span>
+            <span>list {selected.active === "Y" ? "on" : "off"}</span>
             <span>hopper <b>{selected.hopper_count}</b></span>
             {selected.warning && <div className="warn">⚠ {selected.warning}</div>}
           </div>

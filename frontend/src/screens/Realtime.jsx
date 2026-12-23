@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api } from "../api";
-import { fmtDuration, fmtMMSS } from "../components/common";
+import { fmtDuration, fmtMMSS, fmtTs, tzShort, useAuth } from "../components/common";
 
 export const RT_COUNTERS = [
   ["logged_in", "logged in"], ["ready", "ready"], ["on_call", "on call"],
@@ -9,6 +9,7 @@ export const RT_COUNTERS = [
 ];
 
 export function Realtime({ auth, onLogout }) {
+  const onGo = useAuth().go;
   const LS_KEY = `rt_filters_${auth.user}`;
   const isOwner = auth.role === "owner";
   const [data, setData] = useState(null);
@@ -85,7 +86,7 @@ export function Realtime({ auth, onLogout }) {
       <div className="row-between">
         <h1 className="page-title">Real-time</h1>
         <div className="muted rt-head">
-          {data && <>updated {ago}s ago · {data.tz}</>}
+          {data && <>updated {ago}s ago · times in {data.tz} ({tzShort(data.tz)})</>}
           <button className="btn-ghost" onClick={load}>Refresh now</button>
           <button className="btn-ghost" onClick={() => setPaused((p) => !p)}>{paused ? "Resume" : "Pause"}</button>
         </div>
@@ -95,7 +96,8 @@ export function Realtime({ auth, onLogout }) {
       {data && data.alerts && data.alerts.length > 0 && (
         <div className="rt-alerts">
           {data.alerts.map((a, i) => (
-            <div key={i} className={`rt-alert ${a.level}`}>⚠ {a.text}</div>
+            <div key={i} className={`rt-alert ${a.level}`}>⚠ {a.text}
+              {a.fix && <div className="hint">How to fix: {a.fix} {a.go && onGo && <button className="btn-link" onClick={() => onGo(a.go)}>Open {a.go_label}</button>}</div>}</div>
           ))}
         </div>
       )}
@@ -262,7 +264,7 @@ export function Realtime({ auth, onLogout }) {
                   <div><div className="big">{fmtDuration(agentDetail.pause_sec)}</div><div className="muted">pause time</div></div>
                 </div>
                 <div className="muted" style={{ marginTop: 8 }}>
-                  Campaign {agentDetail.campaign_id || "—"} · logged in {agentDetail.login_time || "—"}
+                  Campaign {agentDetail.campaign_id || "—"} · logged in {agentDetail.login_time ? fmtTs(agentDetail.login_time) : "—"}
                 </div>
                 <h2 className="sub" style={{ marginTop: 12 }}>Pause reasons today</h2>
                 {(!agentDetail.pause_reasons || agentDetail.pause_reasons.length === 0)

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api } from "../api";
-import { ConfirmModal, Switch, ListSwitch, ChangeNote } from "../components/common";
+import { ConfirmModal, Switch, ListSwitch, ChangeNote, useApplyStatus, Missing, fmtTs, useIsOwner, restoreNote } from "../components/common";
 
 // ---- B2: campaign card (last call, calls today, 7-day chart, lists) ----
 function CallingHours({ campaignId, onLogout }) {
@@ -77,6 +77,7 @@ function RedialRules({ campaignId, onLogout }) {
 }
 
 function CampaignSettings({ campaignId, onLogout }) {
+  const isOwner = useIsOwner();
   const [pg, setPg] = useState(null);
   const [askArch, setAskArch] = useState(false);
   const [form, setForm] = useState(null);
@@ -158,7 +159,7 @@ function CampaignSettings({ campaignId, onLogout }) {
       <button className="btn-ghost" disabled={busy} onClick={copy} title="New campaign with the same settings, without lists or leads">Copy this campaign</button>
       {pg.can_edit && <button className="btn-ghost" disabled={busy} onClick={() => setAskArch(true)}>Archive campaign</button>}
       {askArch && <ConfirmModal title={`Archive ${pg.campaign_name}?`}
-        message="The campaign is turned off and hidden. Its calls stay in your reports. Only your account manager can bring it back."
+        message={`The campaign is turned off and hidden. Its calls stay in the reports. ${restoreNote(isOwner)}`}
         confirmLabel="Archive" onCancel={() => setAskArch(false)} onConfirm={() => { setAskArch(false); archive(); }} />}
       <h3 className="sub" style={{ marginTop: 14 }}>Agents today</h3>
       {pg.agents_today.length === 0 ? <div className="muted">No agent has worked on this campaign today.</div> : (
@@ -193,7 +194,7 @@ function CampaignSummary({ campaignId, onLogout }) {
       <button className="btn-ghost" onClick={loadHist}>{showHist ? "Hide change history" : "Show change history"}</button>
       {showHist && (!hist ? <div className="muted">Loading…</div> : hist.length === 0 ? <div className="muted">No changes made in the panel yet.</div> : (
         <table className="mini"><thead><tr><th>When</th><th>Who</th><th>What</th><th>Before</th><th>After</th></tr></thead>
-          <tbody>{hist.map((h, i) => <tr key={i}><td className="muted">{h.changed_at}</td><td>{h.panel_user}</td><td>{h.area} {h.action} {h.target !== campaignId ? h.target : ""}</td><td className="muted">{h.old_value || "—"}</td><td>{h.new_value || "—"}</td></tr>)}</tbody>
+          <tbody>{hist.map((h, i) => <tr key={i}><td className="muted">{fmtTs(h.changed_at)}</td><td>{h.panel_user}</td><td>{h.area} {h.action} {h.target !== campaignId ? h.target : ""}</td><td className="muted">{h.old_value || "—"}</td><td>{h.new_value || "—"}</td></tr>)}</tbody>
         </table>))}
     </div>
   );
@@ -217,7 +218,7 @@ export function CampaignCard({ campaignId, onLogout }) {
     <div className="camp-card" ref={cardRef}>
       <CampaignSettings campaignId={campaignId} onLogout={onLogout} />
       <div className="camp-stats">
-        <div><div className="muted">Last call</div><b>{card.last_call || "No calls yet"}</b></div>
+        <div><div className="muted">Last call</div><b>{card.last_call ? fmtTs(card.last_call) : "No calls yet"}</b></div>
         <div><div className="muted">Calls today</div><b>{card.calls_today}</b></div>
         <div>
           <div className="muted">Calls in the last 7 days</div>
@@ -270,7 +271,9 @@ function NewCampaign({ onLogout, onCreated, isOwner }) {
       .catch((e) => { if (e.status === 401) onLogout(); });
   }, [onLogout]);
   if (!tpls) return null;
-  if (tpls.length === 0) return <div className="card" style={{ marginTop: 14 }}><h2 className="sub">New campaign</h2><div className="muted">No campaign templates are available for your account yet. Ask your account manager.</div></div>;
+  if (tpls.length === 0) return <div className="card" style={{ marginTop: 14 }}><h2 className="sub">New campaign</h2>
+    <Missing client="No campaign template is allowed for your account yet, so you cannot start a new campaign. Ask your account manager to allow a template for you."
+      owner="There are no campaign templates yet. Save one from a campaign (Owner area → Campaign templates), then tick it under the client's Templates." /></div>;
   const create = async () => {
     setBusy(true); setErr(""); setMsg("");
     try {
@@ -344,12 +347,19 @@ export function Campaigns({ auth, onLogout, onGo }) {
   }, [onLogout]);
   useEffect(() => { load(); }, [load]);
 
+  const [verify, applyNode] = useApplyStatus();
   const applyToggle = async (c, next) => {
     setSavingId(c.campaign_id); setErr("");
     try {
       await api(`/api/campaigns/${encodeURIComponent(c.campaign_id)}/toggle`,
         { method: "POST", body: { active: next } });
       setRows((rs) => rs.map((r) => r.campaign_id === c.campaign_id ? { ...r, active: next } : r));
+      await verify(`Campaign ${c.campaign_id} ${next === "Y" ? "on" : "off"}`, "campaign_active", c.campaign_id, next);
+      if (next === "Y") {
+        // the hopper loads within about a minute when a list is on; show it filling
+        verify(`Hopper for ${c.campaign_id}`, "hopper", c.campaign_id, (v) => Number(v) > 0, { tries: 30, every: 3000 })
+          .then((ok) => { if (!ok) setErr(`Campaign ${c.campaign_id} is on, but no leads came into the hopper within 90 seconds. Turn a list with new leads on (Leads screen).`); load(); });
+      }
     } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
     finally { setSavingId(null); }
   };
@@ -380,13 +390,15 @@ export function Campaigns({ auth, onLogout, onGo }) {
     <div>
       <h1 className="page-title">Campaigns</h1>
       <ChangeNote />
+      {applyNode}
       <GettingStarted onLogout={onLogout} onGo={onGo} />
       <div className="card">
         {rows === null && <div className="muted">Loading…</div>}
         {err && <div className="error">{err}</div>}
-        {rows && rows.length === 0 && <div className="muted">No campaigns yet. Ask your account manager to set one up for you.</div>}
+        {rows && rows.length === 0 && <Missing client="No campaign is assigned to your account yet. Ask your account manager to give you a campaign (or allow a template so you can start one below)."
+          owner="No campaigns exist yet. Create one in VICIdial admin, or from a template below, then assign it to a client in Owner area → Clients." />}
         {rows && rows.length > 0 && (
-          <label className="check-row"><input type="checkbox" checked={onlyActive} onChange={(e) => setOnlyActive(e.target.checked)} /> Show only active campaigns</label>
+          <label className="check-row"><input type="checkbox" checked={onlyActive} onChange={(e) => setOnlyActive(e.target.checked)} /> Show only campaigns that are on</label>
         )}
         {rows && rows.length > 0 && (
           <div className="table-scroll">
@@ -403,12 +415,15 @@ export function Campaigns({ auth, onLogout, onGo }) {
                   <td>{c.campaign_name} {c.locked && <span title="Locked by owner">🔒</span>}</td>
                   <td className="muted">{c.campaign_id}</td>
                   <td><span className={`badge ${c.active === "Y" ? "on" : "off"}`}>
-                    {c.active === "Y" ? "Active" : "Inactive"}</span></td>
+                    {c.active === "Y" ? "On" : "Off"}</span></td>
                   <td className="num">{c.hopper_count}</td>
                   <td className="num">
                     {dialEditable(c)
-                      ? <button className="btn-ghost link" disabled={savingId === c.campaign_id} onClick={() => changeDial(c)}>{c.auto_dial_level} ✎</button>
-                      : <span>{c.auto_dial_level}</span>}
+                      ? <button className="btn-ghost" disabled={savingId === c.campaign_id} onClick={() => changeDial(c)}
+                          title={`Change the dial level (allowed ${isOwner ? "1–10" : `${c.dial_min}–${c.dial_max}`})`}>
+                          {c.auto_dial_level} · change</button>
+                      : <span title={c.locked ? "Locked by the owner" : "The owner has not set a dial-level range for you"}>{c.auto_dial_level}</span>}
+                    <div className="muted hint">{isOwner ? "range 1–10" : (c.dial_min != null && c.dial_max != null ? `range ${c.dial_min}–${c.dial_max}` : "fixed")}</div>
                   </td>
                   <td style={{ textAlign: "right" }}>
                     <Switch on={c.active === "Y"} busy={savingId === c.campaign_id}

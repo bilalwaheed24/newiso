@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api, apiForm } from "../api";
-import { ConfirmModal, DownloadBtn, ChangeNote } from "../components/common";
+import { ConfirmModal, DownloadBtn, ChangeNote, useApplyStatus } from "../components/common";
 
 export function Dnc({ auth, onLogout }) {
   const isOwner = auth.role === "owner";
@@ -35,6 +35,7 @@ export function Dnc({ auth, onLogout }) {
   }, [scope, campaignId, q, onLogout]);
   useEffect(() => { load(); /* eslint-disable-next-line */ }, [scope, campaignId]);
 
+  const [verify, applyNode] = useApplyStatus();
   const act = async (fn) => {
     setBusy(true); setErr(""); setMsg("");
     try { await fn(); await load(); }
@@ -45,6 +46,7 @@ export function Dnc({ auth, onLogout }) {
   const doAdd = () => act(async () => {
     await api("/api/dnc", { method: "POST", body: { scope, campaign_id: campaignId, phone } });
     setMsg(`Added ${phone} to the Do Not Call list.`); setPhone("");
+    if (scope !== "global") verify(`DNC add ${phone}`, "dnc", campaignId, "1", { extra: phone });
   });
   const add = () => {
     if (!phone.trim()) { setErr("Enter a phone number."); return; }
@@ -53,6 +55,7 @@ export function Dnc({ auth, onLogout }) {
   const remove = (p) => act(async () => {
     await api("/api/dnc/remove", { method: "POST", body: { scope, campaign_id: campaignId, phone: p } });
     setMsg(`Removed ${p} from DNC.`);
+    if (scope !== "global") verify(`DNC remove ${p}`, "dnc", campaignId, "0", { extra: p });
   });
   const upload = () => act(async () => {
     if (!file) throw new Error("Choose a CSV file first.");
@@ -64,6 +67,7 @@ export function Dnc({ auth, onLogout }) {
 
   return (
     <div>
+      {applyNode}
       {askDnc && <ConfirmModal title="Add to Do Not Call?"
         message={`${phone} will not be called again${scope === "global" ? " on any campaign" : " on this campaign"}. You can remove it later.`}
         confirmLabel="Add to Do Not Call" onCancel={() => setAskDnc(false)}

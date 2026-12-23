@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api } from "../api";
-import { DownloadBtn } from "../components/common";
+import { DownloadBtn, fmtTs } from "../components/common";
 
 export function Recordings({ leadId, onLogout }) {
   const [recs, setRecs] = useState(null);
@@ -15,7 +15,7 @@ export function Recordings({ leadId, onLogout }) {
     <div className="recs">
       {recs.map((r) => (
         <div className="rec" key={r.recording_id}>
-          <div className="muted">{r.start_time} · {r.length_in_sec}s · {r.filename}</div>
+          <div className="muted">{fmtTs(r.start_time)} · {r.length_in_sec}s · {r.filename}</div>
           {r.available ? (
             <div className="rec-play">
               <audio controls preload="none" src={`/api/recording/${r.recording_id}`} />
@@ -102,7 +102,7 @@ export function Calls({ onLogout }) {
               {data && data.rows.map((r, i) => (
                 <React.Fragment key={r.uniqueid + "_" + i}>
                   <tr>
-                    <td>{r.call_date}</td>
+                    <td>{fmtTs(r.call_date)}</td>
                     <td><span className={`badge ${r.src === "IN" ? "on" : "off"}`}>{r.src}</span></td>
                     <td>{r.phone_number}</td><td>{r.user}</td>
                     <td className="muted">{r.campaign_id}</td>

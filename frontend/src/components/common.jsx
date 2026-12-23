@@ -35,7 +35,7 @@ export function Switch({ on, disabled, busy, onChange, label }) {
 }
 
 // ---- B2: list on/off switch (asks before turning a list off) ----
-export function ListSwitch({ list, onChanged, onLogout, onError }) {
+export function ListSwitch({ list, onChanged, onLogout, onError, onVerify }) {
   const [busy, setBusy] = useState(false);
   const [ask, setAsk] = useState(false);
   const apply = async (next) => {
@@ -43,6 +43,7 @@ export function ListSwitch({ list, onChanged, onLogout, onError }) {
     try {
       await api(`/api/lists/${list.list_id}/active`, { method: "POST", body: { active: next } });
       onChanged && onChanged(list.list_id, next);
+      onVerify && onVerify(`List ${list.list_id} ${next === "Y" ? "on" : "off"}`, "list_active", list.list_id, next);
     } catch (e) { if (e.status === 401) return onLogout(); onError && onError(e.message); }
     finally { setBusy(false); }
   };
@@ -101,5 +102,88 @@ export function DownloadBtn({ filename, columns, rows, disabled }) {
 }
 
 export function ChangeNote() {
-  return <div className="muted change-note">ℹ Changes apply within 30 seconds.</div>;
+  return <div className="muted change-note">ℹ After each change the panel reads the value back from the dialer and says "applied in VICIdial" when it is there (usually at once; agents and bots pick it up within 30 seconds).</div>;
+}
+
+// ---- signed-in user, shared with every screen (role decides owner vs client wording) ----
+export const AuthCtx = React.createContext(null);
+export function useAuth() { return React.useContext(AuthCtx) || {}; }
+export function useIsOwner() { return useAuth().role === "owner"; }
+// who can bring back an archived item, worded for the reader
+export function restoreNote(isOwner, where) {
+  return isOwner ? `You can restore it in Owner area → Archived${where ? " (" + where + ")" : ""}.` : "Only your account manager can bring it back.";
+}
+
+// ---- B7: time zones. VICIdial stores server-local wall time without a zone. ----
+const TZ = { display: "UTC", server: "UTC" };
+export function setTimeZones(display, server) { TZ.display = display || server || "UTC"; TZ.server = server || "UTC"; }
+export function displayTz() { return TZ.display; }
+function zoneOffsetMin(utcMs, zone) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric",
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    .formatToParts(new Date(utcMs)).filter((x) => x.type !== "literal").map((x) => [x.type, x.value]));
+  return (Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - utcMs) / 60000;
+}
+export function tzShort(zone = TZ.display, when = new Date()) {
+  try { return new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "short" }).formatToParts(when).find((x) => x.type === "timeZoneName").value; }
+  catch { return zone; }
+}
+// "2026-12-23 08:31:02" (server time) or an ISO string with offset -> "2026-12-23 08:31 PKT" in the display zone
+export function fmtTs(s, { seconds = false, dateOnly = false } = {}) {
+  if (!s) return "—";
+  let ms;
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(s).trim());
+  if (m) {
+    const guess = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+    ms = guess - zoneOffsetMin(guess, TZ.server) * 60000;
+    ms = guess - zoneOffsetMin(ms, TZ.server) * 60000;   // second pass for DST edges
+  } else {
+    ms = Date.parse(s);
+    if (Number.isNaN(ms)) return String(s);
+  }
+  try {
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: TZ.display, hourCycle: "h23", year: "numeric",
+      month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" })
+      .formatToParts(new Date(ms)).filter((x) => x.type !== "literal").map((x) => [x.type, x.value]));
+    const d = `${p.year}-${p.month}-${p.day}`;
+    if (dateOnly) return d;
+    return `${d} ${p.hour}:${p.minute}${seconds ? ":" + p.second : ""} ${tzShort(TZ.display, new Date(ms))}`;
+  } catch { return String(s); }
+}
+
+// ---- B5: after a change, read the value back from VICIdial until it matches ----
+export async function verifyApplied(kind, item, expect, { extra = "", tries = 15, every = 2000 } = {}) {
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await api(`/api/verify?kind=${encodeURIComponent(kind)}&item=${encodeURIComponent(item)}&extra=${encodeURIComponent(extra)}`);
+      last = r.value;
+      if (typeof expect === "function" ? expect(last) : String(last) === String(expect)) return { ok: true, value: last };
+    } catch (e) { if (e.status === 401 || e.status === 403) return { ok: false, value: null, error: e.message }; }
+    await new Promise((res) => setTimeout(res, every));
+  }
+  return { ok: false, value: last };
+}
+// shows "Checking the dialer…" / "Applied in VICIdial" / an error, for one change at a time
+export function useApplyStatus() {
+  const [st, setSt] = useState(null);   // {state: "pending"|"ok"|"fail", text}
+  const owner = useIsOwner();
+  const run = React.useCallback(async (label, kind, item, expect, opts) => {
+    setSt({ state: "pending", text: `${label}: saved, checking that the dialer has it…` });
+    const r = await verifyApplied(kind, item, expect, opts);
+    setSt(r.ok ? { state: "ok", text: `${label}: applied in VICIdial.` }
+      : { state: "fail", text: `${label}: the dialer still shows "${r.value ?? "?"}". ${r.error || (owner ? "Refresh the page; if it stays wrong, check the item in VICIdial admin and the change log." : "Refresh the page; if it stays wrong, tell your account manager.")}` });
+    return r.ok;
+  }, []);
+  const node = st ? <div className={st.state === "fail" ? "error" : st.state === "ok" ? "ok-msg" : "pending-msg"} role="status">{st.text}</div> : null;
+  return [run, node, setSt];
+}
+
+// D3: an empty state that says exactly what is missing. Owner: a link to the place that fixes it.
+export function Missing({ client, owner, to = "owner", where }) {
+  const a = useAuth();
+  if (a.role === "owner") {
+    return <div className="muted">{owner} {a.go && <button className="btn-link" onClick={() => a.go(to)}>Fix it in {where || "Owner area"} →</button>}</div>;
+  }
+  return <div className="muted">{client}</div>;
 }

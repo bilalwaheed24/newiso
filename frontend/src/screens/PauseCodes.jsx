@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api } from "../api";
-import { ConfirmModal, ChangeNote } from "../components/common";
+import { ConfirmModal, ChangeNote, Missing, useIsOwner } from "../components/common";
 
 const PAID = [
   { v: "NO", label: "Not paid" },
@@ -10,6 +10,7 @@ const PAID = [
 const paidLabel = (v) => (PAID.find((p) => p.v === v) || { label: v }).label;
 
 export function PauseCodes({ onLogout }) {
+  const isOwner = useIsOwner();
   const [camps, setCamps] = useState([]);
   const [campaign, setCampaign] = useState("");
   const [rows, setRows] = useState(null);
@@ -50,7 +51,7 @@ export function PauseCodes({ onLogout }) {
   }, "Pause reason saved.");
   const remove = (r) => setAsk({
     title: `Archive "${r.pause_code_name}"?`,
-    message: "Agents will no longer see this reason when they pause. Past pauses keep their reason in reports. Your account manager can bring it back.",
+    message: "Agents will no longer see this reason when they pause. Past pauses keep their reason in reports." + (isOwner ? " You can add it again with the same code later." : " Your account manager can bring it back."),
     run: () => act(() => api(`/api/pause-codes/${encodeURIComponent(campaign)}/${encodeURIComponent(r.pause_code)}`, { method: "DELETE" }), "Pause reason archived."),
   });
 

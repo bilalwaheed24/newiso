@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { api } from "../api";
-import { ConfirmModal, ChangeNote } from "../components/common";
+import { ConfirmModal, ChangeNote, Missing, useIsOwner } from "../components/common";
 
 const SAMPLE = { first_name: "Sara", last_name: "Khan", phone_number: "5550100001", alt_phone: "", address1: "12 Main St",
   city: "Lahore", state: "PB", postal_code: "54000", email: "sara@example.com", vendor_lead_code: "V-1001",
@@ -8,6 +8,7 @@ const SAMPLE = { first_name: "Sara", last_name: "Khan", phone_number: "555010000
 const preview = (t) => (t || "").replace(/--A--([a-z_0-9]+)--B--/g, (m, f) => SAMPLE[f] ?? `[${f}]`);
 
 export function Scripts({ onLogout }) {
+  const isOwner = useIsOwner();
   const [data, setData] = useState(null);
   const [camps, setCamps] = useState([]);
   const [sel, setSel] = useState(null);
@@ -55,7 +56,7 @@ export function Scripts({ onLogout }) {
       (r) => `Copy ${r.script_id} created${r.assigned_to ? ` and used on ${r.assigned_to}` : ""}.`);
   };
   const assign = (cid) => act(() => api(`/api/campaigns/${encodeURIComponent(cid)}/script`, { method: "POST", body: { script_id: sel.script_id } }), `Campaign ${cid} now uses this script.`);
-  const archive = () => setAsk({ title: `Archive script "${sel.script_name}"?`, message: "Agents stop seeing it. Your account manager can bring it back.",
+  const archive = () => setAsk({ title: `Archive script "${sel.script_name}"?`, message: isOwner ? "Agents stop seeing it. The script text is kept in VICIdial (inactive)." : "Agents stop seeing it. Your account manager can bring it back.",
     run: () => act(async () => { await api("/api/archive", { method: "POST", body: { kind: "script", item_id: sel.script_id } }); setSel(null); }, "Script archived.") });
 
   return (
@@ -66,7 +67,8 @@ export function Scripts({ onLogout }) {
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
       <div className="card">
-        {!data ? <div className="muted">Loading…</div> : data.scripts.length === 0 ? <div className="muted">No scripts yet. Ask your account manager for a first script, then copy and edit it here.</div> : (
+        {!data ? <div className="muted">Loading…</div> : data.scripts.length === 0 ? <Missing client="No scripts yet. Ask your account manager for a first script, then copy and edit it here."
+          owner="No scripts exist yet. Write one in VICIdial admin → Scripts, or give a client a copy with Owner area → Clients → Starter content." /> : (
           <div className="table-scroll"><table className="mini">
             <thead><tr><th>Script</th><th>Used by</th><th></th></tr></thead>
             <tbody>{data.scripts.map((s) => (

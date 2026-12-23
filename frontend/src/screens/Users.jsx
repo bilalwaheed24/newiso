@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { api } from "../api";
-import { ConfirmModal, DownloadBtn, ChangeNote } from "../components/common";
+import { ConfirmModal, DownloadBtn, ChangeNote, useApplyStatus, fmtTs } from "../components/common";
 
 export function Users({ auth, onLogout }) {
   const isOwner = auth.role === "owner";
@@ -22,6 +22,7 @@ export function Users({ auth, onLogout }) {
   }, [onLogout, isOwner]);
   useEffect(() => { load(); }, [load]);
 
+  const [verify, applyNode] = useApplyStatus();
   const act = async (fn) => {
     setBusy(true); setErr(""); setMsg("");
     try { await fn(); await load(); }
@@ -44,7 +45,8 @@ export function Users({ auth, onLogout }) {
   });
   const doToggle = (u) => act(async () => {
     await api(`/api/users/${encodeURIComponent(u.user)}/${u.active === "Y" ? "disable" : "enable"}`, { method: "POST" });
-    setMsg(u.active === "Y" ? `${u.user} is disabled.` : `${u.user} is enabled again.`);
+    const next = u.active === "Y" ? "N" : "Y";
+    await verify(next === "N" ? `${u.user} disabled` : `${u.user} enabled again`, "user_active", u.user, next);
   });
   const toggleActive = (u) => {
     if (u.active !== "Y") return doToggle(u);
@@ -90,6 +92,7 @@ export function Users({ auth, onLogout }) {
         onCancel={() => setAsk(null)} onConfirm={() => { const a = ask; setAsk(null); a.run(); }} />}
       {err && <div className="error">{err}</div>}
       {msg && <div className="ok-msg">{msg}</div>}
+      {applyNode}
 
       <div className="card">
         <h2 className="sub">Add agent</h2>
@@ -133,8 +136,8 @@ export function Users({ auth, onLogout }) {
                   <td className="muted">{u.mobile_number || "—"}</td>
                   <td className="num">{u.user_level}</td>
                   <td className="muted">{u.user_group}</td>
-                  <td className="muted">{u.last_login ? <span title={u.last_ip ? `from ${u.last_ip}` : ""}>{u.last_login}</span> : "—"}</td>
-                  <td><span className={`badge ${u.active === "Y" ? "on" : "off"}`}>{u.active === "Y" ? "active" : "disabled"}</span></td>
+                  <td className="muted">{u.last_login ? <span title={u.last_ip ? `from ${u.last_ip}` : ""}>{fmtTs(u.last_login)}</span> : "—"}</td>
+                  <td><span className={`badge ${u.active === "Y" ? "on" : "off"}`}>{u.active === "Y" ? "on" : "off"}</span></td>
                   <td className="actions">
                     {u.user === auth.user ? <span className="muted">This is you</span> : (<>
                     <button className="btn-ghost" disabled={busy} onClick={() => toggleActive(u)}>{u.active === "Y" ? "Disable" : "Enable"}</button>
