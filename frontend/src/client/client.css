@@ -327,3 +327,5 @@
 }
 .cp-vr-opts .go { min-width: 190px; }
 .cp-vr-opts .arch { white-space: nowrap; }
+.cp-vr-item.off button { color: #6B7280; text-decoration-color: #D1D5DB; }
+.cp-vr-item .na { font-size: 11px; color: #6B7280; background: #F3F4F6; border-radius: 6px; padding: 1px 6px; white-space: nowrap; }

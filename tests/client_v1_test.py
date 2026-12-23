@@ -86,7 +86,15 @@ try:
     st, hz, _ = c.req("GET", "/api/campaigns/ZZTEST/changes")
     bad = [h["text"] for h in hz if "None" in h["text"] or "→ " in h["text"] and h["text"].endswith("→ ")] if st == 200 else ["error"]
     check("Campaign", "other client", "History: plain sentences, no 'None'", st == 200 and not bad, bad[:3])
-    st, ov, _ = d.req("GET", "/api/campaigns/SOLAR/overview"); check("Campaign", "demo client", "status card 'since' shows the last start", ov.get("since", {}).get("by") == "zz_demo", ov.get("since"))
+    for who_s, sess, cid in (("demo client", d, "SOLAR"), ("other client", c, "ZZTEST")):
+        st, ov, _ = sess.req("GET", f"/api/campaigns/{cid}/overview")
+        st2, hh, _ = sess.req("GET", f"/api/campaigns/{cid}/changes")
+        top = next((h for h in hh if h["what"] in ("started dialing", "stopped dialing")), None) if st2 == 200 else None
+        sv = ov.get("since")
+        same = (sv is None and top is None) or (sv and top and sv["at"] == top["at"] and sv["by"] == top["who"]
+                                                  and (sv["value"] == "Y") == (top["what"] == "started dialing"))
+        check("Campaign", who_s, f"{cid} header 'Started/Stopped … by' comes from the same entries as History (no test entries)", st == 200 and same, (sv, top))
+    st, me, _ = c.req("GET", "/api/me"); check("Time zone", "other client", "ZZCLIENT shows times in Asia/Karachi (PKT)", me.get("display_tz") == "Asia/Karachi", me.get("display_tz"))
     st, b, _ = d.req("POST", "/api/campaigns/SOLAR/dial-level", {"level": 5}); check("Settings", "demo client", "dial level outside the owner's range refused", st == 400, (st, detail(b)))
     old_lvl = sql("select auto_dial_level from vicidial_campaigns where campaign_id='SOLAR'")
     st, b, _ = d.req("POST", "/api/campaigns/SOLAR/dial-level", {"level": 1.5})
@@ -266,9 +274,26 @@ try:
     st, x, ct = d.req("GET", "/api/client-reports/vici/out?campaigns=SOLAR&format=csv&section=4")
     check("VICIdial reports", "demo client", "DOWNLOAD one section as CSV", st == 200 and "HANGUP REASON" in str(x) and "TOTALS" not in str(x), st)
     st, x, _ = d.req("GET", "/api/client-reports/vici/out?archived=Y")
-    check("VICIdial reports", "demo client", "archived data: says which table it needs", st == 200 and x.get("unavailable") and "archive" in x.get("note", ""), x.get("note"))
-    st, x, _ = d.req("GET", "/api/client-reports/vici/tc")
-    check("VICIdial reports", "demo client", "timeclock report says it needs read access", st == 200 and x.get("unavailable") and "vicidial_timeclock_log" in x["note"], x.get("note"))
+    check("VICIdial reports", "demo client", "archived data: plain message, no table names", st == 200 and x.get("unavailable")
+          and x.get("note") == "Archived data isn't available on your account yet. Ask your account manager.", x.get("note"))
+    plain = "This report isn't available on your account yet. Ask your account manager."
+    na = [r for g in vo.get("menu", []) for r in g["reports"] if r["unavailable"]]
+    check("VICIdial reports", "demo client", "reports that cannot run: same plain message, no table names", na and all(r["unavailable"] == plain for r in na)
+          and "vicidial_" not in json.dumps(vo["menu"]) and "grant" not in json.dumps(vo["menu"]).lower(), [r["id"] for r in na])
+    st, x, _ = d.req("GET", "/api/client-reports/vici/pcr"); check("VICIdial reports", "demo client", "a report that cannot run says the plain message", st == 200 and x.get("note") == plain, x.get("note"))
+    st, x, _ = o.req("GET", "/api/client-reports/vici/options")
+    check("VICIdial reports", "owner", "owner sees the technical reason", st == 200 and any("read-only grant" in (r["unavailable"] or "") for g in x["menu"] for r in g["reports"]), st)
+    for rid in ("did", "ivr", "fcl", "tc", "tcs", "tcd", "cb"):
+        st, x, _ = d.req("GET", f"/api/client-reports/vici/{rid}")
+        check("VICIdial reports", "demo client", f"{rid} runs now that the panel may read its table", st == 200 and not x.get("unavailable") and x.get("sections"), (st, x.get("note")))
+    day = sql("select curdate()")
+    want = int(sql(f"select count(*) from vicidial_did_log where call_date >= '{day} 00:00:00' and call_date <= '{day} 23:59:59' and extension='8555550142'") or 0)
+    st, x, _ = d.req("GET", "/api/client-reports/vici/did?dids=8555550142")
+    check("VICIdial reports", "demo client", "Inbound DID Report count = VICIdial's did_log (8555550142)", st == 200 and x["totals"].get("calls") == want, (x.get("totals"), want))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/did?dids=1234567890"); check("VICIdial reports", "demo client", "another number (DID) refused", st == 403, st)
+    for sub in ("DID%20Summary", "Agent%20DID"):
+        st, x, _ = d.req("GET", f"/api/client-reports/vici/did?sub={sub}"); check("VICIdial reports", "demo client", f"DID variant {sub.replace('%20', ' ')} runs", st == 200 and x.get("sections"), st)
+    st, x, _ = d.req("GET", "/api/client-reports/vici/in?sub=by%20DID&dids=8555550142"); check("VICIdial reports", "demo client", "Inbound Report by DID runs", st == 200 and x.get("sections"), st)
     st, b, _ = d.req("POST", "/api/client-reports/apd/email-daily", {"on": True, "email": "demo@example.com", "campaign": "SOLAR"})
     check("Email daily", "demo client", "a VICIdial-style report can be emailed daily", st == 200, (st, detail(b)))
     st, b, _ = d.req("POST", "/api/client-reports/wb/email-daily", {"on": True, "email": "demo@example.com"}); check("Email daily", "demo client", "live whiteboard cannot be emailed", st == 400, st)

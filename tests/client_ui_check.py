@@ -38,6 +38,7 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
         ok("mobile tabs use the design names", names == ["Home", "Campaigns", "Leads", "Users", "Remote", "Reports"], names)
     ok("owner/old items hidden", not any(x in " ".join(names) for x in ("Inbound", "DNC", "Scripts", "Pause", "Real-time", "Owner")))
     ok("times shown once", pg.locator("text=/Times in/").count() >= 1)
+    ok("sidebar shows the client's time zone (PKT)", pg.locator("text=/Times in PKT/").count() >= 1)
 
     def wide():
         return pg.evaluate("document.documentElement.scrollWidth - window.innerWidth")
@@ -220,8 +221,11 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
        and pg.locator(".cp-vr-opts select[multiple]").count() == 1)
     if mobile:
         pg.locator(".cp-vr-pick").click(); pg.wait_for_timeout(300)
-    pg.locator(".cp-vr-item button", has_text="User Timeclock Report").click(); pg.wait_for_timeout(800)
-    ok("Reports: a report the panel cannot read yet says why", "read access" in pg.inner_text(".cp-vr-pane"))
+    ok("Reports menu: reports that cannot run are greyed with 'not available'", pg.locator(".cp-vr-item.off .na", has_text="not available").count() >= 1)
+    pg.locator(".cp-vr-item.off button").first.click(); pg.wait_for_timeout(800)
+    txt = pg.inner_text(".cp-vr-pane")
+    ok("Reports: a report that cannot run says to ask the account manager (no table names)",
+       "isn't available on your account yet. Ask your account manager." in txt and "vicidial_" not in txt and "grant" not in txt.lower(), txt[:120])
     shot("reports")
     ctx.close()
 

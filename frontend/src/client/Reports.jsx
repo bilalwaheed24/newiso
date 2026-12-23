@@ -75,7 +75,7 @@ export function Reports({ campaign: camp0, report: rep0 }) {
       {g.reports.map((x) => {
         const on = x.id === r.id;
         return (
-          <div key={x.id} className={`cp-vr-item ${on ? "on" : ""}`}>
+          <div key={x.id} className={`cp-vr-item ${on ? "on" : ""} ${x.unavailable ? "off" : ""}`}>
             <button type="button" aria-current={on && !sel.sub ? "page" : undefined} className={on && !sel.sub ? "cur" : ""}
               onClick={() => open(x.id)}>{x.name}</button>
             {x.subs.map((v) => (
@@ -83,6 +83,7 @@ export function Reports({ campaign: camp0, report: rep0 }) {
                 <button type="button" className={`sub ${on && sel.sub === v ? "cur" : ""}`} aria-current={on && sel.sub === v ? "page" : undefined}
                   aria-label={`${x.name} - ${v}`} onClick={() => open(x.id, v)}>{v}</button></React.Fragment>
             ))}
+            {x.unavailable && <span className="na">not available</span>}
           </div>
         );
       })}

@@ -298,7 +298,7 @@ def _last_toggle(campaign_id):
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT changed_at, panel_user, new_value FROM change_log WHERE area='campaigns' AND action='toggle' "
-                        "AND target=%s ORDER BY id DESC LIMIT 1", (campaign_id,))
+                        "AND target=%s AND (source IS NULL OR source <> 'test') ORDER BY id DESC LIMIT 1", (campaign_id,))
             return cur.fetchone()
     finally:
         conn.close()
@@ -356,7 +356,7 @@ def campaign_overview(campaign_id: str, ctx: dict = Depends(require_ctx)):
     return {
         **_public(r), "tz": tz, "day": date.today().isoformat(),
         "since": ({"at": _iso(lt["changed_at"]), "value": lt["new_value"],
-                   "by": "Account manager" if ctx["role"] != "owner" and lt["panel_user"] in _owner_users() else lt["panel_user"]}
+                   "by": _who_words({lt["panel_user"]}, ctx)[lt["panel_user"]]}
                   if lt else None),
         "caller_id": r["_c"].get("campaign_cid"),
         "tiles": {"calls": int(t["calls"] or 0), "talked": talked, "transfers": int(t["xfer"] or 0),
@@ -434,20 +434,28 @@ def campaign_changes(campaign_id: str, ctx: dict = Depends(require_ctx), limit: 
             rows = cur.fetchall()
     finally:
         conn.close()
-    owner_users = _owner_users()
-    names = _full_names({x["panel_user"] for x in rows} - owner_users)
+    words = _who_words({x["panel_user"] for x in rows}, ctx)
     out = []
     for x in rows:
-        who = x["panel_user"]
-        if who == ctx["user"]:
-            who = "You"
-        elif who in owner_users and ctx["role"] != "owner":
-            who = "Account manager"
-        else:
-            who = names.get(who) or who
+        who = words[x["panel_user"]]
         what = _change_words(x, campaign_id)
         if what:
             out.append({"at": _iso(x["changed_at"]), "who": who, "what": what, "text": f"{who} {what}"})
+    return out
+
+
+def _who_words(users, ctx):
+    """How History and the campaign header name a person: You, Account manager (owners, for clients), or the full name."""
+    owner_users = _owner_users()
+    names = _full_names(set(users) - owner_users)
+    out = {}
+    for u in users:
+        if u == ctx["user"]:
+            out[u] = "You"
+        elif u in owner_users and ctx["role"] != "owner":
+            out[u] = "Account manager"
+        else:
+            out[u] = names.get(u) or u
     return out
 
 

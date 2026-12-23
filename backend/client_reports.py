@@ -679,7 +679,8 @@ def report_run(report_id: str, ctx: dict = Depends(M.require_ctx), campaign: str
         res = RUN[report_id](c)
     except NeedsGrant as e:
         return {"id": report_id, "name": meta["name"], "group": meta["group"], "desc": meta["desc"], "unavailable": True,
-                "note": f"This report needs read access to {e.args[0]}, which the panel does not have yet. Your account manager can turn it on.",
+                "note": ("This report isn't available on your account yet. Ask your account manager." if ctx["role"] != "owner"
+                         else f"The panel cannot read {e.args[0]} yet (needs a read-only grant)."),
                 "tiles": [], "columns": [], "rows": [], "total_rows": 0, "page": 1, "pages": 1}
     rows = res.get("rows", [])
     if format == "csv":

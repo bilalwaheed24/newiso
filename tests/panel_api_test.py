@@ -12,9 +12,10 @@ GUARD = guard_snapshot()
 RESULTS = []
 
 
-ZZ_RESET = ("insert into client_limits (user_group, disabled) values ('ZZCLIENT', 0) on duplicate key update "
+# ZZCLIENT's time zone is Asia/Karachi (the test client shows PKT); a reset must never drop it
+ZZ_RESET = ("insert into client_limits (user_group, disabled, timezone) values ('ZZCLIENT', 0, 'Asia/Karachi') on duplicate key update "
             "max_campaigns=NULL, max_lists=NULL, list_id_min=NULL, list_id_max=NULL, allowed_templates=NULL, "
-            "max_bot_lines=NULL, disabled=0")
+            "max_bot_lines=NULL, disabled=0, timezone=COALESCE(timezone, 'Asia/Karachi')")
 
 
 def zz_reset():

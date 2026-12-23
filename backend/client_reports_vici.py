@@ -39,19 +39,19 @@ MENU = [
         ("wb", "Real-Time Whiteboard Report", "AST_rt_whiteboard_rpt.php", "Today: calls, sales and talk time per user", [], ["camp", "ugroup", "refresh"], None)]),
     ("Inbound and Outbound Calling Reports", [
         ("in", "Inbound Report", "AST_CLOSERstats.php", "Calls into your inbound groups: answered, drops, queue, hangup reasons, statuses, agents",
-         ["v2", "by DID"], ["dates", "ig", "shift", "archived"], None),
+         ["v2", "by DID"], ["dates", "ig", "did", "shift", "archived"], None),
         ("insl", "Inbound Service Level Report", "AST_CLOSER_service_level.php", "Answered within 20 / 30 / 60 seconds, by interval", [], ["dates", "ig", "interval", "shift"], None),
         ("inhr", "Inbound Summary Hourly Report", "AST_CLOSERsummary_hourly.php", "Inbound calls hour by hour per group", [], ["dates", "ig"], None),
         ("indaily", "Inbound Daily Report", "AST_inbound_daily_report.php", "Inbound calls day by day", [], ["dates", "ig", "shift"], None),
-        ("did", "Inbound DID Report", "AST_DIDstats.php", "Calls per phone number", ["DID Summary", "Agent DID"], ["dates", "did", "shift"], ("grant", "vicidial_did_log")),
-        ("ivr", "Inbound IVR Report", "AST_IVRstats.php", "Calls through your IVR menus", [], ["dates", "ig"], ("grant", "live_inbound_log")),
+        ("did", "Inbound DID Report", "AST_DIDstats.php", "Calls per phone number", ["DID Summary", "Agent DID"], ["dates", "did", "shift"], None),
+        ("ivr", "Inbound IVR Report", "AST_IVRstats.php", "Calls through your IVR menus", [], ["dates", "did"], None),
         ("fc", "Inbound Forecasting Report", "AST_inbound_forecasting.php", "Users needed per hour for the calls expected", ["Advanced"], ["dates", "ig"],
          ("todo", "This report is not in the panel yet.")),
         ("out", "Outbound Calling Report", "AST_VDADstats.php", "Calls placed: totals, human answers, drops, no answers, hangup reasons, statuses, lists, agents", [], F_OUT, None),
         ("outint", "Outbound Summary Interval Report", "AST_OUTBOUNDsummary_interval.php", "Outbound calls per interval (15 / 30 / 60 min)", [], ["dates", "camp", "lists", "interval", "shift"], None),
-        ("outivr", "Outbound IVR Report", "AST_IVRstats.php", "Outbound calls through IVR menus", ["Export", "Callmenu Agent"], ["dates", "camp"], ("grant", "live_inbound_log")),
+        ("outivr", "Outbound IVR Report", "AST_IVRstats.php", "Outbound calls through IVR menus", ["Export", "Callmenu Agent"], ["dates", "camp"], ("grant", "vicidial_outbound_ivr_log")),
         ("src", "Outbound Lead Source Report", "AST_OUTBOUNDsource.php", "Results by lead source / vendor", [], ["dates", "camp"], ("todo", "This report is not in the panel yet.")),
-        ("fcl", "Fronter - Closer Report", "fcstats.php", "Calls passed from fronters to closers and how they ended", ["Detail"], ["dates", "ig"], ("grant", "vicidial_xfer_log")),
+        ("fcl", "Fronter - Closer Report", "fcstats.php", "Calls passed from fronters to closers and how they ended", ["Detail"], ["dates", "ig"], None),
         ("pass", "Lists Pass Report", "AST_LISTS_pass_report.php", "How many passes each list has had and the result of each", [], ["camp", "lists"],
          ("todo", "This report is not in the panel yet.")),
         ("lcs", "Lists Campaign Statuses Report", "AST_LISTS_campaign_stats.php", "Leads per status in each list of a campaign", [], ["camp", "lists"], None),
@@ -73,12 +73,12 @@ MENU = [
         ("us", "User Stats", "user_stats.php", "Everything about one user: logins, calls, statuses, recordings", [], ["dates", "user"], None),
         ("uts", "User Time Sheet", "AST_agent_time_sheet.php", "One user's time sheet for a day", [], ["day", "user"], None)]),
     ("Time Clock Reports", [
-        ("tc", "User Timeclock Report", "timeclock_report.php", "Clock-in / clock-out hours per user", [], ["dates", "ugroup"], ("grant", "vicidial_timeclock_log")),
-        ("tcs", "User Group Timeclock Status Report", "timeclock_status.php", "Who is clocked in right now, per group", [], ["ugroup"], ("grant", "vicidial_timeclock_status")),
-        ("tcd", "User Timeclock Detail Report", "AST_timeclock_detail.php", "Every clock event in the dates you pick", [], ["dates", "ugroup"], ("grant", "vicidial_timeclock_log"))]),
+        ("tc", "User Timeclock Report", "timeclock_report.php", "Clock-in / clock-out hours per user", [], ["dates", "ugroup"], None),
+        ("tcs", "User Group Timeclock Status Report", "timeclock_status.php", "Who is clocked in right now, per group", [], ["ugroup"], None),
+        ("tcd", "User Timeclock Detail Report", "AST_agent_timeclock_detail.php", "Every clock event in the dates you pick", [], ["dates", "ugroup"], None)]),
     ("Other Reports and Links", [
         ("acl", "Administration Change Log", "admin_change_log", "Every change made on your account: who, what, when", [], ["dates"], None),
-        ("cb", "Callbacks Report", "callbacks", "Leads who asked to be called back", [], ["camp"], ("grant", "vicidial_callbacks")),
+        ("cb", "Callbacks Report", "callbacks", "Leads who asked to be called back", [], ["camp"], None),
         ("rec", "Recording Lookup", "recording_log", "Find and listen to a call recording", [], ["dates", "camp", "phone"], None)]),
 ]
 REP = {r[0]: {"id": r[0], "name": r[1], "file": r[2], "desc": r[3], "subs": r[4], "fields": r[5], "avail": r[6], "group": g}
@@ -195,6 +195,11 @@ class Scope:
         if any(x not in self.my_ingroups for x in want):
             raise HTTPException(status_code=403, detail="This inbound group is not part of your account.")
         self.ingroups = want or (sorted(self._ingroups(self.camps)) if a.get("campaigns") else self.my_ingroups)
+        self.my_dids = self._dids()
+        want = _split(a.get("dids"))
+        if any(x not in self.my_dids for x in want):
+            raise HTTPException(status_code=403, detail="This phone number is not part of your account.")
+        self.dids = want or sorted(self.my_dids)
         self.my_users = self._users()
         self.my_ugroups = sorted({u["user_group"] for u in self.my_users.values() if u["user_group"]}) if self.owner \
             else [ctx["user_group"]]
@@ -246,6 +251,20 @@ class Scope:
         for r in _q(f"SELECT closer_campaigns FROM vicidial_campaigns WHERE campaign_id IN ({_ph(camps)})", camps):
             ids |= {t for t in (r["closer_campaigns"] or "").split() if t and t != "-"}
         return {i for i in ids if i not in M.SYSTEM_INGROUPS and not i.startswith("AGENTDIRECT")}
+
+    def _dids(self):
+        """The client's phone numbers: DIDs routed to its inbound groups (by number; the panel does not read did_id)."""
+        if not self.my_ingroups:
+            return {}
+        return {r["did_pattern"]: r for r in _q(f"SELECT did_pattern, did_description, group_id FROM vicidial_inbound_dids WHERE did_route='IN_GROUP' "
+                                                f"AND group_id IN ({_ph(self.my_ingroups)})", self.my_ingroups)}
+
+    def did_calls_sql(self, col="uniqueid"):
+        """col IN (calls that came in on the chosen DIDs in the dates)."""
+        if not self.dids:
+            return " AND 1=0", []
+        return (f" AND {col} IN (SELECT uniqueid FROM vicidial_did_log WHERE call_date >= %s AND call_date <= %s AND extension IN ({_ph(self.dids)}))",
+                [self.begin, self.end, *self.dids])
 
     def _users(self):
         if self.owner:
@@ -392,9 +411,10 @@ def _ig_where(s):
 
 
 def rep_in(s):
-    if s.sub == "by DID":
-        raise R.NeedsGrant("vicidial_did_log")
     W, A = _ig_where(s)
+    if W and s.sub == "by DID":
+        ds, dp = s.did_calls_sql()
+        W, A = W + ds, A + dp
     if not W:
         return [NOTE("TOTALS", "No inbound group is set up for your campaigns.")], {"calls": 0}
     CL = s.T("vicidial_closer_log")
@@ -856,9 +876,107 @@ def rep_rec(s):
     return _from_old(R.r_rec, "RECORDINGS", s)
 
 
+# --------------------------------------------------------------------------- DIDs, IVR, fronter-closer (AST_DIDstats, AST_IVRstats, fcstats)
+def rep_did(s):
+    if not s.dids:
+        return [NOTE("DIDS", "No phone number (DID) goes to your inbound groups.")], {"calls": 0}
+    W, A = f"call_date >= %s AND call_date <= %s AND extension IN ({_ph(s.dids)})", [s.begin, s.end, *s.dids]
+    rows = _q(f"SELECT extension did, COUNT(*) n FROM vicidial_did_log WHERE {W} GROUP BY extension ORDER BY extension", A)
+    cnt = {r["did"]: int(r["n"]) for r in rows}
+    total = sum(cnt.values())
+    if s.sub == "Agent DID":
+        ag = _q(f"SELECT d.extension did, c.user, COUNT(*) n, SUM(c.length_in_sec) sec FROM vicidial_did_log d JOIN vicidial_closer_log c ON c.uniqueid=d.uniqueid "
+                f"WHERE d.call_date >= %s AND d.call_date <= %s AND d.extension IN ({_ph(s.dids)}) AND c.call_date >= %s AND c.call_date <= %s "
+                f"AND c.campaign_id IN ({_ph(s.my_ingroups or ['-'])}) AND c.user IS NOT NULL AND c.user <> '' GROUP BY d.extension, c.user ORDER BY d.extension, c.user",
+                [s.begin, s.end, *s.dids, s.begin, s.end, *(s.my_ingroups or ["-"])])
+        nm = R._user_names({r["user"] for r in ag})
+        return [TB("AGENT DID STATS", ["DID", "AGENT", "CALLS", "TIME H:M:S", "AVERAGE"],
+                   [[r["did"], f"{nm.get(r['user'], r['user'])} - {r['user']}", n(r["n"]), hms(r["sec"]), hms(avg(r["sec"], r["n"], 0))] for r in ag],
+                   ["TOTAL:", "", n(sum(int(r["n"]) for r in ag)), hms(sum(int(r["sec"] or 0) for r in ag)), ""])], {"calls": total}
+    out = [TB("DID SUMMARY" if s.sub == "DID Summary" else "MULTI-DID BREAKDOWN", ["DID", "DESCRIPTION", "ROUTE", "CALLS", "%"],
+              [[d, s.my_dids[d]["did_description"] or "", s.my_dids[d]["group_id"], n(cnt.get(d, 0)), pct(cnt.get(d, 0), total)] for d in s.dids],
+              ["TOTAL:", "", "", n(total), ""])]
+    if s.sub != "DID Summary":
+        hrs = _q(f"SELECT DATE_FORMAT(call_date, '%%Y-%%m-%%d %%H:00') h, COUNT(*) n FROM vicidial_did_log WHERE {W} GROUP BY h ORDER BY h", A)
+        out.append(TB("CALLS PER HOUR", ["HOUR", "CALLS"], [[r["h"], n(r["n"])] for r in hrs]))
+    return out, {"calls": total, "by_did": cnt}
+
+
+def rep_ivr(s):
+    ds, dp = s.did_calls_sql()
+    W, A = "start_time >= %s AND start_time <= %s" + ds, [s.begin, s.end, *dp]
+    rows = _q(f"SELECT comment_a menu, comment_b opt, COUNT(DISTINCT uniqueid) n FROM live_inbound_log WHERE {W} GROUP BY comment_a, comment_b ORDER BY comment_a, n DESC", A)
+    calls = int(_one(f"SELECT COUNT(DISTINCT uniqueid) n FROM live_inbound_log WHERE {W}", A).get("n") or 0)
+    return [KV("TOTALS", [("Calls that went through an IVR menu", n(calls))]),
+            TB("CALL MENU PATHS", ["CALL MENU", "OPTION", "CALLS"], [[r["menu"] or "", r["opt"] or "", n(r["n"])] for r in rows])], {"calls": calls}
+
+
+def rep_fcl(s):
+    if not s.ingroups:
+        return [NOTE("TOTALS", "No inbound group is set up for your campaigns.")], {"transfers": 0}
+    ig, ip = _ph(s.ingroups), list(s.ingroups)
+    sales = R._sale_statuses(s.camps)
+    xf = _q(f"SELECT user, COUNT(*) n FROM vicidial_xfer_log WHERE call_date >= %s AND call_date <= %s AND campaign_id IN ({ig}) AND user IS NOT NULL GROUP BY user ORDER BY user",
+            [s.begin, s.end, *ip])
+    total = sum(int(r["n"]) for r in xf)
+    sale_n = int(_one(f"SELECT COUNT(*) n FROM vicidial_closer_log WHERE call_date >= %s AND call_date <= %s AND campaign_id IN ({ig}) AND status IN ({_ph(sales)})",
+                      [s.begin, s.end, *ip, *sales]).get("n") or 0)
+    res = _q(f"SELECT vx.user, vc.status, COUNT(*) n FROM vicidial_xfer_log vx JOIN vicidial_closer_log vc ON vc.lead_id=vx.lead_id AND vc.xfercallid=vx.xfercallid "
+             f"WHERE vx.call_date >= %s AND vx.call_date <= %s AND vc.call_date >= %s AND vc.call_date <= %s AND vx.campaign_id IN ({ig}) AND vc.campaign_id IN ({ig}) "
+             "GROUP BY vx.user, vc.status", [s.begin, s.end, s.begin, s.end, *ip, *ip])
+    per = {}
+    for r in res:
+        per.setdefault(r["user"], {})[r["status"]] = int(r["n"])
+    nm = R._user_names({r["user"] for r in xf})
+    out = [KV("TOTALS", [("Total transfers", n(total)), ("Sales by closers", n(sale_n)), ("Conversion", pct(sale_n, total))]),
+           TB("FRONTER STATS", ["FRONTER", "TRANSFERS", "SALES", "OTHER RESULTS"],
+              [[f"{nm.get(r['user'], r['user'])} - {r['user']}", n(r["n"]), n(sum(v for k, v in per.get(r["user"], {}).items() if k in sales)),
+                " ".join(f"{k}:{v}" for k, v in sorted(per.get(r["user"], {}).items()) if k not in sales)] for r in xf])]
+    cl = _q(f"SELECT user, COUNT(*) n, SUM(status IN ({_ph(sales)})) sale FROM vicidial_closer_log WHERE call_date >= %s AND call_date <= %s AND campaign_id IN ({ig}) "
+            "AND user IS NOT NULL AND user <> '' GROUP BY user ORDER BY user", [*sales, s.begin, s.end, *ip])
+    nm2 = R._user_names({r["user"] for r in cl})
+    out.append(TB("CLOSER STATS", ["CLOSER", "CALLS", "SALES", "CONVERSION"],
+                  [[f"{nm2.get(r['user'], r['user'])} - {r['user']}", n(r["n"]), n(r["sale"]), pct(r["sale"] or 0, r["n"])] for r in cl]))
+    if s.sub == "Detail":
+        rows = _q(f"SELECT call_date, user, closer, campaign_id, phone_number, lead_id FROM vicidial_xfer_log WHERE call_date >= %s AND call_date <= %s "
+                  f"AND campaign_id IN ({ig}) ORDER BY call_date", [s.begin, s.end, *ip])
+        out.append(TB("TRANSFERS", ["DATE", "FRONTER", "CLOSER", "IN-GROUP", "PHONE", "LEAD ID"],
+                      [[r["call_date"].strftime("%Y-%m-%d %H:%M:%S"), r["user"], r["closer"], r["campaign_id"], r["phone_number"], r["lead_id"]] for r in rows]))
+    return out, {"transfers": total, "sales": sale_n}
+
+
+# --------------------------------------------------------------------------- timeclock (timeclock_report, timeclock_status, AST_agent_timeclock_detail)
+def rep_tc(s):
+    us, up = s.user_sql("t.user")
+    rows = _q("SELECT t.user, t.user_group, SUM(t.login_sec) login FROM vicidial_timeclock_log t WHERE t.event IN ('LOGIN','START') "
+              f"AND t.event_date >= %s AND t.event_date <= %s{us} GROUP BY t.user, t.user_group ORDER BY t.user",
+              [f"{s.d_from} 00:00:00", f"{s.d_to} 23:59:59", *up])
+    return [TB("USER TIMECLOCK DETAILS", ["USER", "NAME", "GROUP", "HOURS"], [[r["user"], s.name(r["user"]), r["user_group"], hms(r["login"])] for r in rows],
+               ["TOTAL:", "", "", hms(sum(int(r["login"] or 0) for r in rows))])], {"users": len(rows), "login_sec": sum(int(r["login"] or 0) for r in rows)}
+
+
+def rep_tcs(s):
+    us, up = s.user_sql("user")
+    start = int(datetime.combine(date.today(), datetime.min.time()).timestamp())
+    rows = _q(f"SELECT user, user_group, status, event_date FROM vicidial_timeclock_status WHERE event_epoch >= %s{us} ORDER BY user", [start, *up])
+    inn = [r for r in rows if r["status"] in ("START", "LOGIN")]
+    return [KV("NOW", [("Clocked in now", n(len(inn))), ("Clock events today", n(len(rows)))]),
+            TB("USER GROUP TIMECLOCK STATUS", ["USER", "NAME", "GROUP", "STATUS", "SINCE"],
+               [[r["user"], s.name(r["user"]), r["user_group"], r["status"], r["event_date"].strftime("%Y-%m-%d %H:%M:%S") if r["event_date"] else ""] for r in rows])],         {"clocked_in": len(inn)}
+
+
+def rep_tcd(s):
+    us, up = s.user_sql("user")
+    rows = _q(f"SELECT event_date, user, user_group, event, login_sec FROM vicidial_timeclock_log WHERE event_date >= %s AND event_date <= %s{us} ORDER BY event_date",
+              [s.begin, s.end, *up])
+    return [TB("USER TIMECLOCK EVENTS", ["DATE", "USER", "NAME", "GROUP", "EVENT", "TIME"],
+               [[r["event_date"].strftime("%Y-%m-%d %H:%M:%S"), r["user"], s.name(r["user"]), r["user_group"], r["event"], hms(r["login_sec"])] for r in rows])],         {"events": len(rows)}
+
+
 RUN = {"out": rep_out, "in": rep_in, "insl": rep_insl, "inhr": rep_inhr, "indaily": rep_indaily, "outint": rep_outint, "lcs": rep_lcs, "cc": rep_cc,
        "csl": rep_csl, "xc": rep_xc, "xl": rep_xl, "atd": rep_atd, "asd": rep_asd, "apd": rep_apd, "tpd": rep_tpd, "sad": rep_sad, "ugl": rep_ugl,
-       "ugh": rep_ugh, "us": rep_us, "uts": rep_uts, "rt": rep_rt, "rtc": rep_rtc, "wb": rep_wb, "acl": rep_acl, "cb": rep_cb, "rec": rep_rec}
+       "ugh": rep_ugh, "us": rep_us, "uts": rep_uts, "rt": rep_rt, "rtc": rep_rtc, "wb": rep_wb, "acl": rep_acl, "cb": rep_cb, "rec": rep_rec,
+       "did": rep_did, "ivr": rep_ivr, "fcl": rep_fcl, "tc": rep_tc, "tcs": rep_tcs, "tcd": rep_tcd}
 
 
 # --------------------------------------------------------------------------- routes
@@ -872,7 +990,7 @@ def vici_options(ctx: dict = Depends(M.require_ctx)):
     except (R.NeedsGrant, pymysql.err.OperationalError):
         dids = []
     menu = [{"name": g, "reports": [{"id": r[0], "name": r[1], "file": r[2], "desc": r[3], "subs": r[4], "fields": r[5],
-                                     "unavailable": (f"Needs read access to {r[6][1]}, which the panel does not have yet." if r[6][0] == "grant" else r[6][1]) if r[6] else None}
+                                     "unavailable": _why(r[6], s.owner)}
                                     for r in items]} for g, items in MENU]
     return {"menu": menu, "today": date.today().isoformat(), "server_tz": M.SERVER_TZ, "live": sorted(LIVE),
             "campaigns": [{"id": k, "name": v} for k, v in sorted(s.my_camps.items())],
@@ -880,6 +998,20 @@ def vici_options(ctx: dict = Depends(M.require_ctx)):
             "ingroups": s.my_ingroups, "ugroups": s.my_ugroups, "dids": dids,
             "users": [{"id": u, "name": r["full_name"] or u} for u, r in sorted(s.my_users.items())],
             "statuses": [{"id": k, "name": v} for k, v in sts]}
+
+
+NOT_AVAILABLE = "This report isn't available on your account yet. Ask your account manager."
+ARCHIVE_NOTE = "Archived data isn't available on your account yet. Ask your account manager."
+
+
+def _why(avail, owner):
+    """Clients never see table names; the owner gets the technical reason."""
+    if not avail:
+        return None
+    kind, why = avail
+    if not owner:
+        return NOT_AVAILABLE
+    return f"The panel cannot read {why} yet (needs a read-only grant)." if kind == "grant" else why
 
 
 def _csv(sections, only=None):
@@ -915,15 +1047,12 @@ def vici_run(report_id: str, request: Request, ctx: dict = Depends(M.require_ctx
     head = {"id": report_id, "name": title, "file": meta["file"], "group": meta["group"], "generated": now,
             "time_range": None if report_id in LIVE or "dates" not in meta["fields"] else f"{s.begin} to {s.end}"}
     if meta["avail"]:
-        kind, why = meta["avail"]
-        note = f"This report needs read access to {why}, which the panel does not have yet. Your account manager can turn it on." if kind == "grant" else why
-        return {**head, "unavailable": True, "note": note, "sections": [], "totals": {}}
+        return {**head, "unavailable": True, "note": _why(meta["avail"], s.owner), "sections": [], "totals": {}}
     try:
         sections, totals = RUN[report_id](s)
     except R.NeedsGrant as e:
-        return {**head, "unavailable": True, "sections": [], "totals": {},
-                "note": f"This needs read access to {e.args[0]}, which the panel does not have yet." +
-                        (" Archived data is kept in separate tables." if s.archived else " Your account manager can turn it on.")}
+        note = (ARCHIVE_NOTE if s.archived else NOT_AVAILABLE) if not s.owner else f"The panel cannot read {e.args[0]} yet (needs a read-only grant)."
+        return {**head, "unavailable": True, "sections": [], "totals": {}, "note": note}
     if format == "csv":
         only = section if 0 <= section < len(sections) else None
         body = _csv(sections, only)

@@ -32,10 +32,13 @@ def sample(schema, comps):
         return sample(next(x for x in schema["anyOf"] if x.get("type") != "null"), comps)
     t = schema.get("type")
     if t == "object":
-        return {k: sample(v, comps) for k, v in schema.get("properties", {}).items() if k in schema.get("required", [])}
+        # a user id in a body is always someone the client may not touch, so no request can make a real user
+        return {k: (FOREIGN_USER if k in ("user", "username") else sample(v, comps))
+                for k, v in schema.get("properties", {}).items() if k in schema.get("required", [])}
     return {"string": "zz", "integer": 1, "number": 1, "boolean": False, "array": []}.get(t, "zz")
 
 
+FOREIGN_USER = "6666"
 spec = main.app.openapi()
 comps = spec.get("components", {}).get("schemas", {})
 # objects that belong to nobody the client may see (orphan list, other campaigns, system users)
@@ -95,6 +98,7 @@ rpt = token_session("zz_test_rpt")   # even with a valid signed cookie, every ro
 anon = S("anon")
 
 before = db_hash()
+users_before = set((sql("select group_concat(user) from vicidial_users where user_group='ZZCLIENT'") or "").split(","))
 for method, path, url, body, files in routes:
     if path in ("/api/login", "/api/logout") or not path.startswith("/api/"):
         continue   # logout drops the session cookie (tested last); /{full_path} is the web page
@@ -130,6 +134,11 @@ for method, path, url, body, files in routes:
         check("owner", f"GET {url} no server error", st < 500, st)
 after = db_hash()
 check("all", "refused requests changed nothing in VICIdial", before == after, [k for k in before if before[k] != after.get(k)])
+# safety net: a user this run made in the test client's group is removed again (never a seed or pre-existing user)
+new_users = set((sql("select group_concat(user) from vicidial_users where user_group='ZZCLIENT'") or "").split(",")) - users_before
+for u in sorted(x for x in new_users if x and re.fullmatch(r"[A-Za-z0-9_]{1,20}", x)):
+    sql(f"delete from vicidial_users where user='{u}' and user_group='ZZCLIENT' and user_level < 7")
+check("all", "the test made no user", not new_users, sorted(new_users))
 # logout works for everyone and ends the session
 for who, s_ in (("client", client), ("agent", agent)):
     st, b, _ = s_.req("POST", "/api/logout"); check(who, "logout", st == 200, st)
