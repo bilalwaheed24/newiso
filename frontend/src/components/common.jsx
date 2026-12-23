@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { api } from "../api";
 
-export function ConfirmModal({ title, message, confirmLabel, onConfirm, onCancel }) {
+export function ConfirmModal({ title, message, confirmLabel, onConfirm, onCancel, safe }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") onCancel(); };
     window.addEventListener("keydown", onKey);
@@ -15,7 +15,7 @@ export function ConfirmModal({ title, message, confirmLabel, onConfirm, onCancel
         <p className="muted">{message}</p>
         <div className="modal-actions">
           <button className="btn-ghost" onClick={onCancel}>Cancel</button>
-          <button className="btn-danger" onClick={onConfirm} autoFocus>
+          <button className={safe ? "btn-primary inline" : "btn-danger"} onClick={onConfirm} autoFocus>
             {confirmLabel}
           </button>
         </div>
@@ -35,29 +35,40 @@ export function Switch({ on, disabled, busy, onChange, label }) {
 }
 
 // ---- B2: list on/off switch (asks before turning a list off) ----
+// Every change asks first (on AND off), then shows "Saving…" until /api/verify reads the new value back.
 export function ListSwitch({ list, onChanged, onLogout, onError, onVerify }) {
   const [busy, setBusy] = useState(false);
   const [ask, setAsk] = useState(false);
+  const [note, setNote] = useState(null);
   const apply = async (next) => {
-    setBusy(true);
+    setBusy(true); setNote("Saving…");
     try {
       await api(`/api/lists/${list.list_id}/active`, { method: "POST", body: { active: next } });
+      const label = `List ${list.list_id} ${next === "Y" ? "on" : "off"}`;
+      const r = onVerify ? { ok: await onVerify(label, "list_active", list.list_id, next) } : await verifyApplied("list_active", list.list_id, next);
+      setNote(r.ok === false ? "The dialer did not confirm" : null);
+      if (r.ok === false && !onVerify) onError && onError(`${label}: the dialer still shows "${r.value ?? "?"}". Refresh the page and check again.`);
       onChanged && onChanged(list.list_id, next);
-      onVerify && onVerify(`List ${list.list_id} ${next === "Y" ? "on" : "off"}`, "list_active", list.list_id, next);
-    } catch (e) { if (e.status === 401) return onLogout(); onError && onError(e.message); }
+    } catch (e) { setNote(null); if (e.status === 401) return onLogout(); onError && onError(e.message); }
     finally { setBusy(false); }
   };
   const on = list.active === "Y";
   return (
     <>
-      <Switch on={on} busy={busy} onChange={() => (on ? setAsk(true) : apply("Y"))}
+      <Switch on={on} busy={busy} onChange={() => setAsk(true)}
         label={`Turn list ${list.list_name} ${on ? "off" : "on"}`} />
-      {ask && (
-        <ConfirmModal title="Turn this list off?"
+      {note && <div className="muted hint" role="status">{note}</div>}
+      {ask && (on ? (
+        <ConfirmModal title={`Turn list ${list.list_id} off?`}
           message={`Leads in "${list.list_name}" will not be called while the list is off. You can turn it back on anytime.`}
           confirmLabel="Turn list off" onCancel={() => setAsk(false)}
           onConfirm={() => { setAsk(false); apply("N"); }} />
-      )}
+      ) : (
+        <ConfirmModal title={`Turn list ${list.list_id} on?`} safe
+          message={`Leads in "${list.list_name}" will start being called as soon as its campaign${list.campaign_id ? ` (${list.campaign_id})` : ""} is dialing.`}
+          confirmLabel="Turn list on" onCancel={() => setAsk(false)}
+          onConfirm={() => { setAsk(false); apply("Y"); }} />
+      ))}
     </>
   );
 }
@@ -132,6 +143,29 @@ export function tzShort(zone = TZ.display, when = new Date()) {
   catch { return zone; }
 }
 // "2026-12-23 08:31:02" (server time) or an ISO string with offset -> "2026-12-23 08:31 PKT" in the display zone
+// server time ("2026-12-23 08:31:02", dialer zone) or ISO -> epoch ms; NaN if unreadable
+export function tsMs(s) {
+  if (!s) return NaN;
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(s).trim());
+  if (!m) return Date.parse(s);
+  const guess = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+  const ms = guess - zoneOffsetMin(guess, TZ.server) * 60000;
+  return guess - zoneOffsetMin(ms, TZ.server) * 60000;
+}
+// "Today 8:54 AM", "Yesterday 6:02 PM", "Dec 21, 8:54 AM" (or "Dec 21, 2025, ..." for another year), in the display zone
+export function fmtWhen(s) {
+  const ms = tsMs(s);
+  if (Number.isNaN(ms)) return s ? String(s) : "—";
+  const day = (t) => new Intl.DateTimeFormat("en-CA", { timeZone: TZ.display, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(t));
+  const time = new Intl.DateTimeFormat("en-US", { timeZone: TZ.display, hour: "numeric", minute: "2-digit" }).format(new Date(ms));
+  const d = day(ms), now = Date.now();
+  if (d === day(now)) return `Today ${time}`;
+  if (d === day(now - 86400000)) return `Yesterday ${time}`;
+  const sameYear = d.slice(0, 4) === day(now).slice(0, 4);
+  const date = new Intl.DateTimeFormat("en-US", { timeZone: TZ.display, month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) }).format(new Date(ms));
+  return `${date}, ${time}`;
+}
+
 export function fmtTs(s, { seconds = false, dateOnly = false } = {}) {
   if (!s) return "—";
   let ms;

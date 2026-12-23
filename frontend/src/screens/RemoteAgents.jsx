@@ -30,8 +30,7 @@ export function RemoteAgents({ onLogout }) {
     } catch (e) { if (e.status === 401) return onLogout(); setErr(e.message); }
     finally { setBusy(null); }
   };
-  const flip = (a) => (a.status === "ACTIVE" ? setAsk(a)
-    : act(a, "status", { active: true }, "turned on", (v) => String(v).startsWith("ACTIVE/")));
+  const flip = (a) => setAsk(a);
   const setLines = (a) => {
     const v = window.prompt(`Lines for ${a.user} (how many calls it handles at once)${data.max_bot_lines != null ? `, at most ${data.max_bot_lines} lines in total for your bots that are on` : ""}:`, a.lines);
     if (v === null || v === "") return;
@@ -62,9 +61,13 @@ export function RemoteAgents({ onLogout }) {
       {data && data.note && <div className="muted help">{data.note}</div>}
       {err && <div className="error">{err}</div>}
       {status}
-      {ask && <ConfirmModal title={`Turn off ${ask.user}?`} message="This bot stops taking calls until it is turned on again."
+      {ask && ask.status === "ACTIVE" && <ConfirmModal title={`Turn off ${ask.user}?`} message="This bot stops taking calls until it is turned on again."
         confirmLabel="Turn off" onCancel={() => setAsk(null)}
         onConfirm={() => { const a = ask; setAsk(null); act(a, "status", { active: false }, "turned off", (v) => String(v).startsWith("INACTIVE/")); }} />}
+      {ask && ask.status !== "ACTIVE" && <ConfirmModal title={`Turn on ${ask.user}?`} safe
+        message={`This bot starts taking calls for ${ask.campaign_id} on ${ask.lines} line${ask.lines === 1 ? "" : "s"}.`}
+        confirmLabel="Turn on" onCancel={() => setAsk(null)}
+        onConfirm={() => { const a = ask; setAsk(null); act(a, "status", { active: true }, "turned on", (v) => String(v).startsWith("ACTIVE/")); }} />}
       {move && <ConfirmModal title={`Move ${move.a.user} to ${move.campaign_id}?`}
         message="The bot then takes calls for that campaign (and only that client sees it). The bot must be off."
         confirmLabel="Move bot" onCancel={() => setMove(null)} onConfirm={doMove} />}

@@ -365,7 +365,7 @@ export function Campaigns({ auth, onLogout, onGo }) {
   };
   const onSwitch = (c) => {
     const next = c.active === "Y" ? "N" : "Y";
-    if (next === "N") setConfirm(c); else applyToggle(c, "Y");
+    setConfirm({ ...c, next });
   };
 
   const dialEditable = (c) => isOwner || (!c.locked && c.dial_min != null && c.dial_max != null);
@@ -449,10 +449,17 @@ export function Campaigns({ auth, onLogout, onGo }) {
       </div>
       <NewCampaign onLogout={onLogout} onCreated={load} isOwner={isOwner} />
       {confirm && (
-        <ConfirmModal title="Are you sure?"
-          message={`This stops dialing for ${confirm.campaign_name} (${confirm.campaign_id}). You can turn it back on anytime.`}
-          confirmLabel="Turn off" onCancel={() => setConfirm(null)}
+        confirm.next === "N" ? (
+        <ConfirmModal title={`Stop dialing ${confirm.campaign_name}?`}
+          message={`This stops dialing for ${confirm.campaign_name} (${confirm.campaign_id}). Calls already connected finish normally. You can turn it back on anytime.`}
+          confirmLabel="Stop dialing" onCancel={() => setConfirm(null)}
           onConfirm={() => { const c = confirm; setConfirm(null); applyToggle(c, "N"); }} />
+        ) : (
+        <ConfirmModal title={`Start dialing ${confirm.campaign_name}?`} safe
+          message={`${confirm.campaign_name} (${confirm.campaign_id}) starts calling the leads of its lists that are on, as soon as agents or bots are ready. Only do this if this campaign should really call now.`}
+          confirmLabel="Start dialing" onCancel={() => setConfirm(null)}
+          onConfirm={() => { const c = confirm; setConfirm(null); applyToggle(c, "Y"); }} />
+        )
       )}
     </div>
   );

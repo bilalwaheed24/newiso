@@ -714,6 +714,9 @@ function CarriersCard({ onLogout }) {
       {ask?.kind === "apply" && <ConfirmModal title="Apply carrier changes right away?"
         message="After every carrier change, VICIdial rebuilds the whole Asterisk SIP config and reloads it. That also re-writes the bot trunks. Turn this on only after the bot team agrees."
         confirmLabel="Turn on" onCancel={() => setAsk(null)} onConfirm={() => { setAsk(null); setApply(true); }} />}
+      {ask?.kind === "on" && <ConfirmModal title={`Turn on carrier ${ask.c.carrier_id}?`} safe
+        message="Calls that use its dial prefix will go out over this carrier once Asterisk picks up the change."
+        confirmLabel="Turn on" onCancel={() => setAsk(null)} onConfirm={() => { const c = ask.c; setAsk(null); setActive(c, true); }} />}
       {ask?.kind === "off" && <ConfirmModal title={`Turn off carrier ${ask.c.carrier_id}?`}
         message="Calls that use its dial prefix will fail once Asterisk picks up the change."
         confirmLabel="Turn off" onCancel={() => setAsk(null)} onConfirm={() => { const c = ask.c; setAsk(null); setActive(c, false); }} />}
@@ -732,7 +735,7 @@ function CarriersCard({ onLogout }) {
                 <td className="muted">{c.hosts.join(" ")}</td>
                 <td>{c.prefixes.join(" ")}</td>
                 <td>{c.managed
-                  ? <Switch on={c.active} label={`Carrier ${c.carrier_id}`} onChange={() => (c.active ? setAsk({ kind: "off", c }) : setActive(c, true))} />
+                  ? <Switch on={c.active} label={`Carrier ${c.carrier_id}`} onChange={() => setAsk({ kind: c.active ? "off" : "on", c })} />
                   : (c.active ? "on" : "off")}</td>
                 <td className="muted">{c.in_asterisk === null ? "?" : c.in_asterisk ? "loaded" : (c.active ? "waiting for rebuild" : "no")}</td>
                 <td className="actions">
