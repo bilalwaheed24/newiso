@@ -5449,6 +5449,10 @@ def verify_value(kind: str, item: str, extra: str = "", ctx: dict = Depends(requ
                 if not can_see_campaign(ctx, item):
                     raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
                 cur.execute("SELECT active AS v FROM vicidial_campaigns WHERE campaign_id=%s", (item,))
+            elif kind == "campaign_dial_level":
+                if not can_see_campaign(ctx, item):
+                    raise HTTPException(status_code=403, detail="This campaign is not part of your account.")
+                cur.execute("SELECT auto_dial_level AS v FROM vicidial_campaigns WHERE campaign_id=%s", (item,))
             elif kind == "list_active":
                 lst = get_list(re.sub(r"\D", "", item))
                 if not lst or not can_see_campaign(ctx, lst["campaign_id"]):

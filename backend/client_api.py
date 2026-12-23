@@ -344,7 +344,7 @@ def campaign_overview(campaign_id: str, ctx: dict = Depends(require_ctx)):
               "total": _total_in_list(r["_counts"], l["list_id"])} for l in r["_lists"]]
     ras = [_ra_public(a, r["active"], calls_by_ra) for a in r["_ras"]]
     return {
-        **_public(r), "tz": tz,
+        **_public(r), "tz": tz, "day": date.today().isoformat(),
         "since": ({"at": _iso(lt["changed_at"]), "by": lt["panel_user"], "value": lt["new_value"]} if lt else None),
         "caller_id": r["_c"].get("campaign_cid"),
         "tiles": {"calls": int(t["calls"] or 0), "talked": talked, "transfers": int(t["xfer"] or 0),
@@ -411,8 +411,7 @@ def campaign_changes(campaign_id: str, ctx: dict = Depends(require_ctx), limit: 
     """History tab: change log for the campaign, its lists, remote agents and settings."""
     r = _one(ctx, campaign_id)
     targets = [campaign_id] + [f"list={l['list_id']}" for l in r["_lists"]] + [str(l["list_id"]) for l in r["_lists"]] \
-        + [f"list:{l['list_id']}" for l in r["_lists"]] + [f"ra={a['remote_agent_id']}" for a in r["_ras"]] \
-        + [str(a["remote_agent_id"]) for a in r["_ras"]]
+        + [f"list:{l['list_id']}" for l in r["_lists"]] + [f"bot={a['user_start']}" for a in r["_ras"]]
     conn = M.get_conn(database=M.PANEL_DB)
     try:
         with conn.cursor() as cur:
@@ -457,6 +456,24 @@ def _change_words(x):
     if x["area"] in ("remote_agents", "bots"):
         return f"changed remote agent {t}: {o or '—'} → {n or '—'}"
     return f"{a.replace('_', ' ')} {t}" + (f": {o} → {n}" if o is not None or n is not None else "")
+
+
+# --------------------------------------------------------------------------- lists
+@router.get("/api/lists/table")
+def lists_table(ctx: dict = Depends(require_ctx)):
+    """Leads screen: every list of the client's campaigns with leads left (same rule as Home)."""
+    rows, _ = _campaign_bundle(ctx)
+    out = []
+    for r in rows:
+        for l in r["_lists"]:
+            lcd = l.get("list_lastcalldate")
+            out.append({"list_id": l["list_id"], "list_name": l["list_name"], "active": l["active"],
+                        "campaign_id": r["campaign_id"], "campaign_name": r["campaign_name"], "campaign_active": r["active"],
+                        "leads_left": _left_in_list(r["_counts"], l["list_id"], r["_ds"]),
+                        "total": _total_in_list(r["_counts"], l["list_id"]),
+                        "last_call": _iso(lcd) if isinstance(lcd, datetime) and lcd.year > 2000 else None})
+    out.sort(key=lambda x: x["list_id"])
+    return {"lists": out, "campaigns": [{"campaign_id": r["campaign_id"], "campaign_name": r["campaign_name"]} for r in rows]}
 
 
 # --------------------------------------------------------------------------- users
@@ -595,15 +612,25 @@ def remote_agents_table(ctx: dict = Depends(require_ctx)):
                 cur.execute(f"SELECT campaign_id, active, campaign_name FROM vicidial_campaigns WHERE campaign_id IN ({_ph(camps)})", camps)
                 active = {r["campaign_id"]: r for r in cur.fetchall()}
             calls = _ra_calls_today(cur, ras)
+            all_users = [u for a in ras for u in _ra_users(a)]
+            busy = {}
+            if all_users:
+                cur.execute("SELECT user FROM vicidial_live_agents WHERE status='INCALL' "
+                            f"AND user IN ({_ph(all_users)})", all_users)
+                busy = {r["user"] for r in cur.fetchall()}
     finally:
         conn.close()
     rows = []
     for a in ras:
         p = _ra_public(a, (active.get(a["campaign_id"]) or {}).get("active"), calls)
         p["campaign_name"] = (active.get(a["campaign_id"]) or {}).get("campaign_name", a["campaign_id"])
+        users = _ra_users(a)
+        p["user_ids"] = f"{users[0]}–{users[-1]}" if len(users) > 1 else users[0]
+        p["busy"] = sum(1 for u in users if u in busy) if a["status"] == "ACTIVE" else 0
         rows.append(p)
     used = sum(r["lines"] for r in rows if r["status"] == "ACTIVE")
     return {"remote_agents": rows, "lines_used": used, "max_lines": base["max_bot_lines"],
+            "busy_now": sum(r["busy"] for r in rows), "calls_today": sum(r["calls_today"] for r in rows),
             "can_toggle": base["can_toggle"], "can_change_lines": base["can_change_lines"], "note": base["note"]}
 
 
@@ -626,7 +653,12 @@ def new_campaign_options(name: str = "", ctx: dict = Depends(require_ctx)):
     hours = [{"id": c["call_time_id"], "label": _ct_label(c)} for c in cts]
     lim = None if ctx["role"] == "owner" else M.client_limits(ctx["user_group"])
     used = None if ctx["role"] == "owner" else M._count_client_campaigns(ctx["user_group"])
-    return {"templates": [{"template_id": t["template_id"], "name": t["name"]} for t in tpls],
+    sets = M.all_campaign_settings()
+
+    def rng(t):
+        st = sets.get(M._tpl_campaign_id(t["template_id"])) or sets.get(t.get("source_campaign_id") or "") or {}
+        return {"dial_min": st.get("dial_min"), "dial_max": st.get("dial_max")}
+    return {"templates": [{"template_id": t["template_id"], "name": t["name"], "notes": t.get("notes"), **rng(t)} for t in tpls],
             "calling_hours": hours, "suggested_id": suggest_campaign_id(name) if name.strip() else None,
             "max_campaigns": lim["max_campaigns"] if lim else None, "campaigns_used": used}
 
