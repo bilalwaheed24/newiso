@@ -543,6 +543,11 @@ def _change_words(x, cid):
     if area == "redial" and a == "set":
         return "changed how often the same number is called again"
     if area == "dnc":
+        if a == "from_sales":
+            m = re.match(r"(\d+)", n)
+            return f"added {int(m.group(1)):,} sold numbers to Do Not Call" if m else "added sold numbers to Do Not Call"
+        if a == "upload":
+            return "uploaded numbers to Do Not Call"
         return "added a number to Do Not Call" if a == "add" else "removed a number from Do Not Call"
     if area == "owner":
         return {"campaign_settings": "changed what you may change on this campaign (dial speed range, lock)",

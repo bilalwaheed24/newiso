@@ -27,6 +27,11 @@ if not DEMO:
     print("The seed demo is not loaded (group ZZDEMO). Run: python3.11 ops/seed_demo.py"); sys.exit(2)
 FORBIDDEN_KEYS = ("dial_prefix", "carrier", "extension", "server_ip", "conf_exten", "registration", "account_entry", "dialplan")
 made = {"campaigns": [], "users": [], "lists": []}
+DNC_BEFORE = None      # SOLAR's campaign DNC before the "Add these numbers to DNC" test; put back in the cleanup
+
+
+def solar_dnc():
+    return {x for x in sql("select phone_number from vicidial_campaign_dnc where campaign_id='SOLAR'").split("\n") if x}
 
 
 def no_secret_fields(b):
@@ -298,7 +303,89 @@ try:
     check("Email daily", "demo client", "a VICIdial-style report can be emailed daily", st == 200, (st, detail(b)))
     st, b, _ = d.req("POST", "/api/client-reports/wb/email-daily", {"on": True, "email": "demo@example.com"}); check("Email daily", "demo client", "live whiteboard cannot be emailed", st == 400, st)
     d.req("POST", "/api/client-reports/apd/email-daily", {"on": False})
+
+    # ------------------------------------------------------------ Quick reports (client_reports_quick)
+    QR = "Quick reports"
+    check(QR, "demo client", "4 quick reports on top: Sales, List results, Sale recordings, Download numbers",
+          [x["id"] for x in vo.get("quick", [])] == ["sales", "listres", "salerec", "nums"], [x["id"] for x in vo.get("quick", [])])
+    for x in vo.get("quick", []):
+        st, b, _ = d.req("GET", f"/api/client-reports/vici/{x['id']}")
+        check(QR, "demo client", f"{x['name']} runs", st == 200 and b.get("sections") and not no_secret_fields(b), (st, detail(b)))
+        st, b, _ = c.req("GET", f"/api/client-reports/vici/{x['id']}?campaigns=SOLAR"); check(QR, "other client", f"{x['name']}: ZZDEMO campaign refused", st == 403, st)
+        st, b, _ = c.req("GET", f"/api/client-reports/vici/{x['id']}")
+        check(QR, "other client", f"{x['name']}: nothing of ZZDEMO", st == 200 and "SOLAR" not in json.dumps(b), st)
+    st, b, _ = a.req("GET", "/api/client-reports/vici/sales"); check(QR, "agent", "agent refused", st in (401, 403), st)
+    st, b, _ = d.req("GET", "/api/client-reports/vici/nums?statuses=A%27B"); check(QR, "demo client", "a bad status refused", st == 400, st)
+    st, b, _ = d.req("GET", "/api/client-reports/vici/sales?lists=99901"); check(QR, "demo client", "another client's list refused", st == 403, st)
+    # Sales = VICIdial's own rows (SOLAR, today): outbound sales + inbound / transfer sales on SOLAR's lists in its inbound groups
+    B = f"call_date >= '{day} 00:00:00' and call_date <= '{day} 23:59:59'"
+    sl = sql("select group_concat(list_id) from vicidial_lists where campaign_id='SOLAR'") or "0"
+    igs = [g for g in (sql("select closer_campaigns from vicidial_campaigns where campaign_id='SOLAR'") or "").split() if g != "-" and not g.startswith("AGENTDIRECT")]
+    want = int(sql(f"select count(*) from vicidial_log where {B} and campaign_id='SOLAR' and status='SALE'"))
+    if igs:
+        want += int(sql(f"select count(*) from vicidial_closer_log where {B} and status='SALE' and list_id in ({sl}) and campaign_id in ("
+                        + ",".join(f"'{g}'" for g in igs) + ")"))
+    st, sb, _ = d.req("GET", "/api/client-reports/vici/sales?campaigns=SOLAR")
+    every = next((x for x in sb.get("sections", []) if x["title"] == "EVERY SALE"), {}) if st == 200 else {}
+    check(QR, "demo client", "Sales (SOLAR today) = VICIdial's sale rows", st == 200 and sb["totals"]["sales"] == want and len(every.get("rows", [])) == want and want > 0,
+          (sb.get("totals"), want))
+    check(QR, "demo client", "every sale has date, phone, list, campaign, user, status", every.get("cols", [])[:6] == ["DATE", "PHONE NUMBER", "LIST", "CAMPAIGN", "USER", "STATUS"]
+          and all(r[1] and r[3] == "SOLAR" and r[5] == "SALE" for r in every.get("rows", [])), every.get("cols"))
+    per = next((x for x in sb.get("sections", []) if x["title"].startswith("SALES PER USER")), {})
+    check(QR, "demo client", "sales per user add up to the total", per and per["rows"][-1][2] == f"{want:,}"
+          and sum(int(r[2].replace(",", "")) for r in per["rows"][:-1]) == want, per.get("rows", [])[-1:])
+    st, x, ct = d.req("GET", "/api/client-reports/vici/sales?campaigns=SOLAR&format=csv"); check(QR, "demo client", "Sales DOWNLOAD (CSV)", st == 200 and "text/csv" in ct and "EVERY SALE" in str(x), st)
+    # List results = vicidial_list counts
+    lid = sl.split(",")[0]
+    st, lb, _ = d.req("GET", f"/api/client-reports/vici/listres?lists={lid}")
+    t = lb.get("totals", {}) if st == 200 else {}
+    check(QR, "demo client", f"List results (list {lid}): leads and sales = vicidial_list", st == 200 and t.get("leads") == int(sql(f"select count(*) from vicidial_list where list_id={lid}"))
+          and t.get("sales") == int(sql(f"select count(*) from vicidial_list where list_id={lid} and status='SALE'"))
+          and t.get("not_called") == int(sql(f"select count(*) from vicidial_list where list_id={lid} and status='NEW'")), t)
+    check(QR, "demo client", "List results has the columns asked for", st == 200 and lb["sections"][1]["cols"][3:11] == ["TOTAL LEADS", "CALLED", "NOT CALLED", "SALE", "DNC",
+          "ANSWERING MACHINE", "DISCONNECTED / WRONG", "NO ANSWER"], lb.get("sections", [{}, {}])[1].get("cols"))
+    check(QR, "demo client", "one section (and DOWNLOAD) per list", st == 200 and any(x["title"].startswith(f"LIST {lid} ") for x in lb["sections"]), "")
+    # Sale recordings: transfer leg too; play / download only for own calls
+    d3 = sql("select curdate() - interval 3 day")
+    st, rb, _ = d.req("GET", f"/api/client-reports/vici/salerec?date_from={d3}&date_to={day}")
+    rs = next((x for x in rb.get("sections", []) if x["title"] == "SALE RECORDINGS"), {}) if st == 200 else {}
+    recs = [m for lst in rs.get("recs", []) for m in lst]
+    check(QR, "demo client", "Sale recordings: sales with recordings, transfer / three-way legs included", st == 200 and recs and rb["totals"]["xfer_legs"] > 0
+          and any(m["leg"].startswith("Transfer") for m in recs), rb.get("totals"))
+    one = next((m for m in recs if m["file"]), None)
+    if one:
+        st, x, ct = d.req("GET", f"/api/recording/{one['id']}"); check(QR, "demo client", "a sale recording plays (audio)", st == 200 and "audio" in ct, (st, ct))
+        st, x, ct = d.req("GET", f"/api/recording/{one['id']}/download"); check(QR, "demo client", "a sale recording downloads", st == 200, st)
+        st, x, _ = c.req("GET", f"/api/recording/{one['id']}"); check(QR, "other client", "another client's sale recording refused", st in (403, 404), st)
+    else:
+        check(QR, "demo client", "a sale recording has its audio file (seed)", False, "no file")
+    # Download numbers: plain CSV, the statuses asked for, the dates asked for
+    st, x, ct = d.req("GET", f"/api/client-reports/vici/nums?campaigns=SOLAR&statuses=SALE&date_from={d3}&date_to={day}&format=csv")
+    lines = [ln for ln in str(x).splitlines() if ln.strip()]
+    want = int(sql(f"select count(*) from vicidial_list where list_id in ({sl}) and status='SALE' and last_local_call_time >= '{d3} 00:00:00' "
+                   f"and last_local_call_time <= '{day} 23:59:59'"))
+    check(QR, "demo client", "Download numbers: plain CSV of the numbers with that status (= vicidial_list)", st == 200 and "text/csv" in ct
+          and want > 0 and lines and lines[0].startswith("PHONE NUMBER") and len(lines) - 1 == want and all(",SALE," in ln for ln in lines[1:]), (len(lines) - 1, want))
+    # Add these numbers to DNC: confirm count, scope, change log; then put the campaign DNC back
+    before = DNC_BEFORE = solar_dnc()
+    n_dnc = sb.get("totals", {}).get("dnc_numbers", 0)
+    st, b, _ = d.req("POST", "/api/client-reports/vici/sales/dnc?campaigns=SOLAR", {"expect": n_dnc + 1})
+    check(QR, "demo client", "DNC: refused when the count is not the one the client saw", st == 409
+          and solar_dnc() == before, st)
+    st, b, _ = c.req("POST", "/api/client-reports/vici/sales/dnc?campaigns=SOLAR", {"expect": n_dnc}); check(QR, "other client", "DNC on a ZZDEMO campaign refused", st == 403, st)
+    st, b, _ = a.req("POST", "/api/client-reports/vici/sales/dnc?campaigns=SOLAR", {"expect": n_dnc}); check(QR, "agent", "DNC refused", st in (401, 403), st)
+    st, b, _ = d.req("POST", "/api/client-reports/vici/sales/dnc?campaigns=SOLAR", {"expect": n_dnc})
+    after = solar_dnc()
+    sold = {r[1] for r in every.get("rows", [])}
+    check(QR, "demo client", "DNC: every sold number is now on SOLAR's DNC", st == 200 and sold <= after and b.get("added") == len(after - before), (st, detail(b), len(sold - after)))
+    check(QR, "demo client", "DNC: written to the change log", int(psql("select count(*) from change_log where area='dnc' and action='from_sales' and panel_user='zz_demo' "
+          "and changed_at > now() - interval 5 minute") or 0) >= 1, "")
 finally:
+    if DNC_BEFORE is not None:      # remove only the numbers this test added to SOLAR's DNC
+        for p in solar_dnc() - DNC_BEFORE:
+            if p.isdigit():
+                sql(f"delete from vicidial_campaign_dnc where campaign_id='SOLAR' and phone_number='{p}'")
+        check("Quick reports", "demo client", "DNC put back as it was (test)", solar_dnc() == DNC_BEFORE, "")
     # ------------------------------------------------------------ cleanup (only what this test made)
     for cid in made["campaigns"]:
         if not cid or cid in DEMO or not cid.isalnum():

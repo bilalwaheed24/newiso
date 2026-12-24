@@ -84,6 +84,8 @@ MENU = [
 REP = {r[0]: {"id": r[0], "name": r[1], "file": r[2], "desc": r[3], "subs": r[4], "fields": r[5], "avail": r[6], "group": g}
        for g, items in MENU for r in items}
 LIVE = {"rt", "rtc", "wb"}
+QUICK_MENU = []           # the Quick reports cards (client_reports_quick fills it)
+PLAIN_CSV = set()         # reports whose DOWNLOAD is one plain table (no section lines)
 R.EXTRA_REPORT_IDS = set(REP) - LIVE        # may be emailed daily
 
 
@@ -992,7 +994,7 @@ def vici_options(ctx: dict = Depends(M.require_ctx)):
     menu = [{"name": g, "reports": [{"id": r[0], "name": r[1], "file": r[2], "desc": r[3], "subs": r[4], "fields": r[5],
                                      "unavailable": _why(r[6], s.owner)}
                                     for r in items]} for g, items in MENU]
-    return {"menu": menu, "today": date.today().isoformat(), "server_tz": M.SERVER_TZ, "live": sorted(LIVE),
+    return {"menu": menu, "quick": QUICK_MENU, "today": date.today().isoformat(), "server_tz": M.SERVER_TZ, "live": sorted(LIVE),
             "campaigns": [{"id": k, "name": v} for k, v in sorted(s.my_camps.items())],
             "lists": [{"id": k, "name": v["list_name"], "campaign": v["campaign_id"]} for k, v in s.my_lists.items()],
             "ingroups": s.my_ingroups, "ugroups": s.my_ugroups, "dids": dids,
@@ -1055,7 +1057,14 @@ def vici_run(report_id: str, request: Request, ctx: dict = Depends(M.require_ctx
         return {**head, "unavailable": True, "sections": [], "totals": {}, "note": note}
     if format == "csv":
         only = section if 0 <= section < len(sections) else None
-        body = _csv(sections, only)
+        if report_id in PLAIN_CSV:
+            only = next((i for i, x in enumerate(sections) if x["kind"] == "table"), only)
+            buf = io.StringIO(); w = csv.writer(buf)
+            if only is not None:
+                w.writerow(sections[only]["cols"]); w.writerows(sections[only]["rows"])
+            body = buf.getvalue()
+        else:
+            body = _csv(sections, only)
         fn = f"{report_id}{'-' + str(only + 1) if only is not None else ''}-{s.d_from}-{s.d_to}.csv"
         M.log_change(ctx["user"], "reports", "download", report_id,
                      new=f"{','.join(s.camps) if a.get('campaigns') else 'all'} {s.d_from}..{s.d_to}" + (f" section={only + 1}" if only is not None else ""),

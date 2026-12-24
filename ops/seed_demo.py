@@ -19,11 +19,14 @@ Every seeded row carries a marker (SEED_DEMO in a description/comment column, or
 rows with both. Refuses to run unless the server is the test server.
 """
 import argparse
+import glob
 import json
 import os
 import random
 import secrets
+import shutil
 import socket
+import subprocess
 import sys
 from datetime import datetime, timedelta
 
@@ -141,6 +144,7 @@ def remove(cur):
     run("closer log", "DELETE FROM vicidial_closer_log WHERE uniqueid LIKE 'SEED%%' AND user_group=%s", [GROUP])
     run("did log", "DELETE FROM vicidial_did_log WHERE uniqueid LIKE 'SEED%%'", [])
     run("recordings", "DELETE FROM recording_log WHERE filename LIKE 'SEED_DEMO_%%'", [])
+    n["demo audio files"] = remove_demo_audio()
     run("callbacks", "DELETE FROM vicidial_callbacks WHERE comments=%s", [MARK])
     if users:
         u = sorted(users)
@@ -415,6 +419,7 @@ def logs(cur, rnd):
     now = datetime.now()
     today0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
     vlog, clog, dlog, alog, rlog, cbs, ulog = [], [], [], [], [], [], []
+    sale_files = set()
     seq = 0
     statuses = [s for s, _ in OUTCOMES]
     weights = [w for _, w in OUTCOMES]
@@ -459,12 +464,21 @@ def logs(cur, rnd):
                 if st == "CALLBK":
                     when = t + timedelta(days=1, hours=rnd.randint(-30, 2))
                     cbs.append((ld["lead_id"], ld["list_id"], cid, "ACTIVE", t, when, t, user, "ANYONE", MARK, GROUP, "CALLBK"))
+                if human and not by_ra and st == "SALE":
+                    sale_files.add(f"SEED_DEMO_{uid}")
                 if st == "XFER" and cid in ig_of:
                     ig = ig_of[cid]
                     q = rnd.randint(2, 40)
+                    xst, closer = rnd.choice(["SALE", "NI", "CALLBK"]), rnd.choice(users)
                     clog.append((ld["lead_id"], ld["list_id"], ig, t + timedelta(seconds=length), ep + length, ep + length + 200, 200,
-                                 rnd.choice(["SALE", "NI", "CALLBK"]), "1", ld["phone_number"], rnd.choice(users), q, GROUP,
-                                 uid + "X", "CALLER"))
+                                 xst, "1", ld["phone_number"], closer, q, GROUP, uid + "X", "CALLER"))
+                    if xst == "SALE":     # the transfer / three-way leg with the closer (licensed agent) is recorded too
+                        x0 = t + timedelta(seconds=length)
+                        rlog.append((f"Local/8600052@default-{seq}", sip, "8309", x0, ep + length, x0 + timedelta(seconds=200), ep + length + 200,
+                                     200, 3.33, f"SEED_DEMO_{uid}X", "", ld["lead_id"], closer, uid + "X"))
+                        sale_files.add(f"SEED_DEMO_{uid}X")
+                        if human and not by_ra:     # the first agent's leg of a sale, too
+                            sale_files.add(f"SEED_DEMO_{uid}")
             # inbound calls for "inbound + outbound" campaigns
             if i % 5 == 3 and cid in ig_of:
                 ig = ig_of[cid]
@@ -477,8 +491,13 @@ def logs(cur, rnd):
                     st = rnd.choices(["SALE", "NI", "CALLBK", "DROP"], [20, 50, 20, 10])[0]
                     length = rnd.randint(40, 500) if st != "DROP" else q
                     uid = f"SEED{seq:08d}.{i:02d}"
+                    agent = "VDCL" if st == "DROP" else rnd.choice(users)
                     clog.append((ld["lead_id"], ld["list_id"], ig, t, ep, ep + length, length, st, "1", ld["phone_number"],
-                                 "VDCL" if st == "DROP" else rnd.choice(users), q, GROUP, uid, "CALLER" if st != "DROP" else "ABANDON"))
+                                 agent, q, GROUP, uid, "CALLER" if st != "DROP" else "ABANDON"))
+                    if st == "SALE":      # inbound sales are recorded
+                        rlog.append((f"Local/8600053@default-{seq}", sip, "8309", t, ep, t + timedelta(seconds=length), ep + length,
+                                     length, round(length / 60, 2), f"SEED_DEMO_{uid}", "", ld["lead_id"], agent, uid))
+                        sale_files.add(f"SEED_DEMO_{uid}")
                     if ig in did_of_ig and did_of_ig[ig] in did_ids:
                         dlog.append((uid, f"SIP/carrier-{seq}", sip, ld["phone_number"], "Demo caller", did_of_ig[ig], t,
                                      did_ids[did_of_ig[ig]], "IN_GROUP"))
@@ -496,6 +515,14 @@ def logs(cur, rnd):
     cur.executemany("INSERT INTO vicidial_log (uniqueid, lead_id, list_id, campaign_id, call_date, start_epoch, end_epoch, length_in_sec, "
                     "status, phone_code, phone_number, user, comments, processed, user_group, term_reason, alt_dial, called_count) "
                     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", vlog)
+    # each called lead's last call time, like VICIdial keeps it (older calls: the day after the lead came in)
+    cur.execute(f"UPDATE vicidial_list SET last_local_call_time = IF(called_count > 0, entry_date + INTERVAL 1 DAY, NULL) "
+                f"WHERE list_id IN ({ph(LIST_IDS)})", LIST_IDS)
+    last = {}
+    for r in vlog:
+        last[r[1]] = max(last.get(r[1], r[4]), r[4])
+    cur.executemany("UPDATE vicidial_list SET last_local_call_time=%s WHERE lead_id=%s AND called_count > 0",
+                    [(t, lead) for lead, t in last.items()])
     cur.executemany("INSERT INTO vicidial_closer_log (lead_id, list_id, campaign_id, call_date, start_epoch, end_epoch, length_in_sec, "
                     "status, phone_code, phone_number, user, queue_seconds, user_group, uniqueid, term_reason) "
                     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", clog)
@@ -512,7 +539,35 @@ def logs(cur, rnd):
     cur.executemany("INSERT INTO vicidial_user_log (user, event, campaign_id, event_date, event_epoch, user_group, session_id, "
                     "server_ip, extension) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)", ulog)
     return {"calls": len(vlog), "inbound/transfer": len(clog), "did": len(dlog), "agent log": len(alog),
-            "recordings": len(rlog), "callbacks": len(cbs), "logins": len(ulog)}
+            "recordings": len(rlog), "sale audio (demo)": demo_audio(sale_files), "callbacks": len(cbs), "logins": len(ulog)}
+
+
+REC_MP3 = "/var/spool/asterisk/monitorDONE/MP3"
+SAMPLE = "SEED_DEMO__sample.mp3"
+
+
+def remove_demo_audio():
+    n = 0
+    for f in glob.glob(os.path.join(REC_MP3, "SEED_DEMO_*")):
+        if os.path.basename(f).startswith("SEED_DEMO_") and (os.path.islink(f) or os.path.isfile(f)):
+            os.remove(f); n += 1
+    return n
+
+
+def demo_audio(names):
+    """Sale recordings get a short demo sound (one file, linked under each recording's name) so Play / Download work.
+    Only SEED_DEMO_* files; --remove deletes them."""
+    if not os.path.isdir(REC_MP3) or not shutil.which("sox") or not shutil.which("lame"):
+        return 0
+    remove_demo_audio()
+    base = os.path.join(REC_MP3, SAMPLE)
+    wav = base[:-4] + ".wav"
+    subprocess.run(["sox", "-n", "-r", "8000", "-c", "1", wav, "synth", "6", "sine", "440", "vol", "0.2", "fade", "0.3", "6", "0.5"], check=True)
+    subprocess.run(["lame", "--quiet", "-b", "16", wav, base], check=True)
+    os.remove(wav)
+    for nm in names:
+        os.symlink(SAMPLE, os.path.join(REC_MP3, f"{nm}-all.mp3"))
+    return len(names)
 
 
 def main():

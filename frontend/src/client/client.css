@@ -351,3 +351,24 @@
 .cp-btn2.sm.blue { border-color: var(--blue); color: var(--blue); font-weight: 600; }
 .cp-vr-notyet { padding: 18px; border: 1px dashed var(--field); border-radius: 14px; font-size: 14px; color: var(--muted); text-align: center; }
 @media (max-width: 899px) { .cp-vr-list { padding: 16px; grid-template-columns: 1fr; } }
+
+/* Quick reports (Sales, List results, Sale recordings, Download numbers) on top of the report list */
+.cp-vr-qh { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 4px 0 10px; }
+.cp-vr-quick { margin-bottom: 22px; }
+.cp-vr-quick .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.cp-vr-quick .card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; text-align: left; background: #fff; border: 1px solid var(--line);
+  border-radius: 16px; padding: 18px; font: inherit; cursor: pointer; min-height: 132px; }
+.cp-vr-quick .card:hover, .cp-vr-quick .card:focus-visible { border-color: var(--blue); box-shadow: 0 0 0 3px #DBE7FF; }
+.cp-vr-quick .card .ic { width: 34px; height: 34px; border-radius: 10px; background: #EFF4FF; color: var(--blue); display: grid; place-items: center;
+  font-weight: 700; font-size: 16px; }
+.cp-vr-quick .card .t { font-size: 16px; font-weight: 700; color: var(--ink, #111827); }
+.cp-vr-quick .card .d { font-size: 13px; color: var(--muted); line-height: 1.4; }
+.cp-vr-dnc { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 14px 0; padding: 12px 14px; background: #FFF7ED;
+  border: 1px solid #FED7AA; border-radius: 12px; font-size: 14px; }
+.cp-vr-recs { display: flex; flex-direction: column; gap: 6px; min-width: 260px; }
+.cp-vr-recs .rec { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.cp-vr-recs .leg { font-size: 12px; color: var(--muted); width: 100%; }
+.cp-vr-recs audio { height: 32px; max-width: 240px; }
+@media (max-width: 899px) { .cp-vr-quick .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 480px) { .cp-vr-quick .cards { gap: 10px; } .cp-vr-quick .card { min-height: 0; padding: 12px; border-radius: 12px; }
+  .cp-vr-quick .card .t { font-size: 15px; } .cp-vr-quick .card .d { font-size: 12px; } }

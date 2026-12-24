@@ -247,6 +247,42 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
     ok("A report that cannot run says to ask the account manager (no table names, no form)",
        "isn't available on your account yet. Ask your account manager." in txt and "vicidial_" not in txt and pg.locator(".cp-vr-opts").count() == 0, txt[:120])
     pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-list", timeout=15000)
+    # Quick reports: 4 cards on top, the full list below under "All reports"
+    cards = pg.locator(".cp-vr-quick .card .t").all_inner_texts()
+    ok("Quick reports: 4 cards on top (Sales, List results, Sale recordings, Download numbers), 'All reports' below",
+       cards == ["Sales", "List results", "Sale recordings", "Download numbers"] and pg.locator("h2.cp-vr-qh", has_text="All reports").count() == 1
+       and pg.locator(".cp-vr-quick").evaluate("e => e.getBoundingClientRect().top") < pg.locator(".cp-vr-list").evaluate("e => e.getBoundingClientRect().top"), cards)
+    shot("reports-quick")
+    pg.locator(".cp-vr-quick .card", has_text="Sales").first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
+    pg.locator("button", has_text="SUBMIT").click(); pg.wait_for_selector(".cp-vr-sec", timeout=30000); pg.wait_for_timeout(400)
+    secs = pg.locator(".cp-vr-sec h2").all_inner_texts()
+    ok("Sales: per user + every sale, shown as tables (HTML)", any("SALES PER USER" in x for x in secs) and any("EVERY SALE" in x for x in secs), secs)
+    dnc = pg.locator(".cp-vr-dnc button", has_text="Add these numbers to DNC")
+    ok("Sales: 'Add these numbers to DNC' button", dnc.count() == 1 and dnc.is_enabled())
+    dnc.click(); cancel_dialog("Sales add to DNC")
+    shot("reports-sales")
+    pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-quick", timeout=15000)
+    pg.locator(".cp-vr-quick .card", has_text="List results").first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
+    pg.locator("button", has_text="SUBMIT").click(); pg.wait_for_selector(".cp-vr-sec", timeout=30000); pg.wait_for_timeout(400)
+    head = pg.locator(".cp-vr-sec >> nth=1").locator("th").all_inner_texts()
+    ok("List results: sale, DNC, answering machine, disconnected, no answer, not called per list", all(x in head for x in
+       ("SALE", "DNC", "ANSWERING MACHINE", "DISCONNECTED / WRONG", "NO ANSWER", "NOT CALLED")), head)
+    ok("List results: a DOWNLOAD per list", pg.locator(".cp-vr-sec h2", has_text="LIST ").count() >= 2)
+    pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-quick", timeout=15000)
+    pg.locator(".cp-vr-quick .card", has_text="Sale recordings").first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
+    pg.locator("button", has_text="SUBMIT").click(); pg.wait_for_selector(".cp-vr-sec", timeout=30000); pg.wait_for_timeout(400)
+    ok("Sale recordings: play + download, transfer / three-way leg shown", pg.locator(".cp-vr-recs audio").count() >= 1
+       and pg.locator(".cp-vr-recs a", has_text="Download").count() >= 1 and pg.locator(".cp-vr-recs .leg", has_text="Transfer").count() >= 1)
+    src = pg.locator(".cp-vr-recs audio").first.get_attribute("src")
+    au = pg.evaluate("async (u) => { const r = await fetch(u); return [r.status, r.headers.get('content-type')]; }", src)
+    ok("Sale recordings: the audio file loads", au[0] == 200 and "audio" in (au[1] or ""), au)
+    ok("Sale recordings: no sideways scroll", wide() <= 1, wide())
+    shot("reports-salerec")
+    pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-quick", timeout=15000)
+    pg.locator(".cp-vr-quick .card", has_text="Download numbers").first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
+    ok("Download numbers: dates, campaigns, lists, statuses", pg.locator("input[aria-label='From date']").count() == 1
+       and pg.locator("select[aria-labelledby=l-statuses]").count() == 1 and pg.locator("select[aria-labelledby=l-lists]").count() == 1)
+    pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-list", timeout=15000)
     ok("Reports: no JS errors", errs == [], errs[:2])
     shot("reports")
     ctx.close()

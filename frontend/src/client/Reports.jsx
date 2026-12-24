@@ -5,6 +5,8 @@
 //  4) "Change filters" reopens the form with the values in use; Cancel folds it back. No page reloads.
 // The URL holds the report and its filters (?report=out&campaigns=...&run=1), so a link opens straight on the folded report.
 // Client's own data only (checked on the server).
+// On top of the list: 4 "Quick reports" cards (Sales, List results, Sale recordings, Download numbers); the full
+// VICIdial list is below under "All reports". Sales has the only write: "Add these numbers to DNC" (confirm first).
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { api } from "../api";
 import { useData, downloadFile, Confirm } from "./ui";
@@ -89,19 +91,33 @@ export function Reports({ auth, campaign: camp0, report: rep0 }) {
   }, []);
   if (opt.err) return <div className="cp-err" role="alert">{opt.err}</div>;
   if (!opt.data) return <div className="cp-muted">Loading…</div>;
-  const all = opt.data.menu.flatMap((g) => g.reports.map((r) => ({ ...r, group: g.name })));
+  const quick = (opt.data.quick || []).map((r) => ({ ...r, group: "Quick reports", quick: true }));
+  const all = [...quick, ...opt.data.menu.flatMap((g) => g.reports.map((r) => ({ ...r, group: g.name })))];
   const r = all.find((x) => x.id === loc.report);
-  if (!r) return <ReportList menu={opt.data.menu} onOpen={open} />;
+  if (!r) return <ReportList menu={opt.data.menu} quick={quick} onOpen={open} />;
   const tz = (auth && auth.display_tz) || opt.data.server_tz;
   return <ReportPane key={`${r.id}|${loc.sub}`} r={r} sub={r.subs.includes(loc.sub) ? loc.sub : ""} o={opt.data} f0={loc.f} run0={loc.run}
     subs={subs} tz={tz} onBack={toList} />;
 }
 
-function ReportList({ menu, onOpen }) {
+const QUICK_ICON = { sales: "$", listres: "▤", salerec: "▶", nums: "⬇" };
+function ReportList({ menu, quick, onOpen }) {
   return (
     <>
       <div className="cp-head"><div><h1 className="cp-h1">Reports</h1>
-        <p className="cp-sub">The same reports as VICIdial, for your campaigns only. Click a report to open it.</p></div></div>
+        <p className="cp-sub">Your campaigns only. Start with a quick report, or pick any VICIdial report below.</p></div></div>
+      {quick.length > 0 && <section className="cp-vr-quick" aria-label="Quick reports">
+        <h2 className="cp-vr-qh">Quick reports</h2>
+        <div className="cards">
+          {quick.map((x) => (
+            <button key={x.id} type="button" className="card" onClick={() => onOpen(x.id)}>
+              <span className="ic" aria-hidden="true">{QUICK_ICON[x.id] || "•"}</span>
+              <span className="t">{x.name}</span><span className="d">{x.desc}</span>
+            </button>
+          ))}
+        </div>
+      </section>}
+      <h2 className="cp-vr-qh">All reports</h2>
       <section className="cp-vr-list" aria-label="All reports">
         {menu.map((g) => (
           <div key={g.name} className="cp-vr-group">
@@ -124,6 +140,7 @@ function ReportList({ menu, onOpen }) {
 }
 
 function ReportPane({ r, sub, o, f0, run0, subs, tz, onBack }) {
+  const dispDef = r.display || "TEXT";
   const fields = r.fields;
   const live = o.live.includes(r.id);
   const today = o.today;
@@ -197,7 +214,7 @@ function ReportPane({ r, sub, o, f0, run0, subs, tz, onBack }) {
     ig: o.ingroups.map((x) => [x, x]), did: o.dids.map((x) => [x, x]), ugroup: o.ugroups.map((x) => [x, x]),
     statuses: o.statuses.map((s) => [s.id, `${s.id} - ${s.name}`]),
   };
-  const display = val(applied || draft, "display", "TEXT");
+  const display = val(applied || draft, "display", dispDef);
   const tags = useMemo(() => {
     if (!applied) return [];
     const t = [];
@@ -218,7 +235,7 @@ function ReportPane({ r, sub, o, f0, run0, subs, tz, onBack }) {
       t.push([label, (opts.find(([id]) => id === v) || [v, v])[1]]);
     });
     if (fields.includes("archived") && val(applied, "archived") === "Y") t.push(["Archived data", "YES"]);
-    t.push(["Display", val(applied, "display", "TEXT")]);
+    t.push(["Display", val(applied, "display", dispDef)]);
     return t;
   }, [applied]); // eslint-disable-line react-hooks/exhaustive-deps
   const text = useMemo(() => (res && !res.unavailable ? asText(res, o.server_tz) : ""), [res]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -275,7 +292,7 @@ function ReportPane({ r, sub, o, f0, run0, subs, tz, onBack }) {
                   {opts.map(([id, t]) => <option key={id} value={id}>{t}</option>)}</select></div>
             ))}
             <div className="col"><label className="lab" htmlFor="vr-display">Display as:</label>
-              <select id="vr-display" value={val(draft, "display", "TEXT")} onChange={(e) => set("display", e.target.value)}>
+              <select id="vr-display" value={val(draft, "display", dispDef)} onChange={(e) => set("display", e.target.value)}>
                 <option value="TEXT">TEXT</option><option value="HTML">HTML</option></select></div>
           </div>
           <div className="go">
@@ -309,7 +326,20 @@ function ReportPane({ r, sub, o, f0, run0, subs, tz, onBack }) {
         <pre className="cp-vr-head">{`${res.name}:  ${res.generated}${dialerNote(o.server_tz)}${res.time_range ? `\nTime range: ${res.time_range}` : ""}`}</pre>
         {res.sections.map((x, i) => <Section key={`${x.title}${i}`} x={x} onDownload={() => csv(i)} />)}
       </>}
-      <p className="cp-muted small">Same report as VICIdial {r.file} · only your campaigns, lists, inbound groups, numbers and users ·
+      {r.id === "sales" && applied && res && !res.unavailable && (
+        <div className="cp-vr-dnc">
+          <span>{(res.totals.dnc_numbers || 0).toLocaleString("en-US")} sold numbers in this report.</span>
+          <button type="button" className="cp-btn2 sm" disabled={busy || !res.totals.dnc_numbers} onClick={() => setAsk({
+            title: "Add these numbers to Do Not Call?", ok: "Add to DNC", tone: "red",
+            text: `${res.totals.dnc_numbers.toLocaleString("en-US")} sold numbers will be added to the Do Not Call list of the campaign each sale is in. `
+              + "The dialer will not call them again in that campaign. You can remove a number later in DNC.",
+            run: async () => {
+              const x = await api(`/api/client-reports/vici/sales/dnc?${params(applied).toString()}`, { method: "POST", body: { expect: res.totals.dnc_numbers } });
+              setToast(x.note);
+            } })}>Add these numbers to DNC</button>
+        </div>
+      )}
+      <p className="cp-muted small">{r.quick ? "Quick report" : `Same report as VICIdial ${r.file}`} · only your campaigns, lists, inbound groups, numbers and users ·
         days follow the dialer's clock ({o.server_tz}).</p>
       {ask && !ask.email && <Confirm ask={ask} onClose={() => setAsk(null)} />}
       {ask && ask.email && <EmailDialog r={r} camp={firstCamp} defaultEmail={(subs.data && subs.data.default_email) || ""}
@@ -326,11 +356,28 @@ function Section({ x, onDownload }) {
       {x.kind === "kv" && <div className="kv">{x.kv.map(([k, val]) => <div key={k}><span>{k}:</span><b>{val}</b></div>)}</div>}
       {x.kind === "table" && (x.rows.length ? <div className="cp-scroll"><table className="cp-vr-table">
         <thead><tr>{x.cols.map((c, i) => <th key={i} scope="col">{c}</th>)}</tr></thead>
-        <tbody>{x.rows.map((row, i) => <tr key={i} className={x.total && i === x.rows.length - 1 ? "tot" : ""}>{row.map((c, j) => <td key={j}>{c}</td>)}</tr>)}</tbody>
+        <tbody>{x.rows.map((row, i) => <tr key={i} className={x.total && i === x.rows.length - 1 ? "tot" : ""}>{row.map((c, j) => <td key={j}>
+          {x.rec_col === j && x.recs ? <Recs list={x.recs[i] || []} /> : c}</td>)}</tr>)}</tbody>
       </table></div> : <div className="note">No rows.</div>)}
       {x.kind === "table" && x.all && <div className="note">Showing the first {x.shown.toLocaleString("en-US")} of {x.all.toLocaleString("en-US")} rows. DOWNLOAD has every row.</div>}
       {x.kind === "note" && <div className="note">{x.note}</div>}
     </section>
+  );
+}
+
+function Recs({ list }) {
+  if (!list.length) return <span className="cp-muted">no recording</span>;
+  return (
+    <div className="cp-vr-recs">
+      {list.map((m) => (
+        <div key={m.id} className="rec">
+          <span className="leg">{m.leg} · {m.length} · {m.user}</span>
+          {m.file ? <><audio controls preload="none" src={`/api/recording/${m.id}`} aria-label={`${m.leg}, ${m.length}`} />
+            <a className="cp-link small" href={`/api/recording/${m.id}/download`}>Download</a></>
+            : <span className="cp-muted small">the audio file is not on the dialer</span>}
+        </div>
+      ))}
+    </div>
   );
 }
 
