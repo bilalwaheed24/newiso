@@ -230,7 +230,10 @@ ok = st == 200 and len(b.get("chart", [])) == 7 and any(str(l["list_id"]) == "99
 check("B2 Card", "client", "own campaign card: 7-day chart, lists with counts, last call, calls today", ok, (st, str(b)[:160]))
 st, b, _ = c.req("GET", "/api/campaigns/1001/card"); check("B2 Card", "client", "other client's campaign card refused", st == 403, (st, detail(b)))
 st, b, _ = o.req("GET", "/api/campaigns/1001/card")
-check("B2 Card", "owner", "owner sees 1001 card (last call 2026-10-22)", st == 200 and str(b.get("last_call", "")).startswith("2026-10-22"), (st, b.get("last_call") if isinstance(b, dict) else b))
+want_last = sql("select left(max(d), 19) from (select max(call_date) d from vicidial_log where campaign_id='1001' "
+                "union all select max(call_date) from vicidial_closer_log where campaign_id='1001') x")
+check("B2 Card", "owner", f"owner sees 1001 card (last call = VICIdial's newest call, {want_last[:10]})", st == 200 and want_last
+      and str(b.get("last_call", "")).startswith(want_last), (st, b.get("last_call") if isinstance(b, dict) else b, want_last))
 st, b, _ = o.req("GET", "/api/campaigns/NOPE/card"); check("B2 Card", "owner", "unknown campaign gives 404", st == 404, (st, detail(b)))
 
 
