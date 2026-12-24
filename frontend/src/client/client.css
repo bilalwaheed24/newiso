@@ -329,3 +329,25 @@
 .cp-vr-opts .arch { white-space: nowrap; }
 .cp-vr-item.off button { color: #6B7280; text-decoration-color: #D1D5DB; }
 .cp-vr-item .na { font-size: 11px; color: #6B7280; background: #F3F4F6; border-radius: 6px; padding: 1px 6px; white-space: nowrap; }
+
+/* Reports flow: list page, then one report with folding filters */
+.cp-vr-list { background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 22px 24px; display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px 32px; align-items: start; }
+.cp-vr-list .cp-vr-group { display: flex; flex-direction: column; gap: 2px; padding-bottom: 14px; }
+.cp-vr-list .cp-vr-group .h { margin: 0 0 6px; padding: 0 0 6px; border-top: none; border-bottom: 1px solid var(--line2); }
+.cp-vr-list .cp-vr-item { padding: 0; }
+.cp-vr-back { align-self: flex-start; padding: 2px 0; }
+.cp-vr-top > div:first-child .cp-h1 { font-size: 26px; }
+.cp-vr-desc { margin: 4px 0 0; }
+.cp-vr-opts .hint { font-size: 12px; color: #6B7280; }
+.cp-vr-opts .btns { display: flex; gap: 10px; align-items: center; }
+.cp-vr-tags { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 10px 14px; display: flex; flex-wrap: wrap; gap: 8px;
+  align-items: center; position: sticky; top: 0; z-index: 5; box-shadow: 0 2px 8px rgba(17, 24, 39, .04); }
+.cp-vr-tags .tag { display: inline-flex; gap: 4px; align-items: baseline; padding: 5px 11px; border-radius: 999px; background: #EFF4FF; color: var(--blue-dark); font-size: 13px; }
+.cp-vr-tags .tag span { color: var(--muted); }
+.cp-vr-tags .grow { flex-grow: 1; }
+.cp-vr-tags .upd { font-size: 12px; color: var(--muted); }
+.cp-btn2.sm { min-height: 36px; padding: 0 12px; font-size: 14px; }
+.cp-btn2.sm.blue { border-color: var(--blue); color: var(--blue); font-weight: 600; }
+.cp-vr-notyet { padding: 18px; border: 1px dashed var(--field); border-radius: 14px; font-size: 14px; color: var(--muted); text-align: center; }
+@media (max-width: 899px) { .cp-vr-list { padding: 16px; grid-template-columns: 1fr; } }

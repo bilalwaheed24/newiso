@@ -37,7 +37,7 @@ export function ClientShell({ auth, onLogout }) {
   const [view, setView] = useState(() => (new URLSearchParams(window.location.search).has("report") ? { name: "reports" } : { name: "home" }));
   const go = useCallback((name, extra = {}) => {
     if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
-    setView({ name, ...extra }); window.scrollTo(0, 0);
+    setView({ name, ...extra, nonce: Date.now() }); window.scrollTo(0, 0);
   }, []);
   const openCampaign = useCallback((id, tab) => go("campaign", { id, tab }), [go]);
   const section = view.name === "campaign" ? "campaigns" : view.name;
@@ -73,7 +73,7 @@ export function ClientShell({ auth, onLogout }) {
           {view.name === "leads" && <Leads {...props} campaign={view.campaign} />}
           {view.name === "users" && <Users {...props} />}
           {view.name === "remote" && <RemoteAgents {...props} />}
-          {view.name === "reports" && <Reports {...props} campaign={view.campaign} report={view.report} />}
+          {view.name === "reports" && <Reports key={view.nonce || 0} {...props} campaign={view.campaign} report={view.report} />}
           <div className="cp-muted">Client Panel · v1.0</div>
         </main>
         <nav className="cp-tabbar" aria-label="Main menu">
