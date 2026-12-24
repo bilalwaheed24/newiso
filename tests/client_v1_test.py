@@ -285,7 +285,7 @@ try:
     na = [r for g in vo.get("menu", []) for r in g["reports"] if r["unavailable"]]
     check("VICIdial reports", "demo client", "reports that cannot run: same plain message, no table names", na and all(r["unavailable"] == plain for r in na)
           and "vicidial_" not in json.dumps(vo["menu"]) and "grant" not in json.dumps(vo["menu"]).lower(), [r["id"] for r in na])
-    st, x, _ = d.req("GET", "/api/client-reports/vici/pcr"); check("VICIdial reports", "demo client", "a report that cannot run says the plain message", st == 200 and x.get("note") == plain, x.get("note"))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/outivr"); check("VICIdial reports", "demo client", "a report that cannot run says the plain message", st == 200 and x.get("note") == plain, x.get("note"))
     st, x, _ = o.req("GET", "/api/client-reports/vici/options")
     check("VICIdial reports", "owner", "owner sees the technical reason", st == 200 and any("read-only grant" in (r["unavailable"] or "") for g in x["menu"] for r in g["reports"]), st)
     for rid in ("did", "ivr", "fcl", "tc", "tcs", "tcd", "cb"):
@@ -303,6 +303,46 @@ try:
     check("Email daily", "demo client", "a VICIdial-style report can be emailed daily", st == 200, (st, detail(b)))
     st, b, _ = d.req("POST", "/api/client-reports/wb/email-daily", {"on": True, "email": "demo@example.com"}); check("Email daily", "demo client", "live whiteboard cannot be emailed", st == 400, st)
     d.req("POST", "/api/client-reports/apd/email-daily", {"on": False})
+
+    # ------------------------------------------------------------ the last four VICIdial reports (client_reports_more)
+    MR = "VICIdial reports"
+    d3 = sql("select curdate() - interval 3 day")
+    B3 = f"call_date >= '{d3} 00:00:00' and call_date <= '{day} 23:59:59'"
+    for rid in ("fc", "src", "pass", "pcr"):
+        st, x, _ = d.req("GET", f"/api/client-reports/vici/{rid}?date_from={d3}&date_to={day}")
+        check(MR, "demo client", f"{rid} is built and runs", st == 200 and not x.get("unavailable") and x.get("sections") and not no_secret_fields(x), (st, x.get("note")))
+        st, x, _ = c.req("GET", f"/api/client-reports/vici/{rid}?campaigns=SOLAR"); check(MR, "other client", f"{rid}: ZZDEMO campaign refused", st == 403, st)
+        st, x, _ = a.req("GET", f"/api/client-reports/vici/{rid}"); check(MR, "agent", f"{rid}: agent refused", st in (401, 403), st)
+    st, x, _ = d.req("GET", f"/api/client-reports/vici/fc?ingroups=SOLAR_XFER&date_from={d3}&date_to={day}")
+    want = int(sql(f"select count(*) from vicidial_closer_log where {B3} and campaign_id='SOLAR_XFER'"))
+    tb = next((y for y in x.get("sections", []) if y["title"].startswith("USERS NEEDED PER HOUR")), {})
+    check(MR, "demo client", "Inbound Forecasting: calls = closer_log (SOLAR_XFER, 4 days), users needed per hour", st == 200 and x["totals"]["calls"] == want > 0
+          and tb.get("rows") and sum(int(r[1].replace(",", "")) for r in tb["rows"]) == want and x["totals"]["peak_users"] >= 1, (x.get("totals"), want))
+    st, x, _ = d.req("GET", f"/api/client-reports/vici/fc?sub=Advanced&ingroups=SOLAR_XFER&date_from={d3}&date_to={day}")
+    check(MR, "demo client", "Inbound Forecasting Advanced: one section per day of the week", st == 200
+          and sum(1 for y in x.get("sections", []) if "DAY - USERS NEEDED" in y["title"]) >= 2, [y["title"] for y in x.get("sections", [])])
+    st, x, _ = d.req("GET", "/api/client-reports/vici/fc?ingroups=AGENTDIRECT"); check(MR, "demo client", "Forecasting: a group outside the account refused", st == 403, st)
+    st, x, _ = d.req("GET", f"/api/client-reports/vici/src?campaigns=SOLAR&date_from={d3}&date_to={day}")
+    want = int(sql(f"select count(*) from vicidial_log where {B3} and campaign_id='SOLAR'"))
+    srcs = [r[0] for r in next((y for y in x.get("sections", []) if y["title"] == "LEAD SOURCE SUMMARY"), {}).get("rows", [])]
+    check(MR, "demo client", "Lead Source: calls = vicidial_log (SOLAR), split by the lead's source", st == 200 and x["totals"]["calls"] == want > 0
+          and "WEB_FORM" in srcs and srcs[-1] == "TOTAL:", (x.get("totals"), want, srcs))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/pass?campaigns=SOLAR")
+    sl = sql("select group_concat(list_id) from vicidial_lists where campaign_id='SOLAR'") or "0"
+    want = int(sql(f"select count(*) from vicidial_log where list_id in ({sl})"))
+    allp = next((y for y in x.get("sections", []) if y["title"].startswith("ALL LISTS")), {})
+    check(MR, "demo client", "Lists Pass: calls = vicidial_log on SOLAR's lists, 1st and 2nd pass shown", st == 200 and x["totals"]["calls"] == want > 0
+          and [r[0] for r in allp.get("rows", [])][:2] == ["1st pass", "2nd pass"], (x.get("totals"), want, [r[0] for r in allp.get("rows", [])]))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/pass?lists=99901"); check(MR, "demo client", "Lists Pass: another client's list refused", st == 403, st)
+    dc = ",".join(f"'{z}'" for z in sorted(DEMO))
+    want = int(sql(f"select count(*) from vicidial_agent_log where event_time >= '{day} 00:00:00' and event_time <= '{day} 23:59:59' and campaign_id in ({dc}) "
+                   "and status is not null and status <> '' and wait_sec<65000 and talk_sec<65000 and dispo_sec<65000 "
+                   "and user in (select user from vicidial_users where user_group='ZZDEMO')"))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/pcr")
+    calls = next((y for y in x.get("sections", []) if y["title"] == "CALLS"), {})
+    check(MR, "demo client", "Performance Comparison: 4 periods side by side, today's calls = agent_log", st == 200 and x["totals"]["calls"] == want > 0
+          and calls.get("cols", [])[2:] == ["DATES PICKED", "1 DAY BEFORE", "LAST 7 DAYS", "LAST 30 DAYS"], (x.get("totals"), want, calls.get("cols")))
+    st, x, ct = d.req("GET", "/api/client-reports/vici/pass?campaigns=SOLAR&format=csv"); check(MR, "demo client", "Lists Pass DOWNLOAD (CSV)", st == 200 and "text/csv" in ct, st)
 
     # ------------------------------------------------------------ Quick reports (client_reports_quick)
     QR = "Quick reports"

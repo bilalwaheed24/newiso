@@ -5644,11 +5644,13 @@ try:
     from backend import client_api as _client_api, client_reports as _client_reports
     from backend import client_reports_vici as _client_reports_vici
     from backend import client_reports_quick as _client_reports_quick  # noqa: F401 (adds the Quick reports)
+    from backend import client_reports_more as _client_reports_more  # noqa: F401 (fc, src, pass, pcr)
 except ImportError:          # tests import main.py as a top-level module
     import client_api as _client_api
     import client_reports as _client_reports
     import client_reports_vici as _client_reports_vici
     import client_reports_quick as _client_reports_quick  # noqa: F401
+    import client_reports_more as _client_reports_more  # noqa: F401
 app.include_router(_client_api.router)
 app.include_router(_client_reports_vici.router)
 app.include_router(_client_reports.router)

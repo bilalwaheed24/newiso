@@ -512,9 +512,17 @@ def logs(cur, rnd):
             if day and lo > li:
                 ulog.append((u, "LOGOUT", cid, lo, int(lo.timestamp()), GROUP, "8600051", sip, f"SIP/{u}"))
 
+    # the pass of each call (VICIdial writes the lead's called_count into vicidial_log): a lead's 1st call is pass 1, the next pass 2 ...
+    passes = {}
+    for k in sorted(range(len(vlog)), key=lambda k: (vlog[k][1], vlog[k][4])):
+        passes[vlog[k][1]] = passes.get(vlog[k][1], 0) + 1
+        vlog[k] = (*vlog[k][:17], passes[vlog[k][1]])
     cur.executemany("INSERT INTO vicidial_log (uniqueid, lead_id, list_id, campaign_id, call_date, start_epoch, end_epoch, length_in_sec, "
                     "status, phone_code, phone_number, user, comments, processed, user_group, term_reason, alt_dial, called_count) "
                     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", vlog)
+    # where each seed lead came from (the Lead Source report)
+    cur.execute(f"UPDATE vicidial_list SET source_id = ELT(1 + lead_id %% 4, 'WEB_FORM', 'FB_ADS', 'VENDOR_A', 'REFERRAL') "
+                f"WHERE list_id IN ({ph(LIST_IDS)}) AND (source_id IS NULL OR source_id = '')", LIST_IDS)
     # each called lead's last call time, like VICIdial keeps it (older calls: the day after the lead came in)
     cur.execute(f"UPDATE vicidial_list SET last_local_call_time = IF(called_count > 0, entry_date + INTERVAL 1 DAY, NULL) "
                 f"WHERE list_id IN ({ph(LIST_IDS)})", LIST_IDS)
