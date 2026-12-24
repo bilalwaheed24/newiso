@@ -82,6 +82,7 @@ REP = {r[0]: {"id": r[0], "name": r[1], "file": r[2], "desc": r[3], "subs": r[4]
        for g, items in MENU for r in items}
 LIVE = {"rt", "rtc", "wb"}
 QUICK_MENU = []           # the Quick reports cards (client_reports_quick fills it)
+EXTRA_OPTIONS = []        # functions(scope) -> extra keys for the options (the Quick reports' plain results)
 PLAIN_CSV = set()         # reports whose DOWNLOAD is one plain table (no section lines)
 R.EXTRA_REPORT_IDS = set(REP) - LIVE        # may be emailed daily
 
@@ -159,6 +160,7 @@ class Scope:
 
     def __init__(self, ctx, rid, a):
         self.ctx, self.rid, self.owner = ctx, rid, ctx["role"] == "owner"
+        self.raw = a
         conn = M.get_conn()
         try:
             with conn.cursor() as cur:
@@ -996,7 +998,7 @@ def vici_options(ctx: dict = Depends(M.require_ctx)):
             "lists": [{"id": k, "name": v["list_name"], "campaign": v["campaign_id"]} for k, v in s.my_lists.items()],
             "ingroups": s.my_ingroups, "ugroups": s.my_ugroups, "dids": dids,
             "users": [{"id": u, "name": r["full_name"] or u} for u, r in sorted(s.my_users.items())],
-            "statuses": [{"id": k, "name": v} for k, v in sts]}
+            "statuses": [{"id": k, "name": v} for k, v in sts], **{k: v for f in EXTRA_OPTIONS for k, v in f(s).items()}}
 
 
 NOT_AVAILABLE = "This report isn't available on your account yet. Ask your account manager."
@@ -1033,7 +1035,7 @@ def _csv(sections, only=None):
 
 
 @router.get("/api/client-reports/vici/{report_id}")
-def vici_run(report_id: str, request: Request, ctx: dict = Depends(M.require_ctx), format: str = "", section: int = -1):
+def vici_run(report_id: str, request: Request, ctx: dict = Depends(M.require_ctx), format: str = "", section: int = -1, plain: str = ""):
     meta = REP.get(report_id)
     if not meta:
         raise HTTPException(status_code=404, detail="This report was not found.")
@@ -1054,8 +1056,9 @@ def vici_run(report_id: str, request: Request, ctx: dict = Depends(M.require_ctx
         return {**head, "unavailable": True, "sections": [], "totals": {}, "note": note}
     if format == "csv":
         only = section if 0 <= section < len(sections) else None
-        if report_id in PLAIN_CSV:
-            only = next((i for i, x in enumerate(sections) if x["kind"] == "table"), only)
+        if report_id in PLAIN_CSV or (plain == "1" and only is not None and sections[only]["kind"] == "table"):
+            if only is None or sections[only]["kind"] != "table":
+                only = next((i for i, x in enumerate(sections) if x["kind"] == "table"), only)
             buf = io.StringIO(); w = csv.writer(buf)
             if only is not None:
                 w.writerow(sections[only]["cols"]); w.writerows(sections[only]["rows"])

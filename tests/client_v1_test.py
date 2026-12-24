@@ -406,6 +406,42 @@ try:
                    f"and last_local_call_time <= '{day} 23:59:59'"))
     check(QR, "demo client", "Download numbers: plain CSV of the numbers with that status (= vicidial_list)", st == 200 and "text/csv" in ct
           and want > 0 and lines and lines[0].startswith("PHONE NUMBER") and len(lines) - 1 == want and all(",SALE," in ln for ln in lines[1:]), (len(lines) - 1, want))
+    # Quick reports follow the design: number cards, plain tables, 7 plain results, a click on a count downloads those numbers
+    rs = {x["id"]: x for x in vo.get("results", [])}
+    check(QR, "demo client", "Download numbers: 7 plain results (machine, sale, DNC, disconnected, not interested, call back, no answer)",
+          list(rs) == ["am", "sale", "dnc", "dc", "ni", "cb", "na"] and "A" in rs["am"]["statuses"] and "SALE" in rs["sale"]["statuses"]
+          and "AB" in rs["na"]["statuses"] and "AB" not in rs["am"]["statuses"], {k: v["statuses"] for k, v in rs.items()})
+    amq = ",".join(f"'{z}'" for z in rs.get("am", {}).get("statuses", ["-"]))
+    want = int(sql(f"select count(*) from vicidial_list where list_id in ({sl}) and status in ({amq}) and last_local_call_time >= '{d3} 00:00:00' "
+                   f"and last_local_call_time <= '{day} 23:59:59'"))
+    st, x, _ = d.req("GET", f"/api/client-reports/vici/nums?campaigns=SOLAR&results=am&date_from={d3}&date_to={day}")
+    cards = (x.get("sections") or [{}])[0].get("cards", []) if st == 200 else []
+    prev = next((y for y in x.get("sections", []) if y.get("preview")), {})
+    check(QR, "demo client", "Download numbers 'Answering machine' = VICIdial's A/AA/AM/AL leads; 'Numbers found' card; 5-row preview; big download button",
+          st == 200 and x["totals"]["numbers"] == want > 0 and cards and cards[0]["k"] == "Numbers found" and cards[0]["v"] == f"{want:,}"
+          and prev.get("preview") == 5 and prev.get("dl_label") == f"Download {want:,} numbers (CSV)" and all(r[2] == "Answering machine" for r in prev["rows"]),
+          (x.get("totals"), want, cards[:1]))
+    st, x, _ = d.req("GET", "/api/client-reports/vici/nums?results=everything"); check(QR, "demo client", "an unknown result refused", st == 400, st)
+    st, x, _ = d.req("GET", f"/api/client-reports/vici/sales?campaigns=SOLAR")
+    ks = [cc["k"] for cc in (x.get("sections") or [{}])[0].get("cards", [])] if st == 200 else []
+    ev = next((y for y in x.get("sections", []) if y["title"] == "EVERY SALE"), {})
+    check(QR, "demo client", "Sales cards: Sales, Sale rate, Top seller, Not yet in DNC; every sale has Play + DNC + Download numbers",
+          ks == ["Sales", "Sale rate", "Top seller", "Not yet in DNC"] and ev.get("dnc_button") and ev.get("dl_label") == "Download numbers (CSV)"
+          and ev.get("rec_col") == 7 and len(ev.get("recs", [])) == len(ev.get("rows", [])), ks)
+    i_ev = next((i for i, y in enumerate(x.get("sections", [])) if y["title"] == "EVERY SALE"), -1)
+    st, body, ct = d.req("GET", f"/api/client-reports/vici/sales?campaigns=SOLAR&format=csv&section={i_ev}&plain=1")
+    check(QR, "demo client", "Download numbers (CSV) from Sales is one plain table", st == 200 and str(body).startswith("DATE,PHONE NUMBER") and "----------" not in str(body), str(body)[:60])
+    st, x, _ = d.req("GET", f"/api/client-reports/vici/listres?lists={lid}")
+    ks = [cc["k"] for cc in (x.get("sections") or [{}])[0].get("cards", [])] if st == 200 else []
+    check(QR, "demo client", "List results cards: Lists, Best list, Bad numbers, DNC; sale / DNC / machine / disconnected counts are links",
+          ks == ["Lists", "Best list", "Bad numbers", "DNC"] and x["sections"][1].get("num_links") == {"6": "sale", "7": "dnc", "8": "am", "9": "dc"}, ks)
+    sq = ",".join(f"'{z}'" for z in rs.get("sale", {}).get("statuses", ["-"]))
+    want = int(sql(f"select count(*) from vicidial_list where list_id={lid} and status in ({sq})"))
+    st, body, ct = d.req("GET", f"/api/client-reports/vici/nums?lists={lid}&results=sale&anydate=Y&format=csv")
+    got = len([ln for ln in str(body).splitlines() if ln.strip()]) - 1
+    check(QR, "demo client", f"a click on list {lid}'s sale count downloads those numbers (any date) = vicidial_list", st == 200 and got == want, (got, want))
+    st, body, _ = c.req("GET", f"/api/client-reports/vici/nums?lists={lid}&results=sale&anydate=Y&format=csv"); check(QR, "other client", "those numbers refused", st == 403, st)
+
     # Add these numbers to DNC: confirm count, scope, change log; then put the campaign DNC back
     before = DNC_BEFORE = solar_dnc()
     n_dnc = sb.get("totals", {}).get("dnc_numbers", 0)

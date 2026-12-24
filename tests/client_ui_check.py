@@ -5,6 +5,7 @@ For each of the 6 screens: loads it, checks no JS error and no sideways scroll, 
 kind of confirm dialog and presses Cancel (nothing is changed), and tries the 25-row pager.
 The session token is short-lived and the profile is deleted at the end."""
 import os, re, subprocess, sys, tempfile
+from datetime import date, timedelta
 from playwright.sync_api import sync_playwright
 
 user = next((a for a in sys.argv[1:] if not a.startswith("--") and not os.path.isdir(a)), "zz_demo")
@@ -24,7 +25,7 @@ def ok(name, cond, info=""):
 with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
     ctx = p.chromium.launch_persistent_context(prof, channel="chrome", headless=True,
                                                viewport={"width": 390, "height": 844} if mobile else {"width": 1280, "height": 900},
-                                               is_mobile=mobile, has_touch=mobile)
+                                               is_mobile=mobile, has_touch=mobile, accept_downloads=True)
     ctx.add_cookies([{"name": "panel_token", "value": tok, "domain": "localhost", "path": "/"}])
     pg = ctx.new_page()
     pg.on("pageerror", lambda e: errs.append(str(e)))
@@ -253,35 +254,79 @@ with sync_playwright() as p, tempfile.TemporaryDirectory() as prof:
        cards == ["Sales", "List results", "Sale recordings", "Download numbers"] and pg.locator("h2.cp-vr-qh", has_text="All reports").count() == 1
        and pg.locator(".cp-vr-quick").evaluate("e => e.getBoundingClientRect().top") < pg.locator(".cp-vr-list").evaluate("e => e.getBoundingClientRect().top"), cards)
     shot("reports-quick")
-    pg.locator(".cp-vr-quick .card", has_text="Sales").first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
-    pg.locator("button", has_text="SUBMIT").click(); pg.wait_for_selector(".cp-vr-sec", timeout=30000); pg.wait_for_timeout(400)
-    secs = pg.locator(".cp-vr-sec h2").all_inner_texts()
-    ok("Sales: per user + every sale, shown as tables (HTML)", any("SALES PER USER" in x for x in secs) and any("EVERY SALE" in x for x in secs), secs)
+    def quick_open(name):
+        pg.locator(".cp-vr-quick .card", has_text=name).first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
+
+    def quick_run():
+        pg.locator("button", has_text="SUBMIT").click(); pg.wait_for_selector(".cp-q", timeout=30000); pg.wait_for_timeout(400)
+
+    def plain_look(what):
+        ok(f"{what}: design look (number cards + plain tables; no 'Display as', no '----------' headings)",
+           pg.locator(".cp-q-stats .card").count() >= 1 and pg.locator(".cp-q-tb").count() >= 1 and pg.locator("#vr-display").count() == 0
+           and "----------" not in pg.inner_text(".cp-vr-pane") and pg.locator(".cp-vr-tags .tag", has_text="Display").count() == 0)
+
+    quick_open("Sales")
+    ok("Sales: no 'Display as' in the form", pg.locator("#vr-display").count() == 0)
+    quick_run(); plain_look("Sales")
+    ks = pg.locator(".cp-q-stats .k").all_inner_texts()
+    ok("Sales cards: Sales, Sale rate, Top seller, Not yet in DNC", ks == ["Sales", "Sale rate", "Top seller", "Not yet in DNC"], ks)
+    hs = pg.locator(".cp-q-tb h2").all_inner_texts()
+    ok("Sales: 'Sales by user' and 'Every sale' tables", "Sales by user" in hs and any(x.startswith("Every sale (") for x in hs), hs)
+    ok("Sales: ▶ Play on sale rows and a big 'Download numbers (CSV)' button", pg.locator(".cp-q-table .play").count() >= 1
+       and pg.locator(".cp-q-tb button.cp-btn", has_text="Download numbers (CSV)").count() == 1)
+    pg.locator(".cp-q-table .play").first.click(); pg.wait_for_timeout(500)
+    ok("Sales: ▶ Play opens the player in the row", pg.locator(".cp-q-table audio").count() == 1)
     dnc = pg.locator(".cp-vr-dnc button", has_text="Add these numbers to DNC")
-    ok("Sales: 'Add these numbers to DNC' button", dnc.count() == 1 and dnc.is_enabled())
+    ok("Sales: 'Add these numbers to DNC' next to the download button", dnc.count() == 1 and dnc.is_enabled())
     dnc.click(); cancel_dialog("Sales add to DNC")
     shot("reports-sales")
     pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-quick", timeout=15000)
-    pg.locator(".cp-vr-quick .card", has_text="List results").first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
-    pg.locator("button", has_text="SUBMIT").click(); pg.wait_for_selector(".cp-vr-sec", timeout=30000); pg.wait_for_timeout(400)
-    head = pg.locator(".cp-vr-sec >> nth=1").locator("th").all_inner_texts()
+    quick_open("List results"); quick_run(); plain_look("List results")
+    ks = pg.locator(".cp-q-stats .k").all_inner_texts()
+    ok("List results cards: Lists, Best list, Bad numbers, DNC", ks == ["Lists", "Best list", "Bad numbers", "DNC"], ks)
+    head = [x.upper() for x in pg.locator(".cp-q-tb >> nth=0").locator("th").all_inner_texts()]
     ok("List results: sale, DNC, answering machine, disconnected, no answer, not called per list", all(x in head for x in
        ("SALE", "DNC", "ANSWERING MACHINE", "DISCONNECTED / WRONG", "NO ANSWER", "NOT CALLED")), head)
-    ok("List results: a DOWNLOAD per list", pg.locator(".cp-vr-sec h2", has_text="LIST ").count() >= 2)
+    ok("List results: sale / DNC / machine / disconnected counts are download links", pg.locator(".cp-q-num").count() >= 4)
+    with pg.expect_download(timeout=20000) as dl:
+        pg.locator(".cp-q-num").first.click()
+    ok("List results: a click on a count downloads those numbers (CSV)", dl.value.suggested_filename.startswith("nums"), dl.value.suggested_filename)
+    ok("List results: each list's own status breakdown (folded)", pg.locator("details.cp-q-tb").count() >= 2)
+    shot("reports-listres")
     pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-quick", timeout=15000)
-    pg.locator(".cp-vr-quick .card", has_text="Sale recordings").first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
-    pg.locator("button", has_text="SUBMIT").click(); pg.wait_for_selector(".cp-vr-sec", timeout=30000); pg.wait_for_timeout(400)
-    ok("Sale recordings: play + download, transfer / three-way leg shown", pg.locator(".cp-vr-recs audio").count() >= 1
+    quick_open("Sale recordings"); quick_run(); plain_look("Sale recordings")
+    ks = pg.locator(".cp-q-stats .k").all_inner_texts()
+    ok("Sale recordings cards: Sales, Missing recordings", ks[:2] == ["Sales", "Missing recordings"], ks)
+    ok("Sale recordings: ▶ Play + Download, transfer / three-way leg shown", pg.locator(".cp-vr-recs .play").count() >= 1
        and pg.locator(".cp-vr-recs a", has_text="Download").count() >= 1 and pg.locator(".cp-vr-recs .leg", has_text="Transfer").count() >= 1)
+    pg.locator(".cp-vr-recs .play").first.click(); pg.wait_for_timeout(500)
     src = pg.locator(".cp-vr-recs audio").first.get_attribute("src")
     au = pg.evaluate("async (u) => { const r = await fetch(u); return [r.status, r.headers.get('content-type')]; }", src)
     ok("Sale recordings: the audio file loads", au[0] == 200 and "audio" in (au[1] or ""), au)
     ok("Sale recordings: no sideways scroll", wide() <= 1, wide())
     shot("reports-salerec")
     pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-quick", timeout=15000)
-    pg.locator(".cp-vr-quick .card", has_text="Download numbers").first.click(); pg.wait_for_selector(".cp-vr-opts", timeout=15000)
-    ok("Download numbers: dates, campaigns, lists, statuses", pg.locator("input[aria-label='From date']").count() == 1
-       and pg.locator("select[aria-labelledby=l-statuses]").count() == 1 and pg.locator("select[aria-labelledby=l-lists]").count() == 1)
+    quick_open("Download numbers")
+    res_names = [x.strip() for x in pg.locator(".cp-q-results .res b").all_inner_texts()]
+    ok("Download numbers: 7 plain results, raw statuses hidden behind 'Advanced'", res_names == ["Answering machine", "Sale", "DNC",
+       "Disconnected / wrong number", "Not interested", "Call back", "No answer"] and pg.locator("select[aria-labelledby=l-statuses]").count() == 0
+       and pg.locator("input[aria-label='From date']").count() == 1 and pg.locator("select[aria-labelledby=l-lists]").count() == 1, res_names)
+    pg.locator("button", has_text="Advanced: pick exact statuses").click()
+    ok("Download numbers: 'Advanced' shows the exact statuses", pg.locator("select[aria-labelledby=l-statuses]").count() == 1)
+    pg.locator("button", has_text="Hide exact statuses").click()
+    pg.locator(".cp-q-results .res", has_text="Answering machine").locator("input").check()
+    pg.locator("input[aria-label='From date']").fill((date.today() - timedelta(days=3)).isoformat())
+    pg.locator("input[aria-label='To date']").fill(date.today().isoformat())
+    quick_run(); plain_look("Download numbers")
+    found = pg.locator(".cp-q-stats .card >> nth=0").inner_text()
+    big = pg.locator(".cp-q-tb button.cp-btn", has_text="numbers (CSV)")
+    ok("Download numbers: 'Numbers found', a 5-row preview, one big 'Download X numbers (CSV)' button", found.startswith("Numbers found")
+       and 1 <= pg.locator(".cp-q-table tbody tr").count() <= 5 and big.count() == 1 and re.search(r"Download [\d,]+ numbers \(CSV\)", big.inner_text() if big.count() else ""),
+       (found, pg.locator(".cp-q-table tbody tr").count(), big.count() and big.inner_text()))
+    with pg.expect_download(timeout=20000) as dl:
+        big.click()
+    ok("Download numbers: the big button downloads the CSV", dl.value.suggested_filename.startswith("nums"), dl.value.suggested_filename)
+    shot("reports-nums")
     pg.locator("button", has_text="← All reports").click(); pg.wait_for_selector(".cp-vr-list", timeout=15000)
     ok("Reports: no JS errors", errs == [], errs[:2])
     shot("reports")
